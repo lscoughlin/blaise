@@ -51,6 +51,8 @@ type
     procedure TestControl_CancelUnbound_Sleep;
     procedure TestBusyBoundThread_DelaysFibreAndIsCounted;
     procedure TestSingleWorkerScheduler_BindCounts;
+    procedure TestWorker_PinnedMutexIsInitialised;
+    procedure TestBoundFibres_ResumeStorm_NoCorruption;
   end;
 
 implementation
@@ -75,6 +77,8 @@ function pthread_self: Int64; external name 'pthread_self';
 function c_socketpair(ADomain, AType, AProtocol: Int32; ASv: Pointer): Int32;
   external name 'socketpair';
 function c_close_fd(AFd: Int32): Int32; external name 'close';
+function c_mutex_lock(AM: Pointer): Int32; external name 'pthread_mutex_lock';
+function c_mutex_unlock(AM: Pointer): Int32; external name 'pthread_mutex_unlock';
 
 var
   GMode: Int;
@@ -107,6 +111,8 @@ var
   GFlag: Int32;
   GFlag2: Int32;
   GDoBind: Boolean;
+  GStormTasks: array[0..7] of TFiberTask;
+  GStormStop: Int32;
   GTermAt: Int64;
   GDoneAt: Int64;
 
@@ -847,6 +853,96 @@ begin
   AssertEquals('bound and unbound on the single worker', 0,
     _AtomicAddInt32(@GMismatch, 0));
   AssertEquals('an unmatched Unbind raised', 1, _AtomicAddInt32(@GFlag, 0));
+end;
+
+{ --- the pinned queue's mutex and a resume storm (card B5c) -------------------- }
+
+{ A zeroed pthread_mutex_t is a valid mutex on glibc but not on macOS, where
+  lock fails with EINVAL and excludes nothing.  The pinned queue relies on its
+  mutex, so a fresh worker must hold a usable one.  Deterministic on macOS
+  against the uninitialised mutex; always passes on Linux. }
+procedure TBindTests.TestWorker_PinnedMutexIsInitialised;
+var
+  W: TWorker;
+begin
+  W := TWorker.Create();
+  AssertEquals('lock succeeds', 0, c_mutex_lock(@W.PinnedMtx[0]));
+  AssertEquals('unlock succeeds', 0, c_mutex_unlock(@W.PinnedMtx[0]));
+end;
+
+const
+  NSTORM_FIBRES = 6;
+  NSTORM_ROUNDS = 600;
+  NSTORM_THREADS = 3;
+
+{ Each fibre binds, parks (to be woken by the storm, whose resumes are mostly
+  spurious), checks it is still on its thread, then unbinds and yields. }
+procedure StormBody(AArg: Pointer);
+var
+  I: Int;
+  Tid: Int64;
+  H: IThread;
+begin
+  H := CurrentThread();
+  for I := 1 to NSTORM_ROUNDS do
+  begin
+    H.Bind();
+    Tid := pthread_self();
+    FiberParkCurrent();
+    if pthread_self() <> Tid then
+      _AtomicAddInt32(@GMismatch, 1);
+    H.Unbind();
+    if (I and 3) = 0 then
+      FiberYield();
+  end;
+  _AtomicAddInt32(@GBoundDone, 1);
+end;
+
+{ A plain OS thread resuming every storm fibre over and over, from outside the
+  pool: the cross-thread resume of a bound fibre (ScheduleRunnable -> the
+  worker's pinned queue) racing the owner's pops and the fibre's own
+  Bind/Unbind. }
+procedure StormResumer(AArg: Pointer);
+var
+  I: Int;
+begin
+  while _AtomicAddInt32(@GStormStop, 0) = 0 do
+    for I := 0 to NSTORM_FIBRES - 1 do
+      FiberResume(GStormTasks[I]);
+end;
+
+procedure TBindTests.TestBoundFibres_ResumeStorm_NoCorruption;
+var
+  P: TSchedPool;
+  I: Int;
+  Ok, Drained: Boolean;
+  Rs: array[0..2] of IThread;
+begin
+  ResetCounters();
+  GStormStop := 0;
+  P := TSchedPool.Create();
+  P.Start(3, True);
+  P.Spawn(@ChurnBody, nil, 0);
+  for I := 0 to NSTORM_FIBRES - 1 do
+    GStormTasks[I] := P.Spawn(@StormBody, nil, 0);
+  for I := 0 to NSTORM_THREADS - 1 do
+  begin
+    Rs[I] := NewDedicatedThread(@StormResumer, nil);
+    Rs[I].Start();
+  end;
+  Ok := WaitFlag(@GBoundDone, NSTORM_FIBRES, 60000);
+  { Stop and join the resumers while the churn fibre still keeps the pool's
+    task handles alive, then let the churn fibre end. }
+  _AtomicAddInt32(@GStormStop, 1);
+  for I := 0 to NSTORM_THREADS - 1 do
+    Rs[I].WaitFor();
+  _AtomicAddInt32(@GStop, 1);
+  Drained := WaitDrained(P, 15000);
+  P.Shutdown();
+  AssertTrue('every storm fibre finished', Ok);
+  AssertTrue('the pool drained', Drained);
+  AssertEquals('no bound fibre resumed on another thread', 0,
+    _AtomicAddInt32(@GMismatch, 0));
 end;
 
 initialization

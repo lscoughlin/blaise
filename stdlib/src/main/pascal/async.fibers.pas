@@ -809,6 +809,12 @@ begin
   Self.ParkWord := 0;
   Self.PinnedHead := nil;
   Self.PinnedTail := nil;
+  { The pinned queue's mutex MUST be initialised: a zeroed pthread_mutex_t is a
+    valid mutex on glibc but NOT on macOS (lock returns EINVAL and excludes
+    nothing), which let two threads race PinnedPush/PinnedPop on the queue's
+    head and tail (card B5c: EXC_BAD_ACCESS at 0x28, the NextReady store through
+    a nil tail). }
+  pthread_mutex_init(@Self.PinnedMtx[0], nil);
   Self.PickTick := 0;
 end;
 
@@ -1314,17 +1320,21 @@ end;
 procedure ScheduleRunnable(ATask: TFiberTask);
 var
   P: TSchedPool;
+  BW: TWorker;
 begin
   ATask.State := fsReady;
   P := ATask.Pool;
   if P.Multicore then
   begin
     { A bound fibre resumes only on its worker: its pinned queue, not the
-      injector, so no other worker can take it. }
-    if ATask.BoundWorker <> nil then
+      injector, so no other worker can take it.  BoundWorker is read ONCE: the
+      fibre's own thread clears it in FiberUnbind, so a second read could see
+      nil after the first saw the worker. }
+    BW := ATask.BoundWorker;
+    if BW <> nil then
     begin
-      PinnedPush(ATask.BoundWorker, ATask);
-      WakeWorker(ATask.BoundWorker);
+      PinnedPush(BW, ATask);
+      WakeWorker(BW);
       if GReactor <> nil then
         GReactor.Wake();
       Exit;
@@ -1566,6 +1576,9 @@ begin
     FiberEntryFlag(T.TabEntry, T.TabId, FFLAG_BOUND, False);
     if (T.TabEntry <> nil) and (T.TabEntry^.Id = T.TabId) then
       T.TabEntry^.BoundOsThread := 0;
+    { Cleared by the fibre itself while it runs.  A resumer reads BoundWorker
+      only after winning the park CAS, i.e. while the fibre is parked, and reads
+      it once (ScheduleRunnable, McPushOwn). }
     T.BoundWorker := nil;
   end;
   Result := True;
@@ -1938,9 +1951,12 @@ end;
   thread): a bound task goes to the pinned queue, any other to the stealable
   deque. }
 procedure McPushOwn(AW: TWorker; ATask: TFiberTask);
+var
+  BW: TWorker;
 begin
-  if ATask.BoundWorker <> nil then
-    PinnedPush(ATask.BoundWorker, ATask)
+  BW := ATask.BoundWorker;
+  if BW <> nil then
+    PinnedPush(BW, ATask)
   else
     AW.Deque.PushBottom(Pointer(ATask));
 end;
