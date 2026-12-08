@@ -20,6 +20,7 @@
 
   NATIVE BACKEND ONLY.  Self-registers via the initialization section. }
 
+{ Every server binds an ephemeral loopback port (PickPort, from Test.Ports), never a fixed one, because several gates run on one host at once. }
 unit WebSocketClient.Tests;
 
 interface
@@ -99,10 +100,17 @@ end;
 procedure TWebSocketClientTests.TestTextEcho;
 var
   PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
 begin
-  PORT := PickPort();
-  GServer := TWebSocketServer.Create(PORT);
-  AssertTrue('server start', GServer.Start());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    GServer := TWebSocketServer.Create(PORT);
+    Started := GServer.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('server start', Started);
   GHandler := TCliEchoHandler.Create();
   GPort := PORT;
   GResult := '';
@@ -149,10 +157,17 @@ end;
 procedure TWebSocketClientTests.TestBinaryEcho;
 var
   PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
 begin
-  PORT := PickPort();
-  GServer := TWebSocketServer.Create(PORT);
-  AssertTrue('server start', GServer.Start());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    GServer := TWebSocketServer.Create(PORT);
+    Started := GServer.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('server start', Started);
   GHandler := TCliEchoHandler.Create();
   GPort := PORT;
   GResult := '';
@@ -198,10 +213,17 @@ end;
 procedure TWebSocketClientTests.TestCleanClose;
 var
   PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
 begin
-  PORT := PickPort();
-  GServer := TWebSocketServer.Create(PORT);
-  AssertTrue('server start', GServer.Start());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    GServer := TWebSocketServer.Create(PORT);
+    Started := GServer.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('server start', Started);
   GHandler := TCliEchoHandler.Create();
   GPort := PORT;
   GResult := '';
@@ -250,11 +272,18 @@ const
   NCLIENTS = 6;
 var
   PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
   I: Int;
 begin
-  PORT := PickPort();
-  GServer := TWebSocketServer.Create(PORT);
-  AssertTrue('server start', GServer.Start());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    GServer := TWebSocketServer.Create(PORT);
+    Started := GServer.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('server start', Started);
   GHandler := TCliEchoHandler.Create();
   GPort := PORT;
   GResult := '';

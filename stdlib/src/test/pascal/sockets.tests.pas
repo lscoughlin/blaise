@@ -9,6 +9,7 @@
 { Tests for Net.Sockets: IPv4 address helpers and a loopback TCP round-trip.
   Self-registers via the initialization section. }
 
+{ Each listener binds port 0 (TcpListenEphemeral) and reads the port back, never a fixed one, because several gates run on one host at once. }
 unit Sockets.Tests;
 
 interface

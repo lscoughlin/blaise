@@ -10,6 +10,7 @@
   request/response round-trip (incl. a WebSocket upgrade + broadcast).
   Self-registers via the initialization section. }
 
+{ Every server binds an ephemeral loopback port (PickPort, from Test.Ports), never a fixed one, because several gates run on one host at once. }
 unit HttpServer.Tests;
 
 interface
@@ -195,14 +196,21 @@ end;
 procedure THttpServerTests.TestRoundTrip;
 var
   PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
   Srv: THttpServer;
   H: IRequestHandler;
   Cli: Int;
   Resp: string;
 begin
-  PORT := PickPort();
-  Srv := THttpServer.Create(PORT);
-  AssertTrue('start', Srv.Start());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    Srv := THttpServer.Create(PORT);
+    Started := Srv.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('start', Started);
   H := TEchoHandler.Create();
 
   Cli := TcpConnectLocal(PORT);
@@ -229,14 +237,21 @@ end;
 procedure THttpServerTests.TestStartAnyRoundTrip;
 var
   PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
   Srv: THttpServer;
   H: IRequestHandler;
   Cli: Int;
   Resp: string;
 begin
-  PORT := PickPort();
-  Srv := THttpServer.Create(PORT);
-  AssertTrue('start any', Srv.StartAny());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    Srv := THttpServer.Create(PORT);
+    Started := Srv.StartAny();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('start any', Started);
   H := TEchoHandler.Create();
 
   Cli := TcpConnectLocal(PORT);
@@ -255,15 +270,22 @@ end;
 procedure THttpServerTests.TestWebSocketUpgradeAndBroadcast;
 var
   PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
   Srv: THttpServer;
   H: IRequestHandler;
   Cli: Int;
   Resp: string;
   D: TWsFrame;
 begin
-  PORT := PickPort();
-  Srv := THttpServer.Create(PORT);
-  AssertTrue('start', Srv.Start());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    Srv := THttpServer.Create(PORT);
+    Started := Srv.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('start', Started);
   H := TEchoHandler.Create();
 
   Cli := TcpConnectLocal(PORT);
@@ -298,16 +320,23 @@ const
   SIZE = 1024 * 1024 + 4321;
 var
   PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
   Srv: THttpServer;
   H: IRequestHandler;
   Body, Resp: string;
   Cli, Sep: Int;
   T: TPollServeThread;
 begin
-  PORT := PickPort();
   Body := PatternBody(SIZE);
-  Srv := THttpServer.Create(PORT);
-  AssertTrue('start', Srv.Start());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    Srv := THttpServer.Create(PORT);
+    Started := Srv.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('start', Started);
   Srv.SetNonBlocking();
   H := TBodyHandler.Create(Body);
   T := TPollServeThread.Create(Srv, H);
@@ -337,15 +366,22 @@ end;
 procedure THttpServerTests.TestSlowClient_NonBlockingListener;
 var
   PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
   Srv: THttpServer;
   H: IRequestHandler;
   Resp: string;
   Cli: Int;
   T: TPollServeThread;
 begin
-  PORT := PickPort();
-  Srv := THttpServer.Create(PORT);
-  AssertTrue('start', Srv.Start());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    Srv := THttpServer.Create(PORT);
+    Started := Srv.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('start', Started);
   Srv.SetNonBlocking();
   H := TEchoHandler.Create();
   T := TPollServeThread.Create(Srv, H);
@@ -368,14 +404,21 @@ end;
 procedure THttpServerTests.TestAddHeader_SentWithResponse;
 var
   PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
   Srv: THttpServer;
   H: IRequestHandler;
   Cli: Int;
   Resp: string;
 begin
-  PORT := PickPort();
-  Srv := THttpServer.Create(PORT);
-  AssertTrue('start', Srv.Start());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    Srv := THttpServer.Create(PORT);
+    Started := Srv.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('start', Started);
   H := THeaderHandler.Create();
 
   Cli := TcpConnectLocal(PORT);

@@ -19,6 +19,7 @@
 
   NATIVE BACKEND ONLY.  Self-registers via the initialization section. }
 
+{ Every server binds an ephemeral loopback port (PickPort, from Test.Ports), never a fixed one, because several gates run on one host at once. }
 unit HttpFiber.Tests;
 
 interface
@@ -281,10 +282,17 @@ end;
 procedure THttpFiberTests.TestFiberHttpGet;
 var
   PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
 begin
-  PORT := PickPort();
-  GHttpServer := THttpFiberServer.Create(PORT);
-  AssertTrue('http server start', GHttpServer.Start());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    GHttpServer := THttpFiberServer.Create(PORT);
+    Started := GHttpServer.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('http server start', Started);
   GHandler := TPathHandler.Create();
   GPort := PORT;
   GResult := '';
@@ -304,10 +312,17 @@ end;
 procedure THttpFiberTests.TestFiberHttpKeepAlive;
 var
   PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
 begin
-  PORT := PickPort();
-  GHttpServer := THttpFiberServer.Create(PORT);
-  AssertTrue('http server start', GHttpServer.Start());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    GHttpServer := THttpFiberServer.Create(PORT);
+    Started := GHttpServer.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('http server start', Started);
   GHandler := TPathHandler.Create();
   GPort := PORT;
   GResult := '';
@@ -328,11 +343,18 @@ const
   NCLIENTS = 12;
 var
   PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
   I, Cnt: Int;
 begin
-  PORT := PickPort();
-  GHttpServer := THttpFiberServer.Create(PORT);
-  AssertTrue('http server start', GHttpServer.Start());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    GHttpServer := THttpFiberServer.Create(PORT);
+    Started := GHttpServer.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('http server start', Started);
   GHandler := TPathHandler.Create();
   GPort := PORT;
   GResult := '';
@@ -435,10 +457,11 @@ const
   RESERVE = 40;       { listener + stdio + RTL fds held aside }
 var
   PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
   I, NClients: Int;
   SoftLimit, Budget: UInt64;
 begin
-  PORT := PickPort();
   { Each client holds ~2 fds concurrently (its own socket + the server-accepted
     peer).  Raise the soft NOFILE limit toward what WANT needs, then size the
     client count to whatever the resulting limit actually permits — never demand
@@ -463,8 +486,14 @@ begin
     Exit;
   end;
 
-  GHttpServer := THttpFiberServer.Create(PORT);
-  AssertTrue('http server start', GHttpServer.Start());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    GHttpServer := THttpFiberServer.Create(PORT);
+    Started := GHttpServer.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('http server start', Started);
   GHandler := TPathHandler.Create();
   GPort := PORT;
   GDone := 0;
@@ -488,19 +517,26 @@ const
   SIZE = 1024 * 1024 + 4321;
 var
   PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
   SB: TStringBuilder;
   Body: string;
   I: Int;
 begin
-  PORT := PickPort();
   SB := TStringBuilder.Create();
   for I := 0 to SIZE - 1 do
     SB.AppendByte(Byte((I * 7 + I div 251) mod 256));
   Body := SB.ToString();
   SB.Free();
 
-  GHttpServer := THttpFiberServer.Create(PORT);
-  AssertTrue('http server start', GHttpServer.Start());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    GHttpServer := THttpFiberServer.Create(PORT);
+    Started := GHttpServer.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('http server start', Started);
   GHandler := TBigBodyHandler.Create(Body);
   GPort := PORT;
   GResult := '';

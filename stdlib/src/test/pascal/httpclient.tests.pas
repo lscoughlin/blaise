@@ -31,6 +31,7 @@
 
   NATIVE BACKEND ONLY.  Self-registers via the initialization section. }
 
+{ Every server binds an ephemeral loopback port (PickPort, from Test.Ports), never a fixed one, because several gates run on one host at once. }
 unit HttpClient.Tests;
 
 interface
@@ -113,10 +114,17 @@ end;
 procedure THttpClientTests.TestClientGet;
 var
   PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
 begin
-  PORT := PickPort();
-  GHcHttpServer := THttpFiberServer.Create(PORT);
-  AssertTrue('server start', GHcHttpServer.Start());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    GHcHttpServer := THttpFiberServer.Create(PORT);
+    Started := GHcHttpServer.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('server start', Started);
   GHcHandler := THcPathHandler.Create();
   GPort := PORT;
   GResult := '';
@@ -169,10 +177,17 @@ end;
 procedure THttpClientTests.TestClientPost;
 var
   PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
 begin
-  PORT := PickPort();
-  GHcHttpServer := THttpFiberServer.Create(PORT);
-  AssertTrue('server start', GHcHttpServer.Start());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    GHcHttpServer := THttpFiberServer.Create(PORT);
+    Started := GHcHttpServer.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('server start', Started);
   GHcHandler := THcEchoHandler.Create();
   GPort := PORT;
   GResult := '';
@@ -253,11 +268,18 @@ end;
 procedure THttpClientTests.TestClientChunked;
 var
   PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
 begin
-  PORT := PickPort();
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    GChunkServer := TTcpServer.Create(UInt16(PORT));
+    Started := GChunkServer.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('chunk server start', Started);
   GChunkListenPort := PORT;
-  GChunkServer := TTcpServer.Create(UInt16(PORT));
-  AssertTrue('chunk server start', GChunkServer.Start());
   GResult := '';
   GStatus := 0;
 
@@ -345,11 +367,18 @@ end;
 procedure THttpClientTests.TestClientKeepAlive;
 var
   PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
 begin
-  PORT := PickPort();
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    GKaServer := TTcpServer.Create(UInt16(PORT));
+    Started := GKaServer.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('ka server start', Started);
   GKaListenPort := PORT;
-  GKaServer := TTcpServer.Create(UInt16(PORT));
-  AssertTrue('ka server start', GKaServer.Start());
   GResult := '';
   GConnCount := 0;
 
@@ -462,11 +491,18 @@ end;
 procedure THttpClientTests.TestClientRedirect;
 var
   PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
 begin
-  PORT := PickPort();
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    GRedirServer := TTcpServer.Create(UInt16(PORT));
+    Started := GRedirServer.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('redir server start', Started);
   GRedirListenPort := PORT;
-  GRedirServer := TTcpServer.Create(UInt16(PORT));
-  AssertTrue('redir server start', GRedirServer.Start());
   GResult := '';
   GStatus := 0;
 
@@ -512,11 +548,18 @@ const
   NCLIENTS = 10;
 var
   PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
   I: Int;
 begin
-  PORT := PickPort();
-  GHcHttpServer := THttpFiberServer.Create(PORT);
-  AssertTrue('server start', GHcHttpServer.Start());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    GHcHttpServer := THttpFiberServer.Create(PORT);
+    Started := GHcHttpServer.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('server start', Started);
   GHcHandler := THcPathHandler.Create();
   GPort := PORT;
   GDone := 0;
@@ -609,10 +652,17 @@ end;
 procedure THttpClientTests.TestClientSharedAcrossThreads;
 var
   PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
 begin
-  PORT := PickPort();
-  GHcHttpServer := THttpFiberServer.Create(PORT);
-  AssertTrue('server start', GHcHttpServer.Start());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    GHcHttpServer := THttpFiberServer.Create(PORT);
+    Started := GHcHttpServer.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('server start', Started);
   GHcHandler := THcPathHandler.Create();
   GPort := PORT;
   GSharedLock := TCriticalSection.Create();
@@ -654,10 +704,17 @@ end;
 procedure THttpClientTests.TestClientGetByName;
 var
   PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
 begin
-  PORT := PickPort();
-  GHcHttpServer := THttpFiberServer.Create(PORT);
-  AssertTrue('server start', GHcHttpServer.Start());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    GHcHttpServer := THttpFiberServer.Create(PORT);
+    Started := GHcHttpServer.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('server start', Started);
   GHcHandler := THcPathHandler.Create();
   GPort := PORT;
   GResult := '';
