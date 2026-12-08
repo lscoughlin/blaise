@@ -454,6 +454,19 @@ function FiberParkCurrentTimed(AMillis: Int64): Boolean;
   task that is not fsBlocked is ignored (idempotent against double-resume). }
 procedure FiberResume(ATask: TFiberTask);
 
+{ Shared-pool worker mark of the calling OS thread (card B4).  A thread is
+  marked while it runs a shared pool's worker loop (McWorkerLoop, RunScheduler)
+  and the previous mark is restored on exit.  async.wait's IsSharedWorkerThread
+  reads it.  A dedicated thread is never marked. }
+function FiberSharedWorker: Boolean;
+procedure SetFiberSharedWorker(AValue: Boolean);
+
+{ True (the default) makes a blocking OS-thread wait on a marked thread raise
+  EBlockingWaitError.  A release build (no --debug leak tracker, detected when
+  the first pool starts) sets it False: such a wait is counted and proceeds. }
+function SharedWorkerRaises: Boolean;
+procedure SetSharedWorkerRaises(AValue: Boolean);
+
 implementation
 
 uses
@@ -499,6 +512,7 @@ function _ClockMonotonicId: Int32; external name '_ClockMonotonicId';
 function _LeakTrackerSuspend: Boolean; external name '_LeakTrackerSuspend';
 procedure _LeakTrackerResume(APrev: Boolean);
   external name '_LeakTrackerResume';
+function _LeakTrackerIsEnabled: Boolean; external name '_LeakTrackerIsEnabled';
 
 const
 { Park handshake states (async.sync park/resume).  A cross-thread waker must
@@ -748,6 +762,10 @@ var
   GLeakUsers: Int;
   GLeakPrev: Boolean;
 
+  { False once a release build is detected (card B4): a blocking OS-thread wait
+    on a shared worker is then counted instead of raised.  Sticky. }
+  GSharedWorkerRaises: Boolean;
+
 var
   { Multicore reactor-poller flag (atomic, 0/1).  At most ONE worker (of any
     pool) blocks in GReactor.Wait at a time; the others use the futex idle-park.
@@ -770,6 +788,8 @@ threadvar
   { True on the OS thread running the single-worker RunScheduler loop (the
     default pool's single worker): its fibers run on that thread and no other. }
   [NativeTLS] GTLSingleRunner: Boolean;
+  { True while this OS thread acts as a shared-pool worker (card B4). }
+  [NativeTLS] GFibreSharedWorker: Boolean;
 
 function DefaultPool: TSchedPool;
 begin
@@ -1034,7 +1054,7 @@ begin
   Result := T;
 end;
 
-procedure RunScheduler;
+procedure RunSchedulerBody;
 var
   W: TWorker;
   T: TFiberTask;
@@ -1142,6 +1162,40 @@ begin
   end;
   W.Running := False;
   GTLSingleRunner := False;
+end;
+
+{ The single-worker scheduler on the calling thread, marked as a shared-pool
+  worker while it runs (card B4); the previous mark is restored on exit. }
+{ Release build check made by a single-worker run (card B4).  No pool is active
+  (GLeakUsers = 0), so the leak tracker is not suspended by a pool and its state
+  is the build's: a release build has it off.  True when the check was made. }
+function LeakCaptureBuildMode: Boolean;
+begin
+  pthread_mutex_lock(@GLeakMtx[0]);
+  Result := False;
+  if GLeakUsers = 0 then
+  begin
+    Result := True;
+    if not _LeakTrackerIsEnabled() then
+      GSharedWorkerRaises := False;
+  end;
+  pthread_mutex_unlock(@GLeakMtx[0]);
+end;
+
+procedure RunScheduler;
+var
+  Prev, Captured: Boolean;
+begin
+  Prev := FiberSharedWorker();
+  SetFiberSharedWorker(True);
+  Captured := LeakCaptureBuildMode();
+  try
+    RunSchedulerBody();
+  finally
+    SetFiberSharedWorker(Prev);
+    if Captured then
+      GSharedWorkerRaises := True;
+  end;
 end;
 
 procedure FiberYield;
@@ -1809,7 +1863,7 @@ begin
 end;
 
 { The scheduler loop each worker OS thread runs. }
-procedure McWorkerLoop(AW: TWorker);
+procedure McWorkerBatch(AW: TWorker);
 var
   T: TFiberTask;
   NowNs, WaitNs: Int64;
@@ -1933,6 +1987,23 @@ begin
   end;
 end;
 
+{ One batch on this OS thread, as a shared-pool worker (card B4): the thread is
+  marked for the batch and the previous mark is restored on exit, so a nested
+  run keeps the outer mark.  Peers run one batch per McPeerLoop pass; an
+  own-threads pool's worker stays marked until Shutdown. }
+procedure McWorkerLoop(AW: TWorker);
+var
+  Prev: Boolean;
+begin
+  Prev := FiberSharedWorker();
+  SetFiberSharedWorker(True);
+  try
+    McWorkerBatch(AW);
+  finally
+    SetFiberSharedWorker(Prev);
+  end;
+end;
+
 { The OUTER loop a PERSISTENT peer thread runs.  It drives one batch
   (McWorkerLoop returns when StopFlag = 1, i.e. the batch drained), then PARKS
   until either the next batch is submitted (Run clears StopFlag and wakes all
@@ -2014,13 +2085,41 @@ begin
   Result := Moved;
 end;
 
+{ --- shared-worker mark and release decision (card B4) ---------------------- }
+
+function FiberSharedWorker: Boolean;
+begin
+  Result := GFibreSharedWorker;
+end;
+
+procedure SetFiberSharedWorker(AValue: Boolean);
+begin
+  GFibreSharedWorker := AValue;
+end;
+
+function SharedWorkerRaises: Boolean;
+begin
+  Result := GSharedWorkerRaises;
+end;
+
+procedure SetSharedWorkerRaises(AValue: Boolean);
+begin
+  GSharedWorkerRaises := AValue;
+end;
+
 { --- leak-tracker suspension shared by every active pool -------------------- }
 
 procedure LeakSuspendEnter;
 begin
   pthread_mutex_lock(@GLeakMtx[0]);
   if GLeakUsers = 0 then
+  begin
+    { Release build check (card B4), made before the suspension: a --debug build
+      has the leak tracker enabled here, a release build does not. }
+    if not _LeakTrackerIsEnabled() then
+      GSharedWorkerRaises := False;
     GLeakPrev := _LeakTrackerSuspend();
+  end;
   GLeakUsers := GLeakUsers + 1;
   pthread_mutex_unlock(@GLeakMtx[0]);
 end;
@@ -2030,7 +2129,12 @@ begin
   pthread_mutex_lock(@GLeakMtx[0]);
   GLeakUsers := GLeakUsers - 1;
   if GLeakUsers = 0 then
+  begin
     _LeakTrackerResume(GLeakPrev);
+    { The release decision (LeakSuspendEnter) applies only while a pool is
+      active; outside one a blocking wait on a marked thread raises again. }
+    GSharedWorkerRaises := True;
+  end;
   pthread_mutex_unlock(@GLeakMtx[0]);
 end;
 
@@ -2248,6 +2352,7 @@ end;
 
 initialization
   pthread_mutex_init(@GLeakMtx[0], nil);
+  GSharedWorkerRaises := True;
   GDefaultPool := TSchedPool.Create();
   GDefaultPool.IsDefault := True;
 

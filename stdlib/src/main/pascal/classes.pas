@@ -36,7 +36,7 @@ unit Classes;
 interface
 
 uses
-  runtime.arc, runtime.thread, StrUtils, async.thread;
+  runtime.arc, runtime.thread, StrUtils, async.thread, async.wait;
 
 const
   { TEvent.WaitFor without a time limit }
@@ -1349,7 +1349,9 @@ var
   Deadline, Left: Int64;
   Ts: TEventTimeSpec;
   Watched: Boolean;
+  Checked: Boolean;
 begin
+  Checked := False;
   Deadline := 0;
   if ATimeout <> INFINITE then
     Deadline := EventNowNs() + Int64(ATimeout) * Int64(1000000);
@@ -1384,6 +1386,12 @@ begin
       Left := Int64(2000000);
     Ts.Sec := Left div Int64(1000000000);
     Ts.NSec := Left mod Int64(1000000000);
+    if not Checked then
+    begin
+      { card B4: the first park is a blocking OS-thread wait }
+      CheckBlockingWait();
+      Checked := True;
+    end;
     _ParkWait(@Self.FGeneration, Seen, @Ts)
   end
 end;
