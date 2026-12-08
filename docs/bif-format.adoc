@@ -298,6 +298,15 @@ Unit-level variable declarations. No initial value — initialisation
 runs in the unit's initialisation section (which is in the
 *implementation*, not the interface, and therefore not in the `.bif`).
 
+Each variable line is `<name lpstr><type qualref><is-threadvar><is-typed-const><is-native-tls>`.
+`is-native-tls` is true for a `threadvar` declared `[NativeTLS]` (added in
+v41).  An importer copies it to the symbol's `IsNativeTLS`, so a unit
+compiled separately keeps the marking.  The flag only records the
+declaration; no code generator reads it yet, and a `[NativeTLS]` variable
+is emitted exactly as an unmarked threadvar.  A `.bif` written before v41
+is rejected by the version check (see <<versioning>>); there is no
+fallback that reads the shorter variable line.
+
 == Section: ROUT
 
 ----

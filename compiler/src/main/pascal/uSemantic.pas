@@ -1196,6 +1196,10 @@ type
     function  AttrMatches(const AAttrName, ACanonical: string): Boolean;
     function  HasWeakAttribute(AAttrs: TStringList): Boolean;
     function  HasUnretainedAttribute(AAttrs: TStringList): Boolean;
+    function  HasNativeTLSAttribute(AAttrs: TStringList): Boolean;
+    { Resolve [NativeTLS] on a variable declaration: valid only on a
+      threadvar; sets ADecl.IsNativeTLS. }
+    procedure ResolveNativeTLS(ADecl: TVarDecl);
     function  IsCustomAttributeClass(const ATypeName: string): Boolean;
     procedure SynthesiseAttrThunk(AUse: TAttributeUse; const AThunkName: string);
     function  ResolveCustomAttrName(const ARawName: string): string;
@@ -2616,6 +2620,33 @@ begin
   Result := False;
 end;
 
+function TSemanticAnalyser.HasNativeTLSAttribute(AAttrs: TStringList): Boolean;
+var
+  I: Int;
+begin
+  if AAttrs = nil then
+  begin
+    Exit(False);
+  end;
+  for I := 0 to AAttrs.Count - 1 do
+    if AttrMatches(AAttrs.Strings[I], 'NativeTLS') then
+    begin
+      Exit(True);
+    end;
+  Result := False;
+end;
+
+procedure TSemanticAnalyser.ResolveNativeTLS(ADecl: TVarDecl);
+begin
+  if HasNativeTLSAttribute(ADecl.Attributes) then
+  begin
+    if not ADecl.IsThreadVar then
+      SemanticError('[NativeTLS] can only be applied to a threadvar',
+        ADecl.Line, ADecl.Col);
+    ADecl.IsNativeTLS := True;
+  end;
+end;
+
 function TSemanticAnalyser.IsCustomAttributeClass(const ATypeName: string): Boolean;
 var
   Sym:  TSymbol;
@@ -3919,6 +3950,7 @@ begin
           TVarDecl(AUnit.IntfBlock.Decls.Items[I]).Col);
       TVarDecl(AUnit.IntfBlock.Decls.Items[I]).ResolvedType := ParType;
       TVarDecl(AUnit.IntfBlock.Decls.Items[I]).IsGlobal := True;
+      ResolveNativeTLS(TVarDecl(AUnit.IntfBlock.Decls.Items[I]));
       for J := 0 to TVarDecl(AUnit.IntfBlock.Decls.Items[I]).Names.Count - 1 do
       begin
         Sym := TSymbol.Create(
@@ -3927,6 +3959,7 @@ begin
         Sym.IsGlobal    := True;
         Sym.IsThreadVar := TVarDecl(AUnit.IntfBlock.Decls.Items[I]).IsThreadVar;
         Sym.IsTypedConst := TVarDecl(AUnit.IntfBlock.Decls.Items[I]).IsTypedConst;
+        Sym.IsNativeTLS := TVarDecl(AUnit.IntfBlock.Decls.Items[I]).IsNativeTLS;
         if not FTable.Define(Sym) then
         begin
           Sym.Free();
@@ -4015,6 +4048,7 @@ begin
           TVarDecl(AUnit.ImplBlock.Decls.Items[I]).Col);
       TVarDecl(AUnit.ImplBlock.Decls.Items[I]).ResolvedType := ParType;
       TVarDecl(AUnit.ImplBlock.Decls.Items[I]).IsGlobal := True;
+      ResolveNativeTLS(TVarDecl(AUnit.ImplBlock.Decls.Items[I]));
       for J := 0 to TVarDecl(AUnit.ImplBlock.Decls.Items[I]).Names.Count - 1 do
       begin
         Sym := TSymbol.Create(
@@ -4023,6 +4057,7 @@ begin
         Sym.IsGlobal    := True;
         Sym.IsThreadVar := TVarDecl(AUnit.ImplBlock.Decls.Items[I]).IsThreadVar;
         Sym.IsTypedConst := TVarDecl(AUnit.ImplBlock.Decls.Items[I]).IsTypedConst;
+        Sym.IsNativeTLS := TVarDecl(AUnit.ImplBlock.Decls.Items[I]).IsNativeTLS;
         if not FTable.Define(Sym) then
         begin
           Sym.Free();
@@ -4600,12 +4635,14 @@ begin
         VDecl.Line, VDecl.Col);
     VDecl.ResolvedType := ParType;
     VDecl.IsGlobal := True;
+    ResolveNativeTLS(VDecl);
     for J := 0 to VDecl.Names.Count - 1 do
     begin
       Sym := TSymbol.Create(VDecl.Names.Strings[J], skVariable, ParType);
       Sym.IsGlobal    := True;
       Sym.IsThreadVar := VDecl.IsThreadVar;
       Sym.IsTypedConst := VDecl.IsTypedConst;
+      Sym.IsNativeTLS := VDecl.IsNativeTLS;
       DefineGlobalLastWins(Sym, VDecl.Line, VDecl.Col);
     end;
     { fold and check the initialiser, as AnalyseUnit does: without this an
@@ -4759,12 +4796,14 @@ begin
         SemanticError(Format('Unknown type ''%s''', [VDecl.TypeName]), VDecl.Line, VDecl.Col);
       VDecl.ResolvedType := ParType;
       VDecl.IsGlobal := True;
+      ResolveNativeTLS(VDecl);
       for J := 0 to VDecl.Names.Count - 1 do
       begin
         Sym := TSymbol.Create(VDecl.Names.Strings[J], skVariable, ParType);
         Sym.IsGlobal    := True;
         Sym.IsThreadVar := VDecl.IsThreadVar;
         Sym.IsTypedConst := VDecl.IsTypedConst;
+        Sym.IsNativeTLS := VDecl.IsNativeTLS;
         if not FTable.Define(Sym) then
         begin
           Sym.Free();
@@ -11480,6 +11519,9 @@ begin
           FDecl.IsWeak := True;
         if HasUnretainedAttribute(FDecl.Attributes) then
           FDecl.IsUnretained := True;
+        if HasNativeTLSAttribute(FDecl.Attributes) then
+          SemanticError('[NativeTLS] can only be applied to a threadvar',
+            FDecl.Line, FDecl.Col);
       end;
       CheckedRegisterGeneric(TD);
       Continue;
@@ -12155,6 +12197,9 @@ begin
           Format('Unknown type ''%s'' for field', [FDecl.TypeName]),
           FDecl.Line, FDecl.Col);
       FDecl.ResolvedType := FldType;
+      if HasNativeTLSAttribute(FDecl.Attributes) then
+        SemanticError('[NativeTLS] can only be applied to a threadvar',
+          FDecl.Line, FDecl.Col);
       { Resolve [Weak] on fields.  Same type constraint as local vars. }
       if HasWeakAttribute(FDecl.Attributes) then
       begin
@@ -15265,6 +15310,7 @@ begin
           Decl.Line, Decl.Col);
       Decl.IsUnretained := True;
     end;
+    ResolveNativeTLS(Decl);
 
     { Depth 2 = inside the top-level program block — these are global variables. }
     Decl.IsGlobal := (FScopeDepth = 1);  { depth 1 = main program block (global scope) }
@@ -15322,6 +15368,7 @@ begin
       Sym.IsGlobal    := Decl.IsGlobal;
       Sym.IsThreadVar := Decl.IsThreadVar;
       Sym.IsTypedConst := Decl.IsTypedConst;
+      Sym.IsNativeTLS := Decl.IsNativeTLS;
       if not FTable.Define(Sym) then
       begin
         Sym.Free();

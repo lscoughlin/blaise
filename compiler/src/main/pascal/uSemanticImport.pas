@@ -1508,6 +1508,7 @@ begin
     Sym.IsGlobal    := True;
     Sym.IsThreadVar := Entry.IsThreadVar;
     Sym.IsTypedConst := Entry.IsTypedConst;
+    Sym.IsNativeTLS := Entry.IsNativeTLS;
     Sym.OwningUnit  := AIface.Name;
     if not ATable.Define(Sym) then
     begin

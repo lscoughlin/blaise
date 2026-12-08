@@ -535,6 +535,9 @@ type
                                 every write to its storage. }
     IsThreadVar: Boolean;     { true for threadvar declarations; codegen emits
                                 TLS storage instead of plain global data }
+    IsNativeTLS: Boolean;     { true for a threadvar declared [NativeTLS]: it
+                                must stay per-OS-thread.  Carried through the
+                                unit interface; no backend reads it yet. }
     [Unretained] BlockSite: TObject; { TVarDeclStmt — non-owning; set for a
                                 BLOCK-SCOPED var (Phase 4 of the anonymous-
                                 methods design): identifies the declaration

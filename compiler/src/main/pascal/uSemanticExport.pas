@@ -594,6 +594,7 @@ begin
         ExportTypeSpelling(Decl.TypeName, Decl.ResolvedType), AIface, ADeps);
       Entry.IsThreadVar := Decl.IsThreadVar;
       Entry.IsTypedConst := Decl.IsTypedConst;
+      Entry.IsNativeTLS  := Decl.IsNativeTLS;
       AIface.AddVar(Entry);
     end;
   end;
