@@ -17,6 +17,9 @@
     * TestKeepAliveCountsOnce              - one keep-alive connection = one count
     * TestPoolRefusalWhenQueueFull         - the queue is full; complete 503
     * TestDestroyCancelsIdleKeepAlive      - Destroy (on a fibre) closes an idle connection
+    * TestOpenFileLimitClampsCap           - a lowered soft NOFILE limit clamps the cap
+                                             and calls OnFdLimit (POSIX; skipped on Windows)
+    * TestOpenFileLimitAboveCapUnchanged   - a limit above the cap changes nothing
 
   Every server listens on an ephemeral port (picked with TcpListenEphemeral),
   so these tests never collide with other runs on the host.  Every wait is
@@ -41,6 +44,8 @@ type
     procedure TestKeepAliveCountsOnce;
     procedure TestPoolRefusalWhenQueueFull;
     procedure TestDestroyCancelsIdleKeepAlive;
+    procedure TestOpenFileLimitClampsCap;
+    procedure TestOpenFileLimitAboveCapUnchanged;
   end;
 
   { A fibre of the default (single-worker) scheduler resumed by ANOTHER thread
@@ -487,6 +492,201 @@ begin
   ResetScheduler();
   GApp := nil;
 end;
+
+{ ---- open-file limit: Start reads RLIMIT_NOFILE, Serve clamps the cap ------- }
+
+type
+  TOvRLimit = record
+    RlimCur: UInt64;
+    RlimMax: UInt64;
+  end;
+
+{$IFDEF FREEBSD}
+const
+  OV_RLIMIT_NOFILE = 8;
+{$ELSE}
+{$IFDEF DARWIN}
+const
+  OV_RLIMIT_NOFILE = 8;
+{$ELSE}
+const
+  OV_RLIMIT_NOFILE = 7;
+{$ENDIF}
+{$ENDIF}
+
+const
+  { Soft NOFILE limit the clamp test sets (well below the default cap of 1024). }
+  OV_CLAMP_SOFT = 600;
+
+{$IFNDEF WINDOWS}
+function ov_getrlimit(AResource: Int32; ARlim: Pointer): Int32;
+  external name 'getrlimit';
+function ov_setrlimit(AResource: Int32; ARlim: Pointer): Int32;
+  external name 'setrlimit';
+
+function OvReadLimit(var ARl: TOvRLimit): Boolean;
+begin
+  Result := ov_getrlimit(OV_RLIMIT_NOFILE, @ARl) = 0;
+end;
+
+function OvWriteLimit(var ARl: TOvRLimit): Boolean;
+begin
+  Result := ov_setrlimit(OV_RLIMIT_NOFILE, @ARl) = 0;
+end;
+{$ENDIF}
+
+var
+  GFdHookFired: Boolean;
+  GFdRequested: Int;
+  GFdUsable: Int;
+  GFdEffective: Int;
+
+procedure OvFdHook(ARequested, AUsable: Int);
+begin
+  GFdHookFired := True;
+  GFdRequested := ARequested;
+  GFdUsable := AUsable;
+end;
+
+{ Stops the server a few scheduler turns after Serve starts. }
+procedure FdStopFiber(AArg: Pointer);
+var
+  Steps: Int;
+begin
+  Steps := 0;
+  while Steps < 5 do
+  begin
+    FiberSleep(1);
+    Steps := Steps + 1;
+  end;
+  GServer.Stop();
+end;
+
+{ The soft limit is lowered to OV_CLAMP_SOFT before Start, so Start reads that
+  value and the cap (1024 by default) is clamped by Serve to OV_CLAMP_SOFT less
+  64 (FD_RESERVE in Net.Http.Server).  600 keeps the process far below its
+  descriptor budget even when the whole suite runs in one process.  The old
+  limit is restored in the finally block. }
+procedure THttpOverloadTests.TestOpenFileLimitClampsCap;
+{$IFDEF WINDOWS}
+begin
+  { Windows has no RLIMIT_NOFILE to read or lower: the open-file check is skipped. }
+  Ignore('no RLIMIT_NOFILE on Windows');
+end;
+{$ELSE}
+var
+  Old, Low: TOvRLimit;
+begin
+  if not OvReadLimit(Old) then
+  begin
+    Ignore('getrlimit unavailable');
+    Exit;
+  end;
+  if Old.RlimMax < OV_CLAMP_SOFT then
+  begin
+    Ignore('hard NOFILE limit below OV_CLAMP_SOFT: the soft limit cannot be set to test');
+    Exit;
+  end;
+  Low := Old;
+  Low.RlimCur := OV_CLAMP_SOFT;
+  if not OvWriteLimit(Low) then
+  begin
+    Ignore('setrlimit refused');
+    Exit;
+  end;
+  GServer := nil;
+  try
+    GPort := PickPort();
+    GServer := THttpFiberServer.Create(GPort);
+    GFdHookFired := False;
+    GFdRequested := -1;
+    GFdUsable := -1;
+    GFdEffective := -1;
+    GServer.OnFdLimit := @OvFdHook;
+    AssertTrue('start', GServer.Start());
+    AssertEquals('requested cap is the default 1024 before Serve', 1024,
+      GServer.MaxActiveConnections);
+    GApp := TOvPathHandler.Create();
+    SpawnFiber(@ServerFiber, nil);
+    SpawnFiber(@FdStopFiber, nil);
+    RunScheduler();
+    GFdEffective := GServer.EffectiveMaxActive;
+    AssertTrue('Serve called the OnFdLimit hook', GFdHookFired);
+    AssertEquals('hook got the requested cap', 1024, GFdRequested);
+    AssertEquals('hook got the usable count: soft limit less FD_RESERVE',
+      OV_CLAMP_SOFT - 64, GFdUsable);
+    AssertEquals('the effective cap is the usable count', OV_CLAMP_SOFT - 64, GFdEffective);
+    AssertEquals('the requested cap itself is not changed', 1024,
+      GServer.MaxActiveConnections);
+  finally
+    ResetScheduler();
+    if GServer <> nil then
+      GServer.Free();
+    GServer := nil;
+    GApp := nil;
+    OvWriteLimit(Old);
+  end;
+end;
+{$ENDIF}
+
+{ A soft limit of 4096 (or the hard limit, if lower) leaves the requested cap
+  of 10 unchanged: the hook does not fire and the effective cap is 10. }
+procedure THttpOverloadTests.TestOpenFileLimitAboveCapUnchanged;
+{$IFDEF WINDOWS}
+begin
+  { Windows has no RLIMIT_NOFILE to read or raise: the open-file check is skipped. }
+  Ignore('no RLIMIT_NOFILE on Windows');
+end;
+{$ELSE}
+var
+  Old, Hi: TOvRLimit;
+begin
+  if not OvReadLimit(Old) then
+  begin
+    Ignore('getrlimit unavailable');
+    Exit;
+  end;
+  Hi := Old;
+  if Old.RlimMax >= 4096 then
+    Hi.RlimCur := 4096
+  else
+    Hi.RlimCur := Old.RlimMax;
+  if Hi.RlimCur < 200 then
+  begin
+    Ignore('hard NOFILE limit below 200: cannot raise the soft limit to test');
+    Exit;
+  end;
+  if not OvWriteLimit(Hi) then
+  begin
+    Ignore('setrlimit refused');
+    Exit;
+  end;
+  GServer := nil;
+  try
+    GPort := PickPort();
+    GServer := THttpFiberServer.Create(GPort);
+    GServer.MaxActiveConnections := 10;
+    GFdHookFired := False;
+    GFdEffective := -1;
+    GServer.OnFdLimit := @OvFdHook;
+    AssertTrue('start', GServer.Start());
+    GApp := TOvPathHandler.Create();
+    SpawnFiber(@ServerFiber, nil);
+    SpawnFiber(@FdStopFiber, nil);
+    RunScheduler();
+    GFdEffective := GServer.EffectiveMaxActive;
+    AssertTrue('no clamp: the OnFdLimit hook did not fire', not GFdHookFired);
+    AssertEquals('the effective cap is the requested 10', 10, GFdEffective);
+  finally
+    ResetScheduler();
+    if GServer <> nil then
+      GServer.Free();
+    GServer := nil;
+    GApp := nil;
+    OvWriteLimit(Old);
+  end;
+end;
+{$ENDIF}
 
 { ---- cross-thread resume of a single-worker scheduler fibre ---------------- }
 
