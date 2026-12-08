@@ -19,8 +19,8 @@ unit runtime.fibretable;
   unit is named runtime.* ON PURPOSE: the unit-name prefix is what makes the
   backends emit a unit's globals under their bare names (IsUnmangledUnit), and
   a table the debugger finds by a fixed name must not carry a unit prefix.
-  The file lives in the stdlib because it is part of the fibre runtime: only
-  async.fibers.context uses it, so a program that never links the fibre
+  The file lives in the stdlib because it is part of the fibre runtime:
+  async.fibers.context and async.fibers use it, so a program that never links the fibre
   runtime does not link the tables and pays nothing.
 
   LAYOUT (frozen by the ABI document; a change bumps the version fields).
@@ -63,8 +63,8 @@ unit runtime.fibretable;
   OS THREAD ID.  The kernel thread id on Linux (gettid), the LWP id on FreeBSD
   (thr_self), the 64-bit thread id pthread_threadid_np returns on macOS (the
   value pdr's macOS adapter reports) and GetCurrentThreadId on Windows.  The
-  FreeBSD and Windows paths are written from the system documentation and are
-  not exercised on this host.
+  FreeBSD and Windows guest runs of the fibre suites exercised these paths
+  (docs/concurrency-guide.adoc, "Platforms and verification").
 
   ROOTS.  FiberEntryAddRoot registers the calling thread's root context,
   claims the thread's thread-table entry and registers a thread-exit handler
@@ -78,8 +78,8 @@ unit runtime.fibretable;
   the thread's entry before the context is freed; a later attach on the same
   thread claims fresh ones.
 
-  NOT HERE.  The Bound flag and BoundOsThread are written by the bound-fibre
-  work; the Name field stays 0. }
+  NOT HERE.  This unit writes neither the Bound flag nor BoundOsThread: FiberBind
+  and FiberUnbind in async.fibers write them.  The Name field stays 0. }
 
 interface
 

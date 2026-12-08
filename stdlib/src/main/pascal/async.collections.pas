@@ -9,9 +9,7 @@
 { IBlockingQueue<T> (with TBlockingQueue<T>) and IConcurrentDictionary<K,V>
   (with TConcurrentDictionary<K,V>).
 
-  OWNERS: card C8 fills the queue (implemented here), card C9 the dictionary
-  (C9 starts after C8 merges: one file).  The declarations are FROZEN by card
-  P0-3 (docs/concurrency-api.adoc).
+  The declarations are the contract in docs/concurrency-api.adoc.
 
   TConcurrentDictionary<K,V> is lock-based on one TMutex (FLock), held only
   for O(1) sections that never wait; Snapshot copies the contents under the
@@ -42,7 +40,8 @@
 
   The timed forms have their own names (PutWithin, TakeWithin): the compiler
   picked the wrong overload for same-named methods of a generic interface
-  that differ in return type (observed with the P0-3 compiler).
+  that differ in return type (the compiler once picked the wrong overload for
+  that case).
 
   See the API document for the full contract of each operation. }
 

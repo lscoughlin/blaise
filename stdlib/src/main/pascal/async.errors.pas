@@ -6,16 +6,12 @@
   See LICENSE file in the project root for full license terms.
 }
 
-{ Exceptions of the concurrency API (frozen by card P0-3; see
-  docs/concurrency-api.adoc, section "Exceptions").
+{ Exceptions of the concurrency API (contract: docs/concurrency-api.adoc,
+  section "Exceptions").
 
-  This unit is complete as written.  No later card edits it: a card that
-  needs another exception class stops and reports, so the coordinator can
-  change the contract.
-
-  ENotImplemented is what every stub body raises until the card that owns
-  the unit replaces the body.  EFiberCancelled (unit async.fibers) stays the
-  cancellation exception; it is not redeclared here. }
+  ENotImplemented is declared by the contract; no unit in the library raises
+  it.  EFiberCancelled (unit async.fibers) stays the cancellation exception;
+  it is not redeclared here. }
 
 unit async.errors;
 

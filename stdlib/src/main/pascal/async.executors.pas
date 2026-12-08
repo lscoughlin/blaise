@@ -8,10 +8,8 @@
 
 { IExecutor, TThreadPool (1:1, dedicated) and TFiberPool (M:N, shared).
 
-  OWNERS: card C5 fills IExecutor, the shared helpers (TSubmission,
-  TExecutorCore, TSubmitBox), Submit<T> and TThreadPool; card C6 fills
-  TFiberPool.  Contract: docs/concurrency-api.adoc, section "IExecutor,
-  TThreadPool, TFiberPool".
+  Contract: docs/concurrency-api.adoc, section "IExecutor, TThreadPool,
+  TFiberPool".
 
   CONTRACT.  Execute, Enqueue and Submit raise EExecutorRejected when the
   executor is shutting down; on a full bounded executor they WAIT for room
@@ -50,9 +48,9 @@
   then restored and freed (CtxFree runs the managed-slot finalisers, as at the
   end of a fibre).  Every submission starts from each fibre-local threadvar's
   declared initial value; a value it leaves behind is finalised and gone.  This
-  holds where fibre-local threadvars exist (x86-64 since card A3); on a target
-  whose threadvars are still per OS thread (arm64 for now) the values of a
-  worker thread persist, exactly as for any other thread.  CurrentThread()
+  holds where threadvars are fibre-local (the fibre-local sections of
+  docs/native-target-architecture.adoc, for x86-64 and arm64); there the values
+  of a worker thread do not persist from one submission to the next.  CurrentThread()
   called by a task attaches a root handle to that submission's context
   (kind tkRoot); that handle shares the worker's cancel token but its
   Terminated flag is not set by ISubmission.Cancel.

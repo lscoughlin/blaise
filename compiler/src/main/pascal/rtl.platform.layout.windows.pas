@@ -19,8 +19,9 @@ unit rtl.platform.layout.windows;
 //
 // _TlsTemplate (flat, like _FiberStackBounds) reports the program's TLS
 // template from the image's TLS directory.  runtime.context copies it into each
-// slot context.  Written from the PE format and the linker's own TLS directory
-// and not yet exercised on Windows.
+// slot context.  Written from the PE format and the linker's own TLS directory;
+// the Windows Server 2022 guest run checked the template sizes against what the
+// loader uses (docs/concurrency-guide.adoc, "Platforms and verification").
 
 interface
 

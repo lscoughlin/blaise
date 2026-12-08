@@ -121,9 +121,10 @@ type
     the first failure or when the optional deadline elapses; Free joins and
     cancels any stragglers so no fiber leaks by construction.
 
-    Available-today API: Spawn takes a plain procedure + an untyped Pointer
-    argument, exactly like SpawnFiber (no closures — anonymous methods are not
-    implemented).  Intended use (30 s deadline, 0 = none):
+    Spawn takes a plain procedure + an untyped Pointer argument, exactly like
+    SpawnFiber; the overload that takes a closure (TSpawnProc) is the
+    anonymous-method form (docs/anonymous-methods-design.adoc).  Intended use
+    (30 s deadline, 0 = none):
 
       Group := TTaskGroup.Create(30000);
       try

@@ -63,9 +63,10 @@ unit runtime.context;
   On Windows the list only runs for threads Blaise created, so attach also
   stores the root in a Fiber Local Storage slot whose destructor is the hook
   for a foreign thread; the teardown clears the slot first, so the callback
-  fires only when nothing else tore the root down.  That FLS path, and whether
-  it fires in a statically linked executable, were written from the Win32
-  documentation and are not exercised on this host.
+  fires only when nothing else tore the root down.  The Windows Server 2022
+  guest run exercised that FLS path (docs/native-target-architecture.adoc,
+  fibre-local threadvars on x86-64 PE); the statically linked case was not
+  separated from the dynamic one in that run.
 
   TEARDOWN.  Closing is set first, then (only if ManagedArmed) the managed
   threadvar finalisers run with the context active, then the context is freed,
@@ -73,9 +74,8 @@ unit runtime.context;
   context: by the exit hook, or earlier by _CtxDetachCurrentThread, which is
   the RTL entry of DetachCurrentThread (the public wrapper is not here).  A
   second call finds no root and does nothing.  Detach refuses (returns False)
-  while a fibre's own context is active on the thread.  Nothing sets
-  ManagedArmed yet: the managed-slot finalisers are wired by the compiler and
-  runtime.mem work that follows this unit.
+  while a fibre's own context is active on the thread.  ManagedArmed is set by
+  CtxArmHook, which runtime.mem's _ThreadVarArm calls for a fibre-local node.
 
   THE FIBRE TABLE.  This unit does not publish the fibre table or the
   per-thread table of the ABI and does not depend on the unit that does

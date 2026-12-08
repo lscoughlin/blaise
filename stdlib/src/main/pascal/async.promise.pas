@@ -9,8 +9,7 @@
 { IPromise<T>: the result of one submission to an executor, and TPromise<T>,
   the producer side that executors use to complete it.
 
-  OWNER: card C4.  Signatures FROZEN by card P0-3 (docs/concurrency-api.adoc,
-  section "IPromise").
+  Signatures: docs/concurrency-api.adoc, section "IPromise".
 
   STATE.  A promise is in one of three states: pending, completed, or
   completed-as-cancelled.  Completion is made by exactly one of SetResult or

@@ -9,12 +9,13 @@
 { The caller-aware wait primitive that every blocking API builds on, and the
   shared-worker check.
 
-  OWNER: card B2 (IsSharedWorkerThread's flag is set by B4 through
-  SetSharedWorkerThread).  TWaitResult and IsSharedWorkerThread are the
-  frozen part of the contract (docs/concurrency-api.adoc); everything else
+  TWaitResult and IsSharedWorkerThread are the contract part
+  (docs/concurrency-api.adoc); the flag IsSharedWorkerThread reports is set
+  through SetSharedWorkerThread.  Everything else
   here (TWaitQueue, TWaiter, TOsCancelToken) is internal to the library.
 
-  WHAT IT IS.  One FIFO queue of waiters (TWaitQueue).  A caller does
+  WHAT IT IS.  One FIFO queue of waiters (TWaitQueue, an intrusive linked list:
+  enqueue, wake and unlink are O(1)).  A caller does
   Q.Wait(AMs) (or Q.Enqueue then TWaiter.Wait when it must register while
   holding its own lock).  Another thread or fibre calls Q.WakeOne / WakeAll.
   AMs < 0 waits without a deadline, 0 only polls, > 0 is a deadline in
@@ -84,7 +85,7 @@
   through this queue and the runtime's own primitives; an arbitrary foreign
   blocking call is not detected.
 
-  Not done here: the mutex built on this queue (card B3). }
+  The mutex built on this queue is async.mutex (TMutex). }
 
 unit async.wait;
 
