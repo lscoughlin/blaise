@@ -2624,8 +2624,10 @@ begin
     copy.  A module var this object declares shadows the used unit's. }
   if FOwnModuleVars.IndexOf(FCurrentUnitName + '|' + AName) >= 0 then Exit;
   Sym := FSymTable.Lookup(AName);
+  { a contested or qualified threadvar's pre-mangled alias has no owning
+    unit of its own but names the declaring unit's storage }
   Result := (Sym <> nil) and (Sym.Kind = skVariable) and Sym.IsThreadVar and
-            (Sym.OwningUnit <> '');
+            ((Sym.OwningUnit <> '') or (Sym.AliasOwner <> ''));
 end;
 
 function TX86_64Backend.IsWeakGlobal(const AName: string): Boolean;
