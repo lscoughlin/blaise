@@ -42,13 +42,17 @@ type
     procedure TestCancelPendingMirror;
     procedure TestFinishedFibresLeaveTheTable;
     procedure TestMigrationVisibleAcrossWorkers;
+    procedure TestMainThreadHasExactlyOneRootEntry;
+    procedure TestRawPthreadRootPublishedWhileAlive;
+    procedure TestTThreadRootPublishedWhileAlive;
+    procedure TestDetachThenReattachGivesNewEntry;
   end;
 
 implementation
 
 uses
-  SysUtils, runtime.atomic, runtime.context, runtime.fibretable,
-  async.fibers.context, async.fibers;
+  SysUtils, Classes, runtime.atomic, runtime.context, runtime.fibretable,
+  runtime.thread, async.fibers.context, async.fibers;
 
 type
   PU64 = ^UInt64;
@@ -789,6 +793,270 @@ begin
     I := I + 1;
   end;
   AssertEquals('no entry with an odd Gen at rest', 0, Bad);
+end;
+
+procedure ChkM(const AMsg: string; ACond: Boolean);
+begin
+  Chk(ACond, AMsg);
+end;
+
+{ --- lazily attached roots -------------------------------------------------- }
+
+type
+  PRtI32 = ^Int32;
+
+const
+  RT_WAIT_STEPS = 500;      { x 10 ms: every wait is bounded at 5 s }
+
+var
+  GRtPhase: Int32;          { worker: 1 = attached and published, 2 = detached }
+  GRtGo: Int32;             { main: 1 = continue past attach, 2 = reattach }
+  GRtTid: UInt64;
+  GRtId1: UInt64;
+  GRtId2: UInt64;
+  GRtDetach: Int32;         { 1 = the worker detaches in between }
+
+{ Wait (bounded) until the variable reaches AWant. }
+function RtWaitFor(APtr: PRtI32; AWant: Int32): Boolean;
+var
+  N: Int;
+begin
+  N := 0;
+  while (APtr^ < AWant) and (N < RT_WAIT_STEPS) do
+  begin
+    Sleep(10);
+    N := N + 1;
+  end;
+  Result := APtr^ >= AWant;
+end;
+
+function RtCountRootsOf(AId: UInt64): Int;
+var
+  I: Int64;
+  E: Pointer;
+begin
+  Result := 0;
+  I := 0;
+  while I < FtCount() do
+  begin
+    E := OffP(FtEntries(), I * FtEntrySize());
+    if (EState(E) <> 0) and (EId(E) = AId) then
+      Result := Result + 1;
+    I := I + 1;
+  end;
+end;
+
+function RtCountThread(ATid: UInt64): Int;
+var
+  I, N, Sz: Int64;
+  Base: Pointer;
+begin
+  Result := 0;
+  N := Int64(RdU64(OffP(TtHdr(), 24)));
+  Sz := Int64(RdU32(OffP(TtHdr(), 16)));
+  Base := RdPtr(OffP(TtHdr(), 40));
+  I := 0;
+  while I < N do
+  begin
+    if RdU64(OffP(Base, I * Sz)) = ATid then
+      Result := Result + 1;
+    I := I + 1;
+  end;
+end;
+
+{ The worker body, run by a raw pthread and by a TThread: attach a root by
+  using a context, record what this thread is, wait (bounded) for the main
+  thread to look, then optionally detach, re-attach and wait again. }
+procedure RtWorkerBody;
+var
+  C: PSlotContext;
+begin
+  C := CtxCurrent();
+  GRtTid := FibreOsThreadId();
+  GRtId1 := C^.Id;
+  _AtomicAddInt32(@GRtPhase, 1);
+  RtWaitFor(@GRtGo, 1);
+  if GRtDetach <> 0 then
+  begin
+    _CtxDetachCurrentThread();
+    _AtomicAddInt32(@GRtPhase, 1);
+    RtWaitFor(@GRtGo, 2);
+    C := CtxCurrent();
+    GRtId2 := C^.Id;
+    _AtomicAddInt32(@GRtPhase, 1);
+    RtWaitFor(@GRtGo, 3);
+  end;
+end;
+
+procedure RtRawThread(AArg: Pointer);
+begin
+  RtWorkerBody();
+end;
+
+type
+  TRtThread = class(TThread)
+  protected
+    procedure Execute; override;
+  end;
+
+procedure TRtThread.Execute;
+begin
+  RtWorkerBody();
+end;
+
+procedure RtReset(ADetach: Int32);
+begin
+  GFail := '';
+  GRtPhase := 0;
+  GRtGo := 0;
+  GRtTid := 0;
+  GRtId1 := 0;
+  GRtId2 := 0;
+  GRtDetach := ADetach;
+end;
+
+{ Assert that root AId of thread ATid is published, as a root, and quiet. }
+procedure RtCheckPublished(AId, ATid: UInt64; const ALabel: string);
+var
+  E, TE: Pointer;
+begin
+  E := FtFind(AId);
+  ChkM(ALabel + ': root in the fibre table', E <> nil);
+  if E <> nil then
+  begin
+    Chk((1) = (Int64(EFlags(E) and 1)), ALabel + ': root flag');
+    Chk((0) = (Int64(EGen(E) and 1)), ALabel + ': Gen even');
+    Chk((2) = (Int64(EState(E))), ALabel + ': running');
+    Chk((Int64(ATid)) = (Int64(ECur(E))), ALabel + ': current thread');
+  end;
+  TE := TtFind(ATid);
+  ChkM(ALabel + ': thread in the thread table', TE <> nil);
+  if TE <> nil then
+  begin
+    ChkM(ALabel + ': RootCtx is the root',
+      (E <> nil) and (RdPtr(OffP(TE, 16)) = EContext(E)));
+    ChkM(ALabel + ': ActiveCtx is the root',
+      RdPtr(OffP(TE, 8)) = RdPtr(OffP(TE, 16)));
+  end;
+end;
+
+procedure RtCheckGone(AId, ATid: UInt64; const ALabel: string);
+var
+  N: Int;
+begin
+  { A thread's exit handlers may still be running when WaitFor returns. }
+  N := 0;
+  while ((RtCountRootsOf(AId) <> 0) or (RtCountThread(ATid) <> 0)) and
+        (N < RT_WAIT_STEPS) do
+  begin
+    Sleep(10);
+    N := N + 1;
+  end;
+  Chk((0) = (Int64(RtCountRootsOf(AId))), ALabel + ': root left the fibre table');
+  Chk((0) = (Int64(RtCountThread(ATid))), ALabel + ': thread left the thread table');
+end;
+
+procedure RtCheckAllEven;
+var
+  I: Int64;
+  E: Pointer;
+  Bad: Int;
+begin
+  Bad := 0;
+  I := 0;
+  while I < FtCount() do
+  begin
+    E := OffP(FtEntries(), I * FtEntrySize());
+    if (EState(E) <> 0) and ((EGen(E) and 1) <> 0) then
+      Bad := Bad + 1;
+    I := I + 1;
+  end;
+  Chk((0) = (Int64(Bad)), 'no entry with an odd Gen at rest');
+end;
+
+procedure TFibreTableTests.TestMainThreadHasExactlyOneRootEntry;
+var
+  C: PSlotContext;
+begin
+  GFail := '';
+  C := CtxCurrent();
+  AssertEquals('one entry for the main root', 1,
+    Int64(RtCountRootsOf(C^.Id)));
+  AssertEquals('one thread entry for the main thread', 1,
+    Int64(RtCountThread(FibreOsThreadId())));
+  RtCheckAllEven();
+  AssertEquals('first failure', '', GFail);
+end;
+
+procedure TFibreTableTests.TestRawPthreadRootPublishedWhileAlive;
+var
+  T: Int64;
+  Ok: Boolean;
+begin
+  RtReset(0);
+  T := 0;
+  AssertEquals('pthread_create', 0,
+    Int64(pthread_create(@T, nil, Pointer(@RtRawThread), nil)));
+  Ok := RtWaitFor(@GRtPhase, 1);
+  AssertTrue('the thread attached in time', Ok);
+  if Ok then
+  begin
+    AssertTrue('the thread id differs from main', GRtTid <> FibreOsThreadId());
+    RtCheckPublished(GRtId1, GRtTid, 'raw pthread');
+    RtCheckAllEven();
+  end;
+  GRtGo := 1;
+  pthread_join(T, nil);
+  RtCheckGone(GRtId1, GRtTid, 'raw pthread');
+  RtCheckAllEven();
+  AssertEquals('first failure', '', GFail);
+end;
+
+procedure TFibreTableTests.TestTThreadRootPublishedWhileAlive;
+var
+  Th: TRtThread;
+  Ok: Boolean;
+begin
+  RtReset(0);
+  Th := TRtThread.Create(False);
+  Ok := RtWaitFor(@GRtPhase, 1);
+  AssertTrue('the thread attached in time', Ok);
+  if Ok then
+  begin
+    RtCheckPublished(GRtId1, GRtTid, 'TThread');
+    RtCheckAllEven();
+  end;
+  GRtGo := 1;
+  Th.WaitFor();
+  Th.Free();
+  RtCheckGone(GRtId1, GRtTid, 'TThread');
+  RtCheckAllEven();
+  AssertEquals('first failure', '', GFail);
+end;
+
+procedure TFibreTableTests.TestDetachThenReattachGivesNewEntry;
+var
+  Th: TRtThread;
+begin
+  RtReset(1);
+  Th := TRtThread.Create(False);
+  AssertTrue('first attach', RtWaitFor(@GRtPhase, 1));
+  RtCheckPublished(GRtId1, GRtTid, 'first attach');
+  GRtGo := 1;
+  AssertTrue('detached', RtWaitFor(@GRtPhase, 2));
+  RtCheckGone(GRtId1, GRtTid, 'after detach');
+  GRtGo := 2;
+  AssertTrue('second attach', RtWaitFor(@GRtPhase, 3));
+  AssertTrue('a fresh context id', GRtId2 <> GRtId1);
+  RtCheckPublished(GRtId2, GRtTid, 'second attach');
+  AssertEquals('one thread entry', 1, Int64(RtCountThread(GRtTid)));
+  RtCheckAllEven();
+  GRtGo := 3;
+  Th.WaitFor();
+  Th.Free();
+  RtCheckGone(GRtId2, GRtTid, 'after exit');
+  RtCheckAllEven();
+  AssertEquals('first failure', '', GFail);
 end;
 
 initialization

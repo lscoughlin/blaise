@@ -66,12 +66,17 @@ unit runtime.fibretable;
   FreeBSD and Windows paths are written from the system documentation and are
   not exercised on this host.
 
-  ROOTS.  FiberEntryAddRoot (called from FiberCreateMain) registers the calling
-  thread's root context, claims the thread's thread-table entry and registers
-  a thread-exit handler that releases both.  Roots a thread attaches lazily
-  without ever calling FiberCreateMain (a foreign thread, a TThread thread that
-  only touches a fibre-local variable) are not in the table: runtime.context
-  does not call out when it attaches or tears down a root.
+  ROOTS.  FiberEntryAddRoot registers the calling thread's root context,
+  claims the thread's thread-table entry and registers a thread-exit handler
+  that releases both.  FiberCreateMain calls it for the main thread.  Every
+  other root (a foreign pthread, a TThread thread) is attached lazily by
+  runtime.context, which calls out on attach and on teardown: this unit's
+  initialization section installs FtRootAttached and FtRootDetached with
+  CtxSetRootHooks.  Attach publishes the root (FiberEntryAddRoot returns the
+  existing entry for the main thread, so nothing is registered twice).
+  Teardown (thread exit, or DetachCurrentThread) releases the root's entry and
+  the thread's entry before the context is freed; a later attach on the same
+  thread claims fresh ones.
 
   NOT HERE.  The Bound flag and BoundOsThread are written by the bound-fibre
   work; the Name field stays 0. }
@@ -608,9 +613,27 @@ end;
   Thread table
   --------------------------------------------------------------------------- }
 
-procedure FtThreadExitRelease(AArg: Pointer);
+{ Release the calling thread's thread-table entry (if it has one). }
+procedure FtThreadRelease;
 var
   TE: PThreadEntry;
+begin
+  TE := GFtThreadEntry;
+  GFtThreadEntry := nil;
+  if TE <> nil then
+  begin
+    TE^.OsThreadId := 0;
+    TE^.ActiveCtx := nil;
+    TE^.RootCtx := nil;
+    TE^.Flags := 0;
+    FtLock();
+    FtBumpGen(@g_thread_table);
+    FtUnlock();
+  end;
+end;
+
+procedure FtThreadExitRelease(AArg: Pointer);
+var
   RE: PFibreEntry;
 begin
   RE := GFtRootEntry;
@@ -624,18 +647,7 @@ begin
       RE^.Context := nil;
     FiberEntryRemove(RE);
   end;
-  TE := GFtThreadEntry;
-  GFtThreadEntry := nil;
-  if TE <> nil then
-  begin
-    TE^.OsThreadId := 0;
-    TE^.ActiveCtx := nil;
-    TE^.RootCtx := nil;
-    TE^.Flags := 0;
-    FtLock();
-    FtBumpGen(@g_thread_table);
-    FtUnlock();
-  end;
+  FtThreadRelease();
   GFtExitArmed := 0;
 end;
 
@@ -736,6 +748,31 @@ begin
   Result := E;
 end;
 
+{ runtime.context call-outs (CtxSetRootHooks).  Attach: the root is already
+  the active context. }
+procedure FtRootAttached(ACtx: PSlotContext);
+begin
+  if FiberEntryAddRoot(ACtx) <> nil then
+    if GFtThreadEntry <> nil then
+      GFtThreadEntry^.ActiveCtx := ACtx;
+end;
+
+{ Teardown: the context is still allocated.  The thread-exit handler stays
+  armed (a later attach re-claims and the handler is still registered). }
+procedure FtRootDetached(ACtx: PSlotContext);
+var
+  E: PFibreEntry;
+begin
+  E := PFibreEntry(ACtx^.Entry);
+  if E <> nil then
+  begin
+    if E = GFtRootEntry then
+      GFtRootEntry := nil;
+    FiberEntryRemove(E);
+  end;
+  FtThreadRelease();
+end;
+
 { ---------------------------------------------------------------------------
   The switch
   --------------------------------------------------------------------------- }
@@ -811,5 +848,6 @@ end;
 
 initialization
   FtInitTables();
+  CtxSetRootHooks(Pointer(@FtRootAttached), Pointer(@FtRootDetached));
 
 end.
