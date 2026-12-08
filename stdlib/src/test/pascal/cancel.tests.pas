@@ -34,9 +34,18 @@ type
     procedure TestNonCancellable_NestedBlocksCountAsOne;
     procedure TestIoDeadline_InCancelledFibre_StillTimesOut;
     procedure TestIoDeadline_InsideNonCancellable_StillTimesOut;
+    procedure TestMcPrompt_SleeperCancelledFromOtherWorker_DefaultPool;
+    procedure TestMcPrompt_SleeperCancelledFromOtherWorker_OwnPool;
+    procedure TestMcNonCancellable_ParkedNotWokenBySweep_DefaultPool;
+    procedure TestMcNonCancellable_ParkedNotWokenBySweep_OwnPool;
+    procedure TestMcDelivered_FinallySleepNotWokenBySweep_DefaultPool;
+    procedure TestMcDelivered_FinallySleepNotWokenBySweep_OwnPool;
   end;
 
 implementation
+
+uses
+  runtime.atomic;
 
 const
   AF_UNIX = 1;
@@ -421,6 +430,331 @@ begin
   ResetScheduler();
   c_close_fd(GPairA);
   c_close_fd(GPairB);
+end;
+
+{ --- 8. multicore: the sweep and the cancel-pending rules ------------------
+  Each scenario runs twice: under RunSchedulerMC(3) on the default pool
+  (GMcMode = 0) and on an own-threads pool started with three workers
+  (GMcMode = 1).  Every cross-fibre flag is an atomic counter; every wait is
+  bounded.  The decoy fibre is cancelled while the victim is parked, so the
+  cancel generation advances and every worker runs McSweepCancelled over its
+  own timer heap with the victim in it. }
+
+var
+  GMcMode: Int;
+  GMcPool: TSchedPool;
+  GMcVictim: TFiberTask;
+  GMcDecoy: TFiberTask;
+  GMcFlag1, GMcFlag2, GMcFlag3: Int;
+  GMcRaised, GMcDone, GMcDecoyRaised: Int;
+  GMcInnerAtRaise: Int;
+  GMcT0, GMcT1: Int64;
+  GMcElapsed1, GMcElapsed2: Int64;
+  GMcDrained: Boolean;
+
+{ Poll an atomic flag from a fibre (FiberSleep parks, so other workers run);
+  False if it is still zero after 5 s. }
+function McWaitFor(AFlag: Pointer): Boolean;
+var
+  Deadline: Int64;
+begin
+  Deadline := MonotonicNowNs() + Int64(5000000000);
+  while (_AtomicAddInt32(AFlag, 0) = 0) and (MonotonicNowNs() < Deadline) do
+    FiberSleep(1);
+  Result := _AtomicAddInt32(AFlag, 0) <> 0;
+end;
+
+{ Test thread: wait (bounded) until the own-threads pool has no live fibre. }
+function McWaitDrained(APool: TSchedPool): Boolean;
+var
+  Deadline: Int64;
+begin
+  Deadline := MonotonicNowNs() + Int64(15000000000);
+  while (APool.LiveCount() > 0) and (MonotonicNowNs() < Deadline) do
+    FiberSleep(1);
+  Result := APool.LiveCount() = 0;
+end;
+
+procedure McClearCounters;
+begin
+  GMcFlag1 := 0; GMcFlag2 := 0; GMcFlag3 := 0;
+  GMcRaised := 0; GMcDone := 0; GMcDecoyRaised := 0;
+  GMcInnerAtRaise := -1;
+  GMcElapsed1 := -1; GMcElapsed2 := -1;
+  GMcDrained := False;
+  GMcVictim := nil; GMcDecoy := nil;
+end;
+
+{ --- 8a. a long sleep is cut short from another worker ------------------- }
+
+procedure McPromptVictim(Arg: Pointer);
+begin
+  try
+    GMcT0 := MonotonicNowNs();
+    _AtomicAddInt32(@GMcFlag1, 1);
+    FiberSleep(100000);          { 100 s: only the cancel can end it early }
+  except
+    on E: EFiberCancelled do
+      _AtomicAddInt32(@GMcRaised, 1);
+  end;
+  GMcElapsed1 := MonotonicNowNs() - GMcT0;
+  _AtomicAddInt32(@GMcDone, 1);
+end;
+
+procedure McPromptDriver(Arg: Pointer);
+begin
+  if McWaitFor(@GMcFlag1) then
+    FiberSleep(20);              { let the victim park in its heap }
+  FiberCancel(GMcVictim);
+end;
+
+procedure McRunPrompt(AMode: Int);
+var
+  Driver: TFiberTask;
+begin
+  GMcMode := AMode;
+  McClearCounters();
+  if AMode = 1 then
+  begin
+    GMcPool := TSchedPool.Create();
+    GMcPool.Start(3, True);
+    GMcVictim := GMcPool.Spawn(@McPromptVictim, nil, 0);
+    Driver := GMcPool.Spawn(@McPromptDriver, nil, 0);
+    GMcDrained := McWaitDrained(GMcPool);
+    GMcPool.Shutdown();
+    GMcPool := nil;
+  end
+  else
+  begin
+    GMcVictim := SpawnFiber(@McPromptVictim, nil);
+    Driver := SpawnFiber(@McPromptDriver, nil);
+    RunSchedulerMC(3);
+    GMcDrained := True;
+    ResetScheduler();
+  end;
+  GMcVictim := nil;
+  GMcDecoy := nil;
+end;
+
+procedure TCancelTests.TestMcPrompt_SleeperCancelledFromOtherWorker_DefaultPool;
+begin
+  McRunPrompt(0);
+  AssertTrue('default pool drained', GMcDrained);
+  AssertEquals('cancel raised exactly once in the victim', 1, GMcRaised);
+  AssertEquals('victim ran to completion', 1, GMcDone);
+  AssertTrue('victim did not wait out its 100 s sleep',
+    GMcElapsed1 < Int64(10000000000));
+end;
+
+procedure TCancelTests.TestMcPrompt_SleeperCancelledFromOtherWorker_OwnPool;
+begin
+  McRunPrompt(1);
+  AssertTrue('own-threads pool drained', GMcDrained);
+  AssertEquals('cancel raised exactly once in the victim', 1, GMcRaised);
+  AssertEquals('victim ran to completion', 1, GMcDone);
+  AssertTrue('victim did not wait out its 100 s sleep',
+    GMcElapsed1 < Int64(10000000000));
+end;
+
+{ --- 8b. a fibre parked inside NonCancellable is not woken by the sweep -- }
+
+procedure McNcVictim(Arg: Pointer);
+begin
+  GMcT0 := MonotonicNowNs();
+  NonCancellable(
+    procedure
+    begin
+      _AtomicAddInt32(@GMcFlag1, 1);     { inside: cancel may arrive now }
+      FiberSleep(300);                   { parked inside the block }
+      GMcElapsed1 := MonotonicNowNs() - GMcT0;
+      _AtomicAddInt32(@GMcFlag2, 1);     { block finished }
+    end);
+  GMcT1 := MonotonicNowNs();
+  try
+    FiberSleep(10000);                   { first wait after the block }
+    _AtomicAddInt32(@GMcFlag3, 1);       { must not be reached }
+  except
+    on E: EFiberCancelled do
+    begin
+      _AtomicAddInt32(@GMcRaised, 1);
+      GMcInnerAtRaise := _AtomicAddInt32(@GMcFlag2, 0);
+    end;
+  end;
+  GMcElapsed2 := MonotonicNowNs() - GMcT1;
+  _AtomicAddInt32(@GMcDone, 1);
+end;
+
+procedure McDecoy(Arg: Pointer);
+begin
+  try
+    FiberSleep(100000);
+  except
+    on E: EFiberCancelled do
+      _AtomicAddInt32(@GMcDecoyRaised, 1);
+  end;
+end;
+
+procedure McNcDriver(Arg: Pointer);
+begin
+  if McWaitFor(@GMcFlag1) then
+  begin
+    FiberCancel(GMcVictim);      { pending: victim is parked inside the block }
+    FiberSleep(50);
+    FiberCancel(GMcDecoy);       { advances the cancel generation: every
+                                    worker sweeps while the victim is parked }
+  end;
+end;
+
+procedure McRunNonCancellable(AMode: Int);
+var
+  Decoy, Driver: TFiberTask;
+begin
+  GMcMode := AMode;
+  McClearCounters();
+  if AMode = 1 then
+  begin
+    GMcPool := TSchedPool.Create();
+    GMcPool.Start(3, True);
+    Decoy := GMcPool.Spawn(@McDecoy, nil, 0);
+    GMcDecoy := Decoy;
+    GMcVictim := GMcPool.Spawn(@McNcVictim, nil, 0);
+    Driver := GMcPool.Spawn(@McNcDriver, nil, 0);
+    GMcDrained := McWaitDrained(GMcPool);
+    GMcPool.Shutdown();
+    GMcPool := nil;
+  end
+  else
+  begin
+    GMcDecoy := SpawnFiber(@McDecoy, nil);
+    GMcVictim := SpawnFiber(@McNcVictim, nil);
+    Driver := SpawnFiber(@McNcDriver, nil);
+    RunSchedulerMC(3);
+    GMcDrained := True;
+    ResetScheduler();
+  end;
+  GMcVictim := nil;
+  GMcDecoy := nil;
+end;
+
+procedure TCancelTests.TestMcNonCancellable_ParkedNotWokenBySweep_DefaultPool;
+begin
+  McRunNonCancellable(0);
+  AssertTrue('default pool drained', GMcDrained);
+  AssertEquals('victim ran to completion', 1, GMcDone);
+  AssertEquals('the decoy was cancelled', 1, GMcDecoyRaised);
+  AssertEquals('inner block was not cut short (slept its full 300 ms)',
+    1, GMcFlag2);
+  AssertTrue('inner sleep not woken early by cancel or sweep',
+    GMcElapsed1 >= Int64(250000000));
+  AssertEquals('raised exactly once, after the block', 1, GMcRaised);
+  AssertEquals('the block had finished before the raise', 1, GMcInnerAtRaise);
+  AssertEquals('the code after the block was not reached', 0, GMcFlag3);
+  AssertTrue('raised at the first wait after the block, promptly',
+    GMcElapsed2 < Int64(5000000000));
+end;
+
+procedure TCancelTests.TestMcNonCancellable_ParkedNotWokenBySweep_OwnPool;
+begin
+  McRunNonCancellable(1);
+  AssertTrue('own-threads pool drained', GMcDrained);
+  AssertEquals('victim ran to completion', 1, GMcDone);
+  AssertEquals('the decoy was cancelled', 1, GMcDecoyRaised);
+  AssertEquals('inner block was not cut short (slept its full 300 ms)',
+    1, GMcFlag2);
+  AssertTrue('inner sleep not woken early by cancel or sweep',
+    GMcElapsed1 >= Int64(250000000));
+  AssertEquals('raised exactly once, after the block', 1, GMcRaised);
+  AssertEquals('the block had finished before the raise', 1, GMcInnerAtRaise);
+  AssertEquals('the code after the block was not reached', 0, GMcFlag3);
+  AssertTrue('raised at the first wait after the block, promptly',
+    GMcElapsed2 < Int64(5000000000));
+end;
+
+{ --- 8c. a delivered cancel does not make a later sleep wake early ------- }
+
+procedure McFinVictim(Arg: Pointer);
+begin
+  try
+    try
+      GMcT0 := MonotonicNowNs();
+      _AtomicAddInt32(@GMcFlag1, 1);
+      FiberSleep(100000);
+    finally
+      { unwinding after the delivered EFiberCancelled: a second sleep }
+      _AtomicAddInt32(@GMcFlag2, 1);
+      GMcT1 := MonotonicNowNs();
+      FiberSleep(400);
+      GMcElapsed1 := MonotonicNowNs() - GMcT1;
+    end;
+  except
+    on E: EFiberCancelled do
+      _AtomicAddInt32(@GMcRaised, 1);
+  end;
+  _AtomicAddInt32(@GMcDone, 1);
+end;
+
+procedure McFinDriver(Arg: Pointer);
+begin
+  if McWaitFor(@GMcFlag1) then
+    FiberSleep(20);
+  FiberCancel(GMcVictim);        { delivered: the victim wakes and unwinds }
+  if McWaitFor(@GMcFlag2) then
+  begin
+    FiberSleep(50);              { victim is inside its second sleep }
+    FiberCancel(GMcDecoy);       { sweep runs on every worker meanwhile }
+  end;
+end;
+
+procedure McRunFinally(AMode: Int);
+var
+  Driver: TFiberTask;
+begin
+  GMcMode := AMode;
+  McClearCounters();
+  if AMode = 1 then
+  begin
+    GMcPool := TSchedPool.Create();
+    GMcPool.Start(3, True);
+    GMcDecoy := GMcPool.Spawn(@McDecoy, nil, 0);
+    GMcVictim := GMcPool.Spawn(@McFinVictim, nil, 0);
+    Driver := GMcPool.Spawn(@McFinDriver, nil, 0);
+    GMcDrained := McWaitDrained(GMcPool);
+    GMcPool.Shutdown();
+    GMcPool := nil;
+  end
+  else
+  begin
+    GMcDecoy := SpawnFiber(@McDecoy, nil);
+    GMcVictim := SpawnFiber(@McFinVictim, nil);
+    Driver := SpawnFiber(@McFinDriver, nil);
+    RunSchedulerMC(3);
+    GMcDrained := True;
+    ResetScheduler();
+  end;
+  GMcVictim := nil;
+  GMcDecoy := nil;
+end;
+
+procedure TCancelTests.TestMcDelivered_FinallySleepNotWokenBySweep_DefaultPool;
+begin
+  McRunFinally(0);
+  AssertTrue('default pool drained', GMcDrained);
+  AssertEquals('cancel raised exactly once', 1, GMcRaised);
+  AssertEquals('victim ran to completion', 1, GMcDone);
+  AssertEquals('the decoy was cancelled', 1, GMcDecoyRaised);
+  AssertTrue('second sleep in the finally ran its full 400 ms (not woken early)',
+    GMcElapsed1 >= Int64(350000000));
+end;
+
+procedure TCancelTests.TestMcDelivered_FinallySleepNotWokenBySweep_OwnPool;
+begin
+  McRunFinally(1);
+  AssertTrue('own-threads pool drained', GMcDrained);
+  AssertEquals('cancel raised exactly once', 1, GMcRaised);
+  AssertEquals('victim ran to completion', 1, GMcDone);
+  AssertEquals('the decoy was cancelled', 1, GMcDecoyRaised);
+  AssertTrue('second sleep in the finally ran its full 400 ms (not woken early)',
+    GMcElapsed1 >= Int64(350000000));
 end;
 
 initialization
