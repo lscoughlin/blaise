@@ -14,6 +14,11 @@
   card P0-3: IThread, CurrentThread and DetachCurrentThread are the contract
   in docs/concurrency-api.adoc; no card changes a signature.
 
+  EXIT: the unit's finalization finishes the main thread's own root handle
+  and empties the registry.  The thread-exit hook that would otherwise do it
+  runs from exit(), after the unit's globals are released (macOS), when the
+  registry's memory may already be unmapped.
+
   FIVE KINDS OF HANDLE, ONE CLASS (TThreadHandle, exported only so that
   Classes.TThread can be one):
     * a scheduled fibre started through the handle (NewFiberThread): Start
@@ -807,5 +812,19 @@ finalization
     WaitFor on a TThread) gets no thread-exit hook, so its handle and the
     cancel token it owns would be left to the process; release them here. }
   FinishRoot(GMainCtxId);
+
+finalization
+  { The unit's globals are released with this unit, but the thread-exit hook
+    RootExitHook still runs afterwards on the main thread (macOS: dyld's TLV
+    finalisers run from exit(), after main_exit).  It would walk GReg, a block
+    by then freed and possibly unmapped (a registry past 256 entries is a
+    large mapping).  Finish this thread's own root handle now, while the
+    registry is valid, then empty the registry so a later hook finds nothing. }
+  if CtxRoot() <> nil then
+    FinishRoot(CtxRoot()^.Id);
+  pthread_mutex_lock(@GRegMtx[0]);
+  GRegN := 0;
+  SetLength(GReg, 0);
+  pthread_mutex_unlock(@GRegMtx[0]);
 
 end.
