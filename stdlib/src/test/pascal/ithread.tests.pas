@@ -55,16 +55,26 @@ var
   GCount: Int32;
   GTarget: IThread;
 
-procedure SpinUntilCount(AQ: TWaitQueue; AN: Int);
+{ Both spins are bounded (10 s) so a stalled peer fails the test instead of
+  hanging the run; the result says whether the condition was reached. }
+function SpinUntilCount(AQ: TWaitQueue; AN: Int): Boolean;
+var
+  Deadline: Int64;
 begin
-  while AQ.Count() < AN do
+  Deadline := MonotonicNowNs() + Int64(10000000000);
+  while (AQ.Count() < AN) and (MonotonicNowNs() < Deadline) do
     FiberSleep(1);
+  Result := AQ.Count() >= AN;
 end;
 
-procedure SpinUntilFlag(AFlag: Pointer);
+function SpinUntilFlag(AFlag: Pointer): Boolean;
+var
+  Deadline: Int64;
 begin
-  while _AtomicAddInt32(AFlag, 0) = 0 do
+  Deadline := MonotonicNowNs() + Int64(10000000000);
+  while (_AtomicAddInt32(AFlag, 0) = 0) and (MonotonicNowNs() < Deadline) do
     FiberSleep(1);
+  Result := _AtomicAddInt32(AFlag, 0) <> 0;
 end;
 
 { --- main thread -------------------------------------------------------------- }
@@ -254,15 +264,18 @@ begin
 end;
 
 procedure TIThreadTests.TestTerminateDedicatedWakesOsWait;
+var
+  Parked: Boolean;
 begin
   GFlag := 0;
   GCount := 0;
   GQ := TWaitQueue.Create();
   GH1 := NewDedicatedThread(@DedicatedParked, nil);
   GH1.Start();
-  SpinUntilCount(GQ, 1);
+  Parked := SpinUntilCount(GQ, 1);
   GH1.Terminate();
   GH1.WaitFor();
+  AssertTrue('dedicated thread parked within 10 s', Parked);
   AssertEquals('EFiberCancelled raised once in the OS wait', 1, GCount);
   AssertEquals('the later wait ran normally', 1, GFlag);
   AssertTrue('terminated', GH1.Terminated);
@@ -304,7 +317,7 @@ begin
   { a plain pthread: its context is a root context, not a dedicated handle }
   D := 0;
   pthread_create(@D, nil, Pointer(@RootBody), nil);
-  SpinUntilFlag(@GFlag);
+  AssertTrue('root thread published its handle within 10 s', SpinUntilFlag(@GFlag));
   R := GH1;
   AssertTrue('the dedicated thread has a handle', R <> nil);
   AssertTrue('the root handle is not finished', not R.Finished);

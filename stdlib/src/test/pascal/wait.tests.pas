@@ -13,7 +13,9 @@
 
   OS-context waiters are plain pthreads (no fibre, no scheduler), fibre
   waiters run under the scheduler.  Races are checked with per-iteration
-  equivalences and atomic counters, never with timing.
+  equivalences and atomic counters, never with timing.  Every spin is bounded
+  (10 s) and fails the test on timeout; the OS-thread race syncs on an announce
+  flag set just before Wait, never on queue state a timeout can erase.
 
   NATIVE BACKEND ONLY.  Self-registers via the initialization section. }
 
@@ -61,6 +63,8 @@ var
   GCancelIdx: Int32;
   GTok: TOsCancelToken;
   GFlag1, GFlag2: Int32;
+  GSpinGaveUp: Int32;                     { atomic: bounded spins that timed out }
+  GOsReady: Int32;                        { atomic: OS waiter is about to call Wait }
 
 procedure Reset;
 var
@@ -81,18 +85,33 @@ begin
   GRecN := 0;
   GFlag1 := 0;
   GFlag2 := 0;
+  GSpinGaveUp := 0;
+  GOsReady := 0;
 end;
 
+{ Every spin in this unit is bounded (10 s).  On timeout it gives up and
+  counts itself in GSpinGaveUp; each test asserts that count is zero, so a
+  stalled waiter fails the test with a message instead of hanging the run. }
 procedure SpinUntilCount(AQ: TWaitQueue; AN: Int);
+var
+  Deadline: Int64;
 begin
-  while AQ.Count() < AN do
+  Deadline := MonotonicNowNs() + Int64(10000000000);
+  while (AQ.Count() < AN) and (MonotonicNowNs() < Deadline) do
     FiberSleep(1);
+  if AQ.Count() < AN then
+    _AtomicAddInt32(@GSpinGaveUp, 1);
 end;
 
 procedure SpinUntilRec(AN: Int32);
+var
+  Deadline: Int64;
 begin
-  while _AtomicAddInt32(@GRecN, 0) < AN do
+  Deadline := MonotonicNowNs() + Int64(10000000000);
+  while (_AtomicAddInt32(@GRecN, 0) < AN) and (MonotonicNowNs() < Deadline) do
     FiberSleep(1);
+  if _AtomicAddInt32(@GRecN, 0) < AN then
+    _AtomicAddInt32(@GSpinGaveUp, 1);
 end;
 
 { Record a served waiter's id in service order. }
@@ -125,6 +144,7 @@ begin
   SpawnFiber(@FibreWaker, nil);
   RunScheduler();
   ResetScheduler();
+  AssertEquals('no bounded spin gave up', 0, Int(GSpinGaveUp));
   AssertEquals('waiter woken', Ord(wrWoken), GRes[0]);
   AssertEquals('wake reported a waiter', 1, GRes2[0]);
   AssertEquals('queue empty', 0, GQ.Count());
@@ -150,6 +170,7 @@ begin
   RunScheduler();
   ResetScheduler();
   pthread_join(T, nil);
+  AssertEquals('no bounded spin gave up', 0, Int(GSpinGaveUp));
   AssertEquals('OS waiter woken', Ord(wrWoken), GRes[0]);
   AssertEquals('wake reported a waiter', 1, GRes2[0]);
   AssertEquals('queue empty', 0, GQ.Count());
@@ -219,8 +240,13 @@ begin
     GQs[I].Free();
 end;
 
+{ The waiter announces itself through GOsReady immediately before it calls
+  Wait.  The test never looks at the queue: the waiter's own 1 ms deadline can
+  empty the queue before the test would observe it, so queue state is not a
+  safe signal. }
 procedure RaceOsWaiter(Arg: Pointer);
 begin
+  _AtomicAddInt32(@GOsReady, 1);
   GRes[0] := Ord(GQ.Wait(1));
 end;
 
@@ -228,8 +254,8 @@ procedure TWaitTests.TestTimeoutRaceOsThreads;
 var
   I: Int;
   T: Int64;
-  Start, Delay: Int64;
-  R: Boolean;
+  Start, Delay, Deadline: Int64;
+  R, Started: Boolean;
 begin
   GQ := TWaitQueue.Create();
   for I := 0 to 149 do
@@ -237,15 +263,18 @@ begin
     Reset();
     T := 0;
     pthread_create(@T, nil, Pointer(@RaceOsWaiter), nil);
-    while GQ.Count() < 1 do
-      FiberSleep(0);
-    { Land the wake around the 1 ms deadline. }
+    Deadline := MonotonicNowNs() + Int64(10000000000);
+    while (_AtomicAddInt32(@GOsReady, 0) = 0) and (MonotonicNowNs() < Deadline) do
+      ;
+    Started := _AtomicAddInt32(@GOsReady, 0) <> 0;
+    { Land the wake around the 1 ms deadline, measured from the announce. }
     Delay := Int64(700000) + Int64(I mod 60) * Int64(10000);
     Start := MonotonicNowNs();
     while MonotonicNowNs() - Start < Delay do
       ;
     R := GQ.WakeOne();
     pthread_join(T, nil);
+    AssertTrue('OS waiter reached Wait within 10 s', Started);
     AssertEquals('wake and waiter agree', Ord(R),
       Ord(GRes[0] = Ord(wrWoken)));
     AssertEquals('queue drained', 0, GQ.Count());
@@ -292,6 +321,7 @@ begin
   GCancelIdx := 2;
   SpawnFiber(@CancelOrchestrator, nil);
   RunSchedulerMC(4);
+  AssertEquals('no bounded spin gave up', 0, Int(GSpinGaveUp));
   AssertEquals('cancelled waiter saw the cancel', 1, GCancelled[2]);
   AssertEquals('first wake went to the head', 1, GOrder[0]);
   AssertEquals('second wake skipped the cancelled one', 3, GOrder[1]);
@@ -306,6 +336,7 @@ begin
   GCancelIdx := 1;
   SpawnFiber(@CancelOrchestrator, nil);
   RunSchedulerMC(4);
+  AssertEquals('no bounded spin gave up', 0, Int(GSpinGaveUp));
   AssertEquals('cancelled head saw the cancel', 1, GCancelled[1]);
   AssertEquals('first wake went past the head', 2, GOrder[0]);
   AssertEquals('second wake', 3, GOrder[1]);
@@ -341,6 +372,7 @@ begin
   GTasks[0] := SpawnFiber(@OnceWaiter, nil);
   SpawnFiber(@OnceCanceller, nil);
   RunSchedulerMC(2);
+  AssertEquals('no bounded spin gave up', 0, Int(GSpinGaveUp));
   AssertEquals('first wait raised', 1, GFlag1);
   AssertEquals('second wait ran to completion', 1, GFlag2);
   AssertEquals('second wait timed out, no second raise',
@@ -366,17 +398,22 @@ end;
 
 procedure TWaitTests.TestCancelDeliveredOnceOs;
 var
-  T: Int64;
+  T, Deadline: Int64;
+  Queued: Boolean;
 begin
   Reset();
   GQ := TWaitQueue.Create();
   GTok := TOsCancelToken.Create();
   T := 0;
   pthread_create(@T, nil, Pointer(@OnceOsBody), nil);
-  while GQ.Count() < 1 do
+  Deadline := MonotonicNowNs() + Int64(10000000000);
+  while (GQ.Count() < 1) and (MonotonicNowNs() < Deadline) do
     FiberSleep(1);
+  Queued := GQ.Count() >= 1;
+  { Cancel even on timeout, so the OS thread cannot be left parked for the join. }
   GTok.RequestCancel();
   pthread_join(T, nil);
+  AssertTrue('OS waiter queued within 10 s', Queued);
   AssertEquals('first wait raised', 1, GFlag1);
   AssertEquals('second wait ran to completion', 1, GFlag2);
   AssertEquals('second wait timed out, no second raise',
@@ -458,6 +495,7 @@ begin
   GQ := TWaitQueue.Create();
   SpawnFiber(@MixedOrchestrator, nil);
   RunSchedulerMC(4);
+  AssertEquals('no bounded spin gave up', 0, Int(GSpinGaveUp));
   AssertEquals('1st served', 1, GOrder[0]);
   AssertEquals('2nd served', 2, GOrder[1]);
   AssertEquals('3rd served', 3, GOrder[2]);

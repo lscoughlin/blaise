@@ -193,6 +193,7 @@ procedure FifoOrchestrator(Arg: Pointer);
 var
   T: array[0..3] of Int64;
   I: Int;
+  Deadline: Int64;
 begin
   GM.Lock();
   { Waiters 1..4 alternate fibre, OS thread, fibre, OS thread; each is given
@@ -209,7 +210,9 @@ begin
     FiberSleep(40);
   end;
   GM.Unlock();
-  while _AtomicAddInt32(@GRecN, 0) < 4 do
+  { Bounded (10 s): a stalled waiter leaves GRecN short, which the test reports. }
+  Deadline := MonotonicNowNs() + Int64(10000000000);
+  while (_AtomicAddInt32(@GRecN, 0) < 4) and (MonotonicNowNs() < Deadline) do
     FiberSleep(1);
   pthread_join(T[1], nil);
   pthread_join(T[3], nil);
@@ -348,6 +351,8 @@ begin
 end;
 
 procedure HandOffOrchestrator(Arg: Pointer);
+var
+  Deadline: Int64;
 begin
   GM.Lock();
   GTasks[0] := SpawnFiber(@HandOffWaiter, nil);
@@ -362,7 +367,10 @@ begin
     FiberCancel(GTasks[0]);       { cancelled first ... }
     GM.Unlock();                  { ... so Unlock must find nobody }
   end;
-  while GRes[0] = -1 do
+  { Bounded (10 s): if the waiter never reports, GRes[0] stays -1 and the
+    test's 'waiter finished' assertion fails instead of the run hanging. }
+  Deadline := MonotonicNowNs() + Int64(10000000000);
+  while (GRes[0] = -1) and (MonotonicNowNs() < Deadline) do
     FiberSleep(1);
 end;
 
