@@ -35,6 +35,7 @@ type
     procedure TestMc_TimersFireUnderMulticore;
     procedure TestMc_CancellationUnderMulticore;
     procedure TestMc_FailureContainedPerFiber;
+    procedure TestMc_InjectedFibreStartsAmidYieldChurn;
   end;
 
 implementation
@@ -202,6 +203,73 @@ begin
   AssertEquals('its message was recorded', 'mc-boom', Boomer.FailMessage);
   AssertEquals('all survivors ran their finally blocks',
     100, GMcFinallyRan);
+end;
+
+{ --- injector fairness ------------------------------------------------------- }
+
+const
+  CHURN_FIBRES = 4;
+  CHURN_CAP = 2000000;          { yields per churn fibre: a ceiling, so a starved
+                                  injector fails the assertion rather than hangs }
+  START_BOUND = 8 * 16;         { yields allowed between the spawn and the start }
+
+var
+  GChurnYields: Int;            { atomic: total yields by the churn fibres }
+  GLateStarted: Int;            { atomic: 1 once the injected fibre has begun }
+  GLateAtStart: Int;            { GChurnYields when the injected fibre began }
+
+procedure InjChurnBody(AArg: Pointer);
+var
+  I: Int;
+begin
+  I := 0;
+  while (_AtomicAddInt32(@GLateStarted, 0) = 0) and (I < CHURN_CAP) do
+  begin
+    _AtomicAddInt32(@GChurnYields, 1);
+    FiberYield();
+    I := I + 1;
+  end;
+end;
+
+procedure InjLateBody(AArg: Pointer);
+begin
+  GLateAtStart := _AtomicAddInt32(@GChurnYields, 0);
+  _AtomicAddInt32(@GLateStarted, 1);
+end;
+
+{ One worker whose own deque never empties (the churn fibres only yield) and a
+  fibre injected from outside the pool: it must start within a bounded number
+  of yields.  Asserted by counter, not wall clock. }
+procedure TSchedulerMcTests.TestMc_InjectedFibreStartsAmidYieldChurn;
+var
+  P: TSchedPool;
+  I, AtSpawn: Int;
+  Spin: Int64;
+begin
+  GChurnYields := 0;
+  GLateStarted := 0;
+  GLateAtStart := 0;
+  P := TSchedPool.Create();
+  P.Start(1, True);
+  for I := 1 to CHURN_FIBRES do
+    P.Spawn(@InjChurnBody, nil, 0);
+  Spin := 0;
+  while (_AtomicAddInt32(@GChurnYields, 0) < 1000) and (Spin < 2000000000) do
+    Spin := Spin + 1;
+  AssertTrue('the churn is running', _AtomicAddInt32(@GChurnYields, 0) >= 1000);
+  AtSpawn := _AtomicAddInt32(@GChurnYields, 0);
+  P.Spawn(@InjLateBody, nil, 0);       { from this OS thread: the injector }
+  Spin := 0;
+  while (_AtomicAddInt32(@GLateStarted, 0) = 0) and (P.LiveCount() > 0) and
+    (Spin < 4000000000) do
+    Spin := Spin + 1;
+  AssertEquals('the injected fibre started', 1, _AtomicAddInt32(@GLateStarted, 0));
+  AssertTrue('it started within a bounded number of yields (waited ' +
+    IntToStr(GLateAtStart - AtSpawn) + ')',
+    GLateAtStart - AtSpawn <= START_BOUND);
+  while (P.LiveCount() > 0) and (Spin < 4000000000) do
+    Spin := Spin + 1;
+  P.Shutdown();
 end;
 
 initialization
