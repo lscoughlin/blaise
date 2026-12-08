@@ -599,6 +599,16 @@ A per-worker 4-ary min-heap keyed by absolute deadline (`clock_gettime`,
 concurrency scope timeouts. The nearest deadline bounds the reactor wait so
 timers fire promptly without a dedicated timer thread.
 
+A timed park (`FiberParkCurrentTimed`, used by every timed wait on a wait queue
+and by the timed mutex `Lock`) puts the task in the same heap as well as in the
+wake structure of the primitive it waits on, and is published as Blocked in the
+fibre table.  A `FiberResume` and the deadline claim the park with one
+compare-and-swap on the task's park word, so the fibre is resumed exactly once.
+The heap belongs to its worker, so a resume from another thread only records its
+claim and wakes the pool; the owning worker takes the task out of its heap and
+enqueues it.  Because the scheduler sees the wait, the single-worker
+`RunScheduler` sleeps to the deadline instead of reporting a stall.
+
 [#scheduler-cancellation]
 === Cancellation and structured concurrency
 
