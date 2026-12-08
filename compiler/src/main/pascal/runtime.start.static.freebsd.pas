@@ -43,6 +43,13 @@ unit runtime.start.static.freebsd;
 //     [ TLS block: memsz bytes ][ TCB: 8-byte self-pointer ]
 //   tp = block + memsz_aligned ; %fs = tp ; *(void**)tp = tp.
 
+//
+// Also provides elf_aux_info for this libc-free build, answering the three
+// requests (AT_PHDR, AT_PHENT, AT_PHNUM) the layout seam's _TlsTemplate
+// (rtl.platform.layout.freebsd) makes to find PT_TLS, from the same ELF header
+// SetupTLS reads.  runtime.context copies that template into each slot
+// context (docs/runtime-abi.adoc).
+
 interface
 
 uses
@@ -66,6 +73,13 @@ var
   Returns nil when the program has no TLS. }
 function BuildThreadTLS: Pointer;
 
+{ libc's elf_aux_info for the --static build, which has no libc to supply it.
+  Answers only what the layout seam's _TlsTemplate asks for: AT_PHDR (a
+  pointer), AT_PHENT and AT_PHNUM (ints), read from this binary's own ELF
+  header at the fixed load base, as SetupTLS does.  Returns 0, or an errno
+  value (22, EINVAL) for any other request. }
+function elf_aux_info(Aux: Int32; Buf: Pointer; BufLen: Int32): Int32;
+
 { Unmap a TLS block created by BuildThreadTLS, given the thread pointer it
   returned.  Used to reclaim the block when thread creation fails after the TLS
   was built (the offset from TP back to the mmap base is the same alignment math
@@ -81,6 +95,7 @@ implementation
 type
   PPointer = ^Pointer;
   PInt64   = ^Int64;
+  PInt32S  = ^Int32;
 
 const
   AMD64_SET_FSBASE = 129;     { sysarch op — install the %fs base (verified vs
@@ -207,6 +222,25 @@ begin
   TpSlot := PPointer(Tp);
   TpSlot^ := Tp;
   SetFsBase(Tp);
+end;
+
+function elf_aux_info(Aux: Int32; Buf: Pointer; BufLen: Int32): Int32;
+var
+  Off: Int64;
+  EntSize, Num: ^UInt16;
+begin
+  Result := 0;
+  Off := PInt64(Pointer(ELF_LOAD_BASE + EH_PHOFF))^;
+  EntSize := Pointer(ELF_LOAD_BASE + EH_PHENTSIZE);
+  Num := Pointer(ELF_LOAD_BASE + EH_PHNUM);
+  if (Aux = 3) and (BufLen >= 8) then
+    PInt64(Buf)^ := ELF_LOAD_BASE + Off
+  else if (Aux = 4) and (BufLen >= 4) then
+    PInt32S(Buf)^ := EntSize^
+  else if (Aux = 5) and (BufLen >= 4) then
+    PInt32S(Buf)^ := Num^
+  else
+    Result := 22;
 end;
 
 { Build a per-thread TLS block from the template captured at startup and return

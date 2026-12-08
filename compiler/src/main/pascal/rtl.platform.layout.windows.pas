@@ -16,6 +16,11 @@ unit rtl.platform.layout.windows;
 // The flag and whence values below are the ones the shared code passes
 // through to the adapter, and the struct accessors are never reached on
 // Windows; they report themselves if they are.
+//
+// _TlsTemplate (flat, like _FiberStackBounds) reports the program's TLS
+// template from the image's TLS directory.  runtime.context copies it into each
+// slot context.  Written from the PE format and the linker's own TLS directory
+// and not yet exercised on Windows.
 
 interface
 
@@ -74,6 +79,13 @@ procedure _ParkWake(AAddr: Pointer; ACount: Int32);
   which is always the thread's own. }
 procedure _FiberStackBounds(out ABase, ALimit: Pointer);
 procedure _FiberSetStackBounds(ABase, ALimit: Pointer);
+
+{ The program's TLS template, for the slot block of a fibre-local context
+  (runtime.context; docs/runtime-abi.adoc, "What SlotPointer points at"): the
+  address of the initial image, the initialised byte count, the total size
+  (.tdata + .tbss) and the alignment.  A program with no threadvar reports a
+  zero total size. }
+procedure _TlsTemplate(out AImage: Pointer; out AFileSz, AMemSz, AAlign: Int64);
 
 { Socket-layer constants (Net.Sockets, async.io), as the POSIX-named socket
   leaves in runtime.net.windows take them: Winsock's own values where
@@ -279,6 +291,59 @@ asm
     movq %rdi, %gs:8
     movq %rsi, %gs:16
     ret
+end;
+
+type
+  PInt32T = ^Int32;
+
+function W32GetModuleHandleA(AName: PChar): Pointer;
+  external 'kernel32' name 'GetModuleHandleA';
+
+{ PE: the image's TLS directory (IMAGE_TLS_DIRECTORY64, data directory 9):
+  StartAddressOfRawData, EndAddressOfRawData, AddressOfIndex,
+  AddressOfCallBacks (8 bytes each), SizeOfZeroFill and Characteristics (4
+  each; bits 20-23 hold the alignment as a power of two plus one).  The linker
+  rebases the four pointers (blaise.linker.pe), so after loading they are
+  run-time addresses; the code accepts an unrebased one as well, by taking an
+  address outside the loaded image to be relative to the preferred base. }
+procedure _TlsTemplate(out AImage: Pointer; out AFileSz, AMemSz, AAlign: Int64);
+var
+  Base: Int64;
+  Hdr, Dir: PChar;
+  Lfanew, DirRva, ImgBase, ImgSize, Start, Stop, Zero, Chars, Shift: Int64;
+begin
+  AImage := nil;
+  AFileSz := 0;
+  AMemSz := 0;
+  AAlign := 16;
+  Base := Int64(UInt(W32GetModuleHandleA(nil)));
+  if Base = 0 then Exit;
+  Hdr := PChar(Pointer(Base));
+  Lfanew := PInt32T(Pointer(Hdr + $3C))^;
+  Hdr := PChar(Pointer(Base + Lfanew));
+  { PE signature (4) + COFF header (20), then the optional header: ImageBase
+    at +24, SizeOfImage at +56, data directories from +112. }
+  ImgBase := PInt64(Pointer(Hdr + 4 + 20 + 24))^;
+  ImgSize := PInt32T(Pointer(Hdr + 4 + 20 + 56))^;
+  DirRva := PInt32T(Pointer(Hdr + 4 + 20 + 112 + 9 * 8))^;
+  if DirRva = 0 then Exit;
+  Dir := PChar(Pointer(Base + DirRva));
+  Start := PInt64(Pointer(Dir))^;
+  Stop := PInt64(Pointer(Dir + 8))^;
+  Zero := PInt32T(Pointer(Dir + 32))^;
+  Chars := PInt32T(Pointer(Dir + 36))^;
+  if (Start < Base) or (Start >= Base + ImgSize) then
+  begin
+    Start := Start - ImgBase + Base;
+    Stop := Stop - ImgBase + Base;
+  end;
+  if Stop <= Start then Exit;
+  AImage := Pointer(Start);
+  AFileSz := Stop - Start;
+  AMemSz := AFileSz + Zero;
+  Shift := (Chars shr 20) and $F;
+  if Shift > 0 then
+    AAlign := Int64(1) shl (Shift - 1);
 end;
 
 function _SolSocket: Int32;

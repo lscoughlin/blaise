@@ -47,8 +47,19 @@ unit async.fibers.context;
 // FiberSwitch points at the incoming fiber's stack through the
 // _FiberSetStackBounds seam (Windows keeps them in the thread environment
 // block; the POSIX layouts ignore them).
+//
+// FIBRE-LOCAL STORAGE (docs/runtime-abi.adoc, runtime.context): every fibre
+// owns a slot context, created by FiberSpawn and freed by FiberFree; the
+// main-context pseudo-fibre uses its thread's root context.  FiberSwitch saves
+// the outgoing fibre's active-context pointer next to the exception pair and,
+// as the completion step after the register swap, installs the context of the
+// fibre that is running (the resumed fibre's own, or in FiberTrampoline the
+// new fibre's), so g_active_ctx always names the stack the thread is on.
 
 interface
+
+uses
+  runtime.context;
 
 type
   { Saved context.  SP is the register context (the callee-saved registers
@@ -60,12 +71,18 @@ type
     those are per OS thread and shared by every fiber on it, so FiberSwitch
     saves the outgoing fiber's pair here and reinstates the incoming
     fiber's.  Without that, a try across a suspension chains frames across
-    fiber stacks and a raise longjmps into a suspended or stale frame. }
+    fiber stacks and a raise longjmps into a suspended or stale frame.
+
+    SlotCtx is the fibre's active-context pointer (runtime.context
+    g_active_ctx), saved at a switch away.  It comes AFTER the exception pair:
+    FiberSwapAsm reads and writes SP only, so adding a field changes nothing
+    it assumes. }
   PFiberContext = ^TFiberContext;
   TFiberContext = record
     SP: Pointer;
     ExcTop: Pointer;
     ExcCurrent: Pointer;
+    SlotCtx: Pointer;
   end;
 
   { Fiber entry procedure. }
@@ -188,11 +205,14 @@ type
     Total: Int64;
   end;
 
-{ GCurrentFiber stays unmarked: the active context pointer supersedes it.
+{ [NativeTLS] GCurrentFiber: read by FiberSwitch and by FiberTrampoline before
+  the incoming fibre has any context installed, and the switch routine must not
+  touch a fibre-local threadvar (runtime-abi.adoc, "What stays in native TLS",
+  rule 1).  It stays per OS thread, as it is today.
   [NativeTLS] GStackPool/GStackPoolCount: a per-OS-thread cache of retired fibre
   stack mappings. }
 threadvar
-  GCurrentFiber: PFiber;
+  [NativeTLS] GCurrentFiber: PFiber;
   [NativeTLS] GStackPool: PStackNode;
   [NativeTLS] GStackPoolCount: Int;
 
@@ -356,6 +376,9 @@ var
   Arg: Pointer;
 begin
   F := GCurrentFiber;
+  { Completion step of the switch that started this fibre: its own context
+    becomes the active one. }
+  CtxInstall(PSlotContext(F^.Ctx.SlotCtx));
   Proc := F^.EntryProc;
   Arg := F^.EntryArg;
   Proc(Arg);
@@ -382,9 +405,12 @@ begin
   if Base = nil then
     Exit(nil);
   F := GetMem(SizeOf(TFiber));
-  { Fresh fiber: empty exception chain, no current exception (P1). }
+  { Fresh fiber: empty exception chain, no current exception (P1), and its
+    own slot context, created now so a fibre that never touches a threadvar
+    costs one allocation and no check. }
   F^.Ctx.ExcTop := nil;
   F^.Ctx.ExcCurrent := nil;
+  F^.Ctx.SlotCtx := CtxCreate();
   F^.StackBase := Base;
   F^.StackTotal := Total;
   F^.EntryProc := AProc;
@@ -443,6 +469,9 @@ begin
     away; start empty. }
   F^.Ctx.ExcTop := nil;
   F^.Ctx.ExcCurrent := nil;
+  { The main context runs on the thread's own stack: it uses the thread's root
+    context (attached here if the thread has none yet). }
+  F^.Ctx.SlotCtx := CtxCurrent();
   F^.StackBase := nil;
   F^.StackTotal := 0;
   F^.EntryProc := nil;
@@ -465,12 +494,18 @@ begin
   AFrom^.Ctx.ExcCurrent := _ExcGetCurrent();
   _ExcSetTop(ATo^.Ctx.ExcTop);
   _ExcSetCurrent(ATo^.Ctx.ExcCurrent);
+  { Save the outgoing active-context pointer.  Reading it (rather than
+    trusting what was stored) keeps a root that was detached meanwhile from
+    being reinstated. }
+  AFrom^.Ctx.SlotCtx := CtxActive();
   GCurrentFiber := ATo;
   _FiberSetStackBounds(ATo^.OsStackBase, ATo^.OsStackLimit);
   FiberSwapAsm(@AFrom^.Ctx, @ATo^.Ctx);
   { Someone switched back into AFrom: it is current again (its resumer's
     FiberSwitch already set GCurrentFiber := AFrom and reinstated AFrom's
-    exception state before the swap). }
+    exception state before the swap).  The completion step: on this thread,
+    which may not be the one AFrom left, AFrom's own context becomes active. }
+  CtxInstall(PSlotContext(AFrom^.Ctx.SlotCtx));
 end;
 
 function CurrentFiber: PFiber;
@@ -486,8 +521,14 @@ end;
 procedure FiberFree(AFib: PFiber);
 begin
   if AFib = nil then Exit;
+  { A spawned fibre's own context goes with its stack; the main-context
+    pseudo-fibre (no stack of its own) only borrows its thread's root, which
+    the thread owns and which may already be gone. }
   if AFib^.StackBase <> nil then
+  begin
     FiberStackReturn(AFib^.StackBase, AFib^.StackTotal);
+    CtxFree(PSlotContext(AFib^.Ctx.SlotCtx));
+  end;
   FreeMem(AFib);
 end;
 
