@@ -61,6 +61,8 @@ type
     procedure TestTimedCancelDeliveredOnce_OwnPool;
     procedure TestTimedWaitInNonCancellableNotCutShort_RunScheduler;
     procedure TestTimedWaitInNonCancellableNotCutShort_OwnPool;
+    { card B5c: a cancel racing the waiter's commit to park is never lost }
+    procedure TestCancelRacesParkCommit_OwnPool;
   end;
 
 implementation
@@ -825,6 +827,75 @@ end;
 procedure TWaitTests.TestTimedWaitInNonCancellableNotCutShort_OwnPool;
 begin
   Self.TimedNonCancellableIn(2);
+end;
+
+{ Cancel racing the waiter's commit to park (card B5c).  The canceller spins
+  on the queue count WITHOUT sleeping and cancels the moment the waiter is
+  enqueued, which lands in the waiter's window between its CancelPending check
+  and its park.  A cancel that falls in that window used to be lost: the timed
+  park slept to its 15 s deadline.  Each trial is bounded; a trial whose waiter
+  does not finish within 5 s counts as a lost wake and ends the test. }
+var
+  GRaceTask: TFiberTask;
+  GRaceDone: Int32;
+  GRaceRaised: Int32;
+
+procedure CommitWaiter(Arg: Pointer);
+begin
+  try
+    GQ.Wait(15000);
+  except
+    on E: EFiberCancelled do
+      _AtomicAddInt32(@GRaceRaised, 1);
+  end;
+  _AtomicAddInt32(@GRaceDone, 1);
+end;
+
+procedure CommitCanceller(Arg: Pointer);
+var
+  Deadline: Int64;
+begin
+  Deadline := MonotonicNowNs() + Int64(10000000000);
+  while (GQ.Count() < 1) and (MonotonicNowNs() < Deadline) do
+    ;
+  if GQ.Count() < 1 then
+    _AtomicAddInt32(@GSpinGaveUp, 1);
+  FiberCancel(GRaceTask);
+end;
+
+procedure TWaitTests.TestCancelRacesParkCommit_OwnPool;
+const
+  TRIALS = 300;
+var
+  I: Int;
+  Lost: Boolean;
+  Deadline: Int64;
+begin
+  Reset();
+  GRaceDone := 0;
+  GRaceRaised := 0;
+  GQ := TWaitQueue.Create();
+  BeginMode(2);
+  Lost := False;
+  I := 0;
+  while (I < TRIALS) and (not Lost) do
+  begin
+    GRaceTask := GPool.Spawn(@CommitWaiter, nil, 0);
+    GPool.Spawn(@CommitCanceller, nil, 0);
+    Deadline := MonotonicNowNs() + Int64(5000000000);
+    while (_AtomicAddInt32(@GRaceDone, 0) < I + 1) and
+          (MonotonicNowNs() < Deadline) do
+      FiberSleep(1);
+    Lost := _AtomicAddInt32(@GRaceDone, 0) < I + 1;
+    I := I + 1;
+  end;
+  EndMode(2);
+  AssertFalse('a cancel racing the park commit was lost', Lost);
+  AssertEquals('no bounded spin gave up', 0, Int(GSpinGaveUp));
+  AssertEquals('every trial raised the cancel exactly once', TRIALS,
+    Int(GRaceRaised));
+  AssertEquals('queue empty', 0, GQ.Count());
+  GQ.Free();
 end;
 
 initialization

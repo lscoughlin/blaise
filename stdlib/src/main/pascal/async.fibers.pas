@@ -838,6 +838,12 @@ begin
   Self.ParkWord := 0;
   Self.PinnedHead := nil;
   Self.PinnedTail := nil;
+  { The pinned queue's mutex MUST be initialised: a zeroed pthread_mutex_t is a
+    valid mutex on glibc but NOT on macOS (lock returns EINVAL and excludes
+    nothing), which let two threads race PinnedPush/PinnedPop on the queue's
+    head and tail (card B5c: EXC_BAD_ACCESS at 0x28, the NextReady store through
+    a nil tail). }
+  pthread_mutex_init(@Self.PinnedMtx[0], nil);
   Self.PickTick := 0;
 end;
 
@@ -1343,17 +1349,21 @@ end;
 procedure ScheduleRunnable(ATask: TFiberTask);
 var
   P: TSchedPool;
+  BW: TWorker;
 begin
   ATask.State := fsReady;
   P := ATask.Pool;
   if P.Multicore then
   begin
     { A bound fibre resumes only on its worker: its pinned queue, not the
-      injector, so no other worker can take it. }
-    if ATask.BoundWorker <> nil then
+      injector, so no other worker can take it.  BoundWorker is read ONCE: the
+      fibre's own thread clears it in FiberUnbind, so a second read could see
+      nil after the first saw the worker. }
+    BW := ATask.BoundWorker;
+    if BW <> nil then
     begin
-      PinnedPush(ATask.BoundWorker, ATask);
-      WakeWorker(ATask.BoundWorker);
+      PinnedPush(BW, ATask);
+      WakeWorker(BW);
       if GReactor <> nil then
         GReactor.Wake();
       Exit;
@@ -1433,6 +1443,18 @@ begin
     Exit;
   end;
 
+  { Re-check the cancel AFTER publishing PK_PARKING (card B5c).  The caller
+    tested CancelPending before the commit; a FiberCancel in between saw
+    State <> fsBlocked and relied on this re-check or on the PK_PARKING it
+    finds (it resumes whenever ParkState <> PK_RUNNING).  Withdraw the park
+    and raise rather than sleep on a wake nobody will send. }
+  if CancelPending(T) then
+  begin
+    T.ParkState := PK_RUNNING;
+    ObserveCancel(T);
+    Exit;
+  end;
+
   T.State := fsBlocked;
   T.Fib^.ParkAs := FST_BLOCKED;
   FiberSwitch(T.Fib, W.SchedFib);
@@ -1458,6 +1480,14 @@ begin
   { Commit to parking exactly as FiberParkCurrent does; a notification that
     raced in ends the wait without parking (and without touching the heap). }
   if not _AtomicCASPtr(@T.ParkState, Pointer(PK_RUNNING), Pointer(PK_PARKING)) then
+  begin
+    T.ParkState := PK_RUNNING;
+    ObserveCancel(T);
+    Exit(True);
+  end;
+
+  { Re-check the cancel after publishing PK_PARKING; see FiberParkCurrent. }
+  if CancelPending(T) then
   begin
     T.ParkState := PK_RUNNING;
     ObserveCancel(T);
@@ -1595,6 +1625,9 @@ begin
     FiberEntryFlag(T.TabEntry, T.TabId, FFLAG_BOUND, False);
     if (T.TabEntry <> nil) and (T.TabEntry^.Id = T.TabId) then
       T.TabEntry^.BoundOsThread := 0;
+    { Cleared by the fibre itself while it runs.  A resumer reads BoundWorker
+      only after winning the park CAS, i.e. while the fibre is parked, and reads
+      it once (ScheduleRunnable, McPushOwn). }
     T.BoundWorker := nil;
   end;
   Result := True;
@@ -1702,8 +1735,17 @@ begin
 
   { A fiber parked on a sync primitive (fsBlocked) must be woken so it observes
     the cancellation at its suspension point.  FiberResume is thread-safe and
-    idempotent via the park handshake. }
-  if ATask.State = fsBlocked then
+    idempotent via the park handshake.
+
+    A fibre may be committing to park right now: it checked CancelPending
+    (clear) and has published PK_PARKING but not yet fsBlocked.  The state
+    word, not fsBlocked, tells whether a park has been committed; resuming
+    whenever it is not PK_RUNNING reaches that fibre, which re-checks the
+    cancel after its commit (FiberParkCurrent*) and so cannot sleep on a lost
+    wake.  The fence orders the Cancelled store before the ParkState load (a
+    Dekker pair with the park CAS).  Card B5c. }
+  _AtomicAddInt64(@ATask.ParkState, 0);
+  if (ATask.State = fsBlocked) or (ATask.ParkState <> PK_RUNNING) then
   begin
     FiberResume(ATask);
     if not ATask.Pool.Multicore then
@@ -1761,9 +1803,11 @@ begin
   { Publish the re-arm before any wake, as FiberCancel publishes Cancelled. }
   ATask.CancelDelivered := False;
 
-  { Same wake routes as FiberCancel: a fibre parked on a sync primitive is
-    resumed; a sleeper is pulled from its owning worker's timer heap. }
-  if ATask.State = fsBlocked then
+  { Same wake routes as FiberCancel (a fibre committing to park included): a
+    fibre parked on a sync primitive is resumed; a sleeper is pulled from its
+    owning worker's timer heap. }
+  _AtomicAddInt64(@ATask.ParkState, 0);
+  if (ATask.State = fsBlocked) or (ATask.ParkState <> PK_RUNNING) then
   begin
     FiberResume(ATask);
     if not ATask.Pool.Multicore then
@@ -1967,9 +2011,12 @@ end;
   thread): a bound task goes to the pinned queue, any other to the stealable
   deque. }
 procedure McPushOwn(AW: TWorker; ATask: TFiberTask);
+var
+  BW: TWorker;
 begin
-  if ATask.BoundWorker <> nil then
-    PinnedPush(ATask.BoundWorker, ATask)
+  BW := ATask.BoundWorker;
+  if BW <> nil then
+    PinnedPush(BW, ATask)
   else
     AW.Deque.PushBottom(Pointer(ATask));
 end;
