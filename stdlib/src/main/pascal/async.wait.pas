@@ -25,8 +25,12 @@
     * A scheduled fibre (CurrentFiberTask <> nil) records its task in the
       waiter and parks through FiberParkCurrent; a waker resumes it through
       FiberResume, which routes to the task's own pool.  The worker is freed.
-      A timed fibre wait is expired by one lazily started timer thread, which
-      calls FiberResume.
+      A timed fibre wait parks through FiberParkCurrentTimed: the task joins
+      its worker's own timer heap (the one FiberSleep uses), so the scheduler
+      sees the wait (the single-worker RunScheduler sleeps to the deadline
+      rather than reporting a stall) and there is no timer thread.  The
+      deadline and a FiberResume race for one claim on the task's park word,
+      so the fibre is resumed exactly once.
     * Any other caller (a dedicated fibre, an attached root context: an OS
       thread that is not a scheduled fibre) blocks the OS thread on the
       per-OS park seam (_ParkWait/_ParkWake: futex, _umtx_op, a bucketed
@@ -103,6 +107,7 @@ type
     FRequested: Boolean;
     FDelivered: Boolean;
     FNoCancelDepth: Int32;
+    FPolls: Boolean;                 { set for a CancelOnTerminate facade only }
     [Unretained] FWaiter: TWaiter;   { the wait in progress, or nil }
   public
     constructor Create;
@@ -113,6 +118,16 @@ type
       inside a non-cancellable block. }
     function Pending: Boolean;
     function Requested: Boolean;
+    { Delivers the pending request once: True when one was pending (it is now
+      delivered, and the caller raises EFiberCancelled).  For a wait that parks
+      outside TWaitQueue (TEvent), which polls the token instead of being woken
+      through the park word. }
+    function TakeCancel: Boolean;
+    { Marks the token of a CancelOnTerminate facade: only such a thread's
+      TEvent waits poll it.  Other tokens (root contexts, dedicated handles)
+      leave TEvent's park unchanged. }
+    procedure SetPolls;
+    function Polls: Boolean;
     procedure EnterNonCancellable;
     procedure LeaveNonCancellable;
   end;
@@ -127,15 +142,13 @@ type
     FSignalled: Boolean;      { a thread other than the owner changed FState }
     FSignalDone: Int32;       { atomic: that thread has issued its signal }
     FWord: Int32;             { atomic generation word of the OS park }
-    FDeadlineNs: Int64;       { timer deadline of a timed fibre wait }
+    FDeadlineNs: Int64;       { absolute deadline of a timed fibre wait }
     constructor Create(AQueue: TWaitQueue; ATask: TFiberTask;
       AToken: Pointer);
     { Block until woken, timed out (AMs >= 0) or cancelled. }
     function Wait(AMs: Int64): TWaitResult;
     { The owner's cancellation is pending (read by Wake, under the lock). }
     function CancelPending: Boolean;
-    { Expire a timed fibre wait (timer thread). }
-    procedure Expire;
     procedure Signal;
     function WaitFibre(AMs: Int64): TWaitResult;
     function WaitOs(AMs: Int64): TWaitResult;
@@ -244,112 +257,6 @@ begin
             (ATask.NoCancelDepth = 0);
 end;
 
-{ --- the timer thread for timed fibre waits -------------------------------- }
-
-var
-  GTMtx: array[0..7] of Int64;
-  GTItems: TList<TWaiter>;      { sorted by FDeadlineNs, earliest first }
-  GTWord: Int32;                { atomic generation word the thread sleeps on }
-  GTThread: Int64;
-  GTStarted: Boolean;
-  GTStop: Boolean;
-  GTFiring: Pointer;            { the waiter whose Expire is running }
-
-procedure TimerLoop(AArg: Pointer);
-var
-  Seen: Int32;
-  W: TWaiter;
-  Now, Rem: Int64;
-begin
-  while True do
-  begin
-    Seen := _AtomicAddInt32(@GTWord, 0);
-    pthread_mutex_lock(@GTMtx[0]);
-    if GTStop then
-    begin
-      pthread_mutex_unlock(@GTMtx[0]);
-      Exit;
-    end;
-    Now := MonotonicNowNs();
-    Rem := PARK_CAP_NS;
-    W := nil;
-    if GTItems.Count > 0 then
-    begin
-      W := GTItems.Get(0);
-      if W.FDeadlineNs <= Now then
-      begin
-        GTItems.Delete(0);
-        GTFiring := Pointer(W);
-      end
-      else
-      begin
-        Rem := W.FDeadlineNs - Now;
-        W := nil;
-      end;
-    end;
-    pthread_mutex_unlock(@GTMtx[0]);
-    if W <> nil then
-    begin
-      W.Expire();
-      pthread_mutex_lock(@GTMtx[0]);
-      GTFiring := nil;
-      pthread_mutex_unlock(@GTMtx[0]);
-      W := nil;
-    end
-    else
-      ParkFor(@GTWord, Seen, Rem);
-  end;
-end;
-
-procedure TimerAdd(AWaiter: TWaiter);
-var
-  I: Int;
-begin
-  pthread_mutex_lock(@GTMtx[0]);
-  I := GTItems.Count;
-  while (I > 0) and (GTItems.Get(I - 1).FDeadlineNs > AWaiter.FDeadlineNs) do
-    I := I - 1;
-  GTItems.Insert(I, AWaiter);
-  if not GTStarted then
-  begin
-    GTStarted := True;
-    pthread_create(@GTThread, nil, Pointer(@TimerLoop), nil);
-  end;
-  _AtomicAddInt32(@GTWord, 1);
-  pthread_mutex_unlock(@GTMtx[0]);
-  _ParkWake(@GTWord, 1);
-end;
-
-{ Take AWaiter off the timer, and do not return while the timer thread is
-  still inside its Expire: the owner is about to leave the wait. }
-procedure TimerRemove(AWaiter: TWaiter);
-var
-  I: Int;
-  Busy: Boolean;
-begin
-  while True do
-  begin
-    Busy := False;
-    pthread_mutex_lock(@GTMtx[0]);
-    I := 0;
-    while I < GTItems.Count do
-    begin
-      if Pointer(GTItems.Get(I)) = Pointer(AWaiter) then
-      begin
-        GTItems.Delete(I);
-        Break;
-      end;
-      I := I + 1;
-    end;
-    if GTFiring = Pointer(AWaiter) then
-      Busy := True;
-    pthread_mutex_unlock(@GTMtx[0]);
-    if not Busy then
-      Exit;
-    FiberYield();
-  end;
-end;
-
 { --- TOsCancelToken --------------------------------------------------------- }
 
 constructor TOsCancelToken.Create;
@@ -358,6 +265,7 @@ begin
   Self.FRequested := False;
   Self.FDelivered := False;
   Self.FNoCancelDepth := 0;
+  Self.FPolls := False;
   Self.FWaiter := nil;
 end;
 
@@ -388,6 +296,26 @@ end;
 function TOsCancelToken.Requested: Boolean;
 begin
   Result := Self.FRequested;
+end;
+
+procedure TOsCancelToken.SetPolls;
+begin
+  Self.FPolls := True;
+end;
+
+function TOsCancelToken.Polls: Boolean;
+begin
+  Result := Self.FPolls;
+end;
+
+function TOsCancelToken.TakeCancel: Boolean;
+begin
+  pthread_mutex_lock(@Self.FMtx[0]);
+  Result := Self.FRequested and (not Self.FDelivered) and
+            (Self.FNoCancelDepth = 0);
+  if Result then
+    Self.FDelivered := True;
+  pthread_mutex_unlock(@Self.FMtx[0]);
 end;
 
 procedure TOsCancelToken.EnterNonCancellable;
@@ -445,23 +373,6 @@ begin
   end;
 end;
 
-procedure TWaiter.Expire;
-var
-  Fire: Boolean;
-begin
-  Self.FQueue.Lock();
-  Fire := Self.FState = WS_WAITING;
-  if Fire then
-  begin
-    Self.FQueue.RemoveLocked(Self);
-    Self.FState := WS_TIMEDOUT;
-    Self.FSignalled := True;
-  end;
-  Self.FQueue.Unlock();
-  if Fire then
-    Self.Signal();
-end;
-
 { A fibre left the wait because another thread changed its state: wait for
   that thread's FiberResume to have been issued, then clear a notification
   that arrived after the fibre had stopped parking (PK_NOTIFIED = 3), so it
@@ -515,18 +426,13 @@ end;
 function TWaiter.WaitFibre(AMs: Int64): TWaitResult;
 var
   T: TFiberTask;
-  Armed: Boolean;
   S: Int32;
+  Rem: Int64;
 begin
   T := Self.FTask;
-  Armed := False;
-  try
-    if AMs > 0 then
-    begin
-      Self.FDeadlineNs := MonotonicNowNs() + AMs * Int64(1000000);
-      TimerAdd(Self);
-      Armed := True;
-    end;
+  if AMs > 0 then
+    Self.FDeadlineNs := MonotonicNowNs() + AMs * Int64(1000000);
+  begin
     while True do
     begin
       Self.FQueue.Lock();
@@ -542,8 +448,14 @@ begin
         Self.FQueue.Unlock();
         Break;
       end;
-      if AMs = 0 then
+      Rem := 0;
+      if AMs > 0 then
+        Rem := Self.FDeadlineNs - MonotonicNowNs();
+      if (AMs = 0) or ((AMs > 0) and (Rem <= 0)) then
       begin
+        { The deadline passed with the waiter still waiting: leave the queue
+          here, under the lock, so a Wake cannot choose it afterwards.  A Wake
+          that chose it first left FState <> WS_WAITING (handled above). }
         Self.FQueue.RemoveLocked(Self);
         Self.FState := WS_TIMEDOUT;
         Self.FQueue.Unlock();
@@ -551,7 +463,10 @@ begin
       end;
       Self.FQueue.Unlock();
       try
-        FiberParkCurrent();
+        if AMs > 0 then
+          FiberParkCurrentTimed((Rem + Int64(999999)) div Int64(1000000))
+        else
+          FiberParkCurrent();
       except
         on E: EFiberCancelled do
         begin
@@ -576,9 +491,6 @@ begin
       Result := wrWoken
     else
       Result := wrTimedOut;
-  finally
-    if Armed then
-      TimerRemove(Self);
   end;
 end;
 
@@ -781,27 +693,5 @@ begin
   Result := Self.FItems.Count;
   Self.Unlock();
 end;
-
-initialization
-  pthread_mutex_init(@GTMtx[0], nil);
-  GTItems := TList<TWaiter>.Create();
-  GTWord := 0;
-  GTThread := 0;
-  GTStarted := False;
-  GTStop := False;
-  GTFiring := nil;
-
-finalization
-  if GTStarted then
-  begin
-    pthread_mutex_lock(@GTMtx[0]);
-    GTStop := True;
-    _AtomicAddInt32(@GTWord, 1);
-    pthread_mutex_unlock(@GTMtx[0]);
-    _ParkWake(@GTWord, 1);
-    pthread_join(GTThread, nil);
-  end;
-  GTItems.Free();
-  pthread_mutex_destroy(@GTMtx[0]);
 
 end.

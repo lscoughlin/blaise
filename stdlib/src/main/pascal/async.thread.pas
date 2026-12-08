@@ -31,8 +31,11 @@
     * a facade (tkFacade): Classes.TThread itself.  It is a handle, so
       CurrentThread() inside Execute returns the TThread object as an IThread.
       It starts its own OS thread (RunFacade, run as a method so the worker
-      borrows Self), which is joined, not detached, by WaitFor.  It has no
-      cancel token: Terminate only sets the flag and interrupts no wait.  The
+      borrows Self), which is joined, not detached, by WaitFor.  It has a cancel
+      token only under CancelOnTerminate (set before start; created by
+      SetCancelOnTerminate, installed by RunFacade).  Without it Terminate only
+      sets the flag and interrupts no wait; with it Terminate requests
+      cancellation and an unhandled EFiberCancelled ends the thread.  The
       running thread holds a counted reference to the object only under
       FreeOnTerminate; the registry holds the object without one, so the
       owner's last reference still terminates and joins a running thread;
@@ -166,6 +169,12 @@ type
     function Started: Boolean;
     { The facade's pthread, once, for a joiner (0 when already claimed). }
     function TakeOsThread: Int64;
+    { CancelOnTerminate of a facade (Classes.TThread).  True makes Terminate
+      also request cancellation of the facade's OS thread: its cancel token is
+      created here and installed by RunFacade.  Setting it after start raises
+      EThreadError. }
+    procedure SetCancelOnTerminate(AValue: Boolean);
+    function GetCancelOnTerminate: Boolean;
   end;
 
 { Internal constructors (not part of the frozen contract; see the unit
@@ -175,6 +184,15 @@ function NewFiberThread(AProc: TFiberProc; AArg: Pointer;
   APool: TSchedPool): IThread;
 function NewDedicatedThread(AProc: TFiberProc; AArg: Pointer): IThread;
 
+{ A cancellation point for a wait that parks outside TWaitQueue (TEvent).  If
+  the calling OS thread has a cancel token with a pending request, raises
+  EFiberCancelled once (later calls do not raise).  Does nothing without a
+  token. }
+procedure OsCancelPoint;
+{ True when the calling OS thread's cancel token is one made for a
+  CancelOnTerminate facade.  Only such a wait polls the token; any other
+  thread (a root context, a dedicated handle) keeps its park unchanged. }
+function OsCancelWatched: Boolean;
 
 implementation
 
@@ -463,6 +481,53 @@ begin
     Result := Self.FOsThread;
 end;
 
+procedure TThreadHandle.SetCancelOnTerminate(AValue: Boolean);
+begin
+  if Self.Started() then
+    raise EThreadError.Create(
+      'CancelOnTerminate must be set before the thread starts');
+  if AValue then
+  begin
+    if Self.Token = nil then
+    begin
+      Self.Token := TOsCancelToken.Create();
+      Self.Token.SetPolls();
+      Self.OwnsToken := True
+    end
+  end
+  else if Self.Token <> nil then
+  begin
+    if Self.OwnsToken then
+      Self.Token.Free();
+    Self.Token := nil;
+    Self.OwnsToken := False
+  end;
+end;
+
+function TThreadHandle.GetCancelOnTerminate: Boolean;
+begin
+  Result := Self.Token <> nil;
+end;
+
+procedure OsCancelPoint;
+var
+  Tok: TOsCancelToken;
+begin
+  Tok := OsCancelToken();
+  if Tok = nil then
+    Exit;
+  if Tok.TakeCancel() then
+    raise EFiberCancelled.Create('fiber cancelled');
+end;
+
+function OsCancelWatched: Boolean;
+var
+  Tok: TOsCancelToken;
+begin
+  Tok := OsCancelToken();
+  Result := (Tok <> nil) and Tok.Polls();
+end;
+
 procedure TThreadHandle.RunWorkload;
 begin
   if Self.Proc <> nil then
@@ -531,13 +596,27 @@ procedure TThreadHandle.RunFacade;
 var
   C: PSlotContext;
   Pinned: Boolean;
+  Installed: Boolean;
 begin
   C := CtxCurrent();
   Self.KeyCtx := C^.Id;
   RegAdd(Self);
+  Installed := Self.Token <> nil;
+  if Installed then
+    SetOsCancelToken(Self.Token);
   try
-    Self.RunWorkload();
+    try
+      Self.RunWorkload();
+    except
+      { a cancellation that Execute did not catch ends the thread here: the
+        handle is finished below, as for a normal return }
+      on E: EFiberCancelled do
+      begin
+      end
+    end
   finally
+    if Installed and (OsCancelToken() = Self.Token) then
+      SetOsCancelToken(nil);
     Pinned := Self.FFreeOnTerm <> 0;
     RegRemove(Self);
     Self.MarkFinished();

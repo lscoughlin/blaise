@@ -25,7 +25,15 @@ unit cp.test.fibrelocal;
   active context.  The sequence loads %fs:g_active_ctx@tpoff into %r11, calls
   the attach stub _CtxAttachRoot when it is nil, loads the context's
   SlotPointer, and adds the variable's own TPOFF offset to it.  A [NativeTLS]
-  threadvar keeps the thread-pointer form (%fs:Var@tpoff). }
+  threadvar keeps the thread-pointer form (%fs:Var@tpoff).
+
+  arm64 (Mach-O): a threadvar that is not [NativeTLS] is reached through the
+  active context too.  g_active_ctx is itself native, so it is read through
+  its TLV descriptor call; the sequence tests it for zero, calls the attach
+  stub when it is, loads the SlotPointer, and adds the variable's offset,
+  which is the run-time address of its own storage label _ts_V (plain adrp/add:
+  no relocation addend, no read of the descriptor, which dyld repacks).  A [NativeTLS] threadvar
+  keeps the descriptor call.  The assembly is generated on any host. }
 
 interface
 
@@ -67,6 +75,22 @@ type
     procedure TestWin_InterfacePair_UsesContextForBothHalves;
     procedure TestWin_ContextSymbolIsNeverFibreLocal;
     procedure TestWin_LinuxOutputIsUnchangedByTheSharedSequence;
+    procedure TestArm64_Read_UsesActiveContext;
+    procedure TestArm64_Write_UsesActiveContext;
+    procedure TestArm64_AddressOf_UsesActiveContext;
+    procedure TestArm64_Sequence_NilChecksAndCallsAttachStub;
+    procedure TestArm64_SlotIsSlotPointerPlusTheStorageAddress;
+    procedure TestArm64_NativeTLS_KeepsDescriptorCall;
+    procedure TestArm64_Mixed_EachKeepsItsOwnSequence;
+    procedure TestArm64_StorageIsAnOrdinaryTlv;
+    procedure TestArm64_InitialisedThreadVar_StaysInThreadData;
+    procedure TestArm64_ManagedFinaliser_AddressesTheSlotThroughTheContext;
+    procedure TestArm64_ManagedFinaliser_NativeKeepsDescriptorCall;
+    procedure TestArm64_ManagedNode_RegisteredCarriesFibreLocalBit;
+    procedure TestArm64_ManagedRoutine_AttachesContextBeforeArming;
+    procedure TestArm64_UsedUnit_FibreLocalAndNativeFollowTheirDeclarations;
+    procedure TestArm64_InterfacePair_ItabIsEightBytesIntoTheSlot;
+    procedure TestArm64_ContextSymbolIsNeverFibreLocal;
   end;
 
 implementation
@@ -637,6 +661,280 @@ begin
     Pos(CtxLoad + #10 + #9'testq %r11, %r11' + #10 + #9'jnz .Lflv0' + #10 +
         #9'callq _CtxAttachRoot' + #10 + '.Lflv0:' + #10 + SlotBase, Asm_) >= 0);
   AssertTrue('no PE block load on Linux', Pos('%gs:', Asm_) < 0);
+end;
+
+function Between(const AText, AFrom, ATo: string): string;
+var
+  F, E: Int;
+begin
+  { the text from AFrom up to the next ATo (a routine's body in the assembly) }
+  F := Pos(AFrom, AText);
+  Result := '';
+  if F < 0 then Exit;
+  E := Pos(ATo, Copy(AText, F, Length(AText) - F));
+  if E < 0 then Result := Copy(AText, F, Length(AText) - F)
+  else Result := Copy(AText, F, E);
+end;
+
+function StrippedTlv(const AAsm: string): string;
+begin
+  { the storage and descriptor definitions of the program's threadvar N }
+  Result := Between(AAsm, '.section __DATA,__thread_bss', '.text');
+end;
+
+const
+  { the whole fibre-local read of N, as the arm64 backend emits it }
+  A64CtxCall =
+    #9'adrp x0, _tv_g_active_ctx@PAGE'#10 +
+    #9'add x0, x0, _tv_g_active_ctx@PAGEOFF'#10 +
+    #9'ldr x9, [x0]'#10 +
+    #9'blr x9'#10 +
+    #9'ldr x0, [x0]'#10;
+  A64Offset =
+    #9'ldr x17, [x0]'#10 +
+    #9'adrp x16, _ts_N@PAGE'#10 +
+    #9'add x16, x16, _ts_N@PAGEOFF'#10 +
+    #9'add x0, x17, x16'#10;
+
+procedure TFibreLocalTests.TestArm64_Read_UsesActiveContext;
+var
+  Asm_: string;
+begin
+  Asm_ := GenAsm(SrcRead, TargetArm64);
+  AssertTrue('g_active_ctx is read through its own TLV descriptor call',
+    Pos(A64CtxCall, Asm_) >= 0);
+  AssertTrue('the slot address is SlotPointer plus the descriptor offset',
+    Pos(A64Offset, Asm_) >= 0);
+  AssertTrue('the variable is loaded from that address',
+    Pos(A64Offset + #9'ldr x0, [x0]', Asm_) >= 0);
+  AssertTrue('the variable''s own descriptor thunk is never called',
+    Pos(#9'adrp x0, _tv_N@PAGE', Asm_) < 0);
+end;
+
+procedure TFibreLocalTests.TestArm64_Write_UsesActiveContext;
+var
+  Asm_: string;
+begin
+  Asm_ := GenAsm(SrcWrite, TargetArm64);
+  AssertTrue('reads the active context', Pos(A64CtxCall, Asm_) >= 0);
+  AssertTrue('forms the slot address', Pos(A64Offset, Asm_) >= 0);
+  AssertTrue('the variable''s own descriptor thunk is never called',
+    Pos(#9'adrp x0, _tv_N@PAGE', Asm_) < 0);
+end;
+
+procedure TFibreLocalTests.TestArm64_AddressOf_UsesActiveContext;
+var
+  Asm_: string;
+begin
+  Asm_ := GenAsm(SrcAddr, TargetArm64);
+  AssertTrue('@N is the slot address', Pos(A64Offset, Asm_) >= 0);
+  AssertTrue('and not the descriptor''s thread address',
+    Pos(#9'adrp x0, _tv_N@PAGE', Asm_) < 0);
+end;
+
+procedure TFibreLocalTests.TestArm64_Sequence_NilChecksAndCallsAttachStub;
+var
+  Asm_: string;
+begin
+  Asm_ := GenAsm(SrcRead, TargetArm64);
+  AssertTrue('a nil context calls the attach stub, result in x0',
+    Pos(A64CtxCall + #9'cbnz x0, Lflh', Asm_) >= 0);
+  AssertTrue('the stub call is followed by the join label and the SlotPointer load',
+    Pos(#9'bl __CtxAttachRoot'#10'Lflh', Asm_) >= 0);
+end;
+
+procedure TFibreLocalTests.TestArm64_SlotIsSlotPointerPlusTheStorageAddress;
+var
+  Asm_: string;
+begin
+  { dyld repacks TLV descriptors, so the offset word cannot be read: the slot
+    is SlotPointer (block start minus template start) plus the run-time
+    address of the variable's storage label }
+  Asm_ := GenAsm(SrcRead, TargetArm64);
+  AssertTrue('no read of the descriptor''s offset word',
+    Pos(#9'ldr x16, [x16, #16]', Asm_) < 0);
+  AssertTrue('no relocation addend on the storage reference',
+    Pos('_ts_N@PAGEOFF+', Asm_) < 0);
+  AssertTrue('the storage address is formed with a plain adrp/add',
+    Pos(#9'adrp x16, _ts_N@PAGE'#10#9'add x16, x16, _ts_N@PAGEOFF', Asm_) >= 0);
+end;
+
+procedure TFibreLocalTests.TestArm64_NativeTLS_KeepsDescriptorCall;
+var
+  Asm_: string;
+begin
+  Asm_ := GenAsm(SrcNativeRead, TargetArm64);
+  AssertTrue('the variable''s own descriptor is called',
+    Pos(#9'adrp x0, _tv_N@PAGE'#10#9'add x0, x0, _tv_N@PAGEOFF'#10 +
+        #9'ldr x9, [x0]'#10#9'blr x9', Asm_) >= 0);
+  AssertTrue('no active context', Pos('g_active_ctx', Asm_) < 0);
+  AssertTrue('no attach stub', Pos('_CtxAttachRoot', Asm_) < 0);
+  AssertTrue('no descriptor-offset read', Pos(#9'ldr x16, [x16, #16]', Asm_) < 0);
+  Asm_ := GenAsm(SrcNativeAddr, TargetArm64);
+  AssertTrue('@N of a native one is the descriptor call too',
+    Pos(#9'adrp x0, _tv_N@PAGE', Asm_) >= 0);
+  AssertTrue('and no context', Pos('g_active_ctx', Asm_) < 0);
+end;
+
+procedure TFibreLocalTests.TestArm64_Mixed_EachKeepsItsOwnSequence;
+var
+  Asm_: string;
+begin
+  Asm_ := GenAsm(SrcMixed, TargetArm64);
+  AssertTrue('F goes through the context',
+    Pos(#9'adrp x16, _ts_F@PAGE', Asm_) >= 0);
+  AssertTrue('G is a descriptor call', Pos(#9'adrp x0, _tv_G@PAGE', Asm_) >= 0);
+  AssertTrue('F is not a descriptor call', Pos(#9'adrp x0, _tv_F@PAGE', Asm_) < 0);
+  AssertTrue('G does not read an offset', Pos(#9'adrp x16, _ts_G@PAGE', Asm_) < 0);
+end;
+
+procedure TFibreLocalTests.TestArm64_StorageIsAnOrdinaryTlv;
+var
+  Asm_: string;
+begin
+  { the object is the same whether the variable is native or fibre-local: a
+    __thread_bss storage symbol and a three-word descriptor in __thread_vars }
+  Asm_ := GenAsm(SrcRead, TargetArm64);
+  AssertTrue('storage', Pos('__thread_bss'#10'.balign 8', Asm_) >= 0);
+  AssertTrue('storage label', Pos(#10'_ts_N:'#10#9'.zero 8', Asm_) >= 0);
+  AssertTrue('descriptor',
+    Pos(#10'_tv_N:'#10#9'.quad __tlv_bootstrap'#10#9'.quad 0'#10#9'.quad _ts_N',
+        Asm_) >= 0);
+  AssertEquals('same storage and descriptor as the native one',
+    StrippedTlv(GenAsm(SrcNativeRead, TargetArm64)),
+    StrippedTlv(GenAsm(SrcRead, TargetArm64)));
+end;
+
+procedure TFibreLocalTests.TestArm64_InitialisedThreadVar_StaysInThreadData;
+var
+  Asm_: string;
+begin
+  Asm_ := GenAsm(SrcInit, TargetArm64);
+  AssertTrue('initialised: __thread_data', Pos('__thread_data', Asm_) >= 0);
+  AssertTrue('its image is the initial value',
+    Pos(#10'_ts_N:'#10#9'.quad 5', Asm_) >= 0);
+  AssertTrue('zero one: __thread_bss', Pos(#10'_ts_Z:'#10#9'.zero', Asm_) >= 0);
+end;
+
+procedure TFibreLocalTests.TestArm64_ManagedFinaliser_AddressesTheSlotThroughTheContext;
+var
+  Fin: string;
+begin
+  Fin := Between(GenAsm(SrcManaged, TargetArm64), '_tvf_S:', #10'_tvn_S');
+  AssertTrue('finaliser present', Fin <> '');
+  AssertTrue('it reads the active context', Pos(A64CtxCall, Fin) >= 0);
+  AssertTrue('it returns without attaching when there is none',
+    Pos(#9'cbz x0, Ltvfskip', Fin) >= 0);
+  AssertTrue('it never attaches', Pos('_CtxAttachRoot', Fin) < 0);
+  AssertTrue('the slot is SlotPointer plus the offset',
+    Pos(#9'add x16, x16, _ts_S@PAGEOFF', Fin) >= 0);
+  AssertTrue('the skip label precedes the epilogue',
+    Pos('Ltvfskip', Copy(Fin, Pos(#9'bl __StringRelease', Fin), Length(Fin))) >= 0);
+end;
+
+procedure TFibreLocalTests.TestArm64_ManagedFinaliser_NativeKeepsDescriptorCall;
+var
+  Fin: string;
+begin
+  Fin := Between(GenAsm(SrcManagedNative, TargetArm64), '_tvf_S:', #10'_tvn_S');
+  AssertTrue('finaliser present', Fin <> '');
+  AssertTrue('descriptor call', Pos(#9'adrp x0, _tv_S@PAGE', Fin) >= 0);
+  AssertTrue('no context', Pos('g_active_ctx', Fin) < 0);
+end;
+
+procedure TFibreLocalTests.TestArm64_ManagedNode_RegisteredCarriesFibreLocalBit;
+begin
+  AssertTrue('fibre-local: Registered pre-set to 2',
+    Pos('_tvn_S:' + #10 + #9 + '.quad 0' + #10 + #9 + '.quad _tvf_S' + #10 +
+        #9 + '.quad 2', GenAsm(SrcManaged, TargetArm64)) >= 0);
+  AssertTrue('[NativeTLS]: Registered stays 0',
+    Pos('_tvn_S:' + #10 + #9 + '.quad 0' + #10 + #9 + '.quad _tvf_S' + #10 +
+        #9 + '.quad 0', GenAsm(SrcManagedNative, TargetArm64)) >= 0);
+end;
+
+procedure TFibreLocalTests.TestArm64_ManagedRoutine_AttachesContextBeforeArming;
+const
+  Src = '''
+    program P;
+    threadvar S: string;
+    procedure Put(const A: string);
+    begin S := A end;
+    begin Put('x') end.
+    ''';
+  SrcN = '''
+    program P;
+    threadvar [NativeTLS] S: string;
+    procedure Put(const A: string);
+    begin S := A end;
+    begin Put('x') end.
+    ''';
+var
+  Asm_: string;
+begin
+  Asm_ := GenAsm(Src, TargetArm64);
+  AssertTrue('the context is attached, then the node armed',
+    Pos(A64CtxCall + #9'cbnz x0, Ltva', Asm_) >= 0);
+  AssertTrue('the attach call precedes the arm call',
+    Pos(#9'bl __CtxAttachRoot'#10'Ltva', Asm_) >= 0);
+  AssertTrue('and the arm call follows the join label',
+    Pos(#9'adrp x0, _tvn_S@PAGE', Between(Asm_, #9'bl __CtxAttachRoot',
+      #9'bl __ThreadVarArm')) >= 0);
+  AssertTrue('a [NativeTLS] routine does neither',
+    Pos('Ltva', GenAsm(SrcN, TargetArm64)) < 0);
+end;
+
+procedure TFibreLocalTests.TestArm64_UsedUnit_FibreLocalAndNativeFollowTheirDeclarations;
+const
+  USrc = '''
+    unit tvu;
+    interface
+    threadvar
+      F: Int;
+      [NativeTLS] G: Int;
+    implementation
+    end.
+    ''';
+  PSrc = '''
+    program P;
+    uses tvu;
+    begin F := 1; G := 2 end.
+    ''';
+var
+  Asm_: string;
+begin
+  Asm_ := GenAsmWithUnit(USrc, PSrc, TargetArm64);
+  AssertTrue('the used unit''s fibre-local variable through the context',
+    Pos(#9'adrp x16, _ts_tvu_F@PAGE', Asm_) >= 0);
+  AssertTrue('the used unit''s [NativeTLS] variable through its descriptor',
+    Pos(#9'adrp x0, _tv_tvu_G@PAGE', Asm_) >= 0);
+  AssertTrue('the fibre-local one is not a descriptor call',
+    Pos(#9'adrp x0, _tv_tvu_F@PAGE', Asm_) < 0);
+  AssertTrue('the native one reads no offset',
+    Pos(#9'adrp x16, _ts_tvu_G@PAGE', Asm_) < 0);
+end;
+
+procedure TFibreLocalTests.TestArm64_InterfacePair_ItabIsEightBytesIntoTheSlot;
+var
+  Asm_: string;
+begin
+  Asm_ := GenAsm(SrcIntf, TargetArm64);
+  AssertTrue('the pair is one slot through the context',
+    Pos(#9'adrp x16, _ts_G@PAGE', Asm_) >= 0);
+  AssertTrue('the pair is laid out as one 16-byte block',
+    Pos(#10'_ts_G:'#10#9'.zero 16', Asm_) >= 0);
+end;
+
+procedure TFibreLocalTests.TestArm64_ContextSymbolIsNeverFibreLocal;
+var
+  Asm_: string;
+begin
+  Asm_ := GenAsm(SrcRead, TargetArm64);
+  AssertTrue('g_active_ctx is reached through its descriptor',
+    Pos(#9'adrp x0, _tv_g_active_ctx@PAGE', Asm_) >= 0);
+  AssertTrue('its offset is never read',
+    Pos(#9'adrp x16, _ts_g_active_ctx@PAGE', Asm_) < 0);
+  AssertTrue('the program defines no g_active_ctx',
+    Pos(#10'_tv_g_active_ctx:', Asm_) < 0);
 end;
 
 initialization

@@ -529,6 +529,55 @@ A pool must not be freed while a handle of one of its tasks is still resumed or
 cancelled.  `TFiberPool` and `TThreadPool` are built on this object by later
 work; this section describes only the scheduler object.
 
+[#fibre-table-published]
+=== The published fibre table and per-thread table
+
+The runtime publishes two process-wide tables that a debugger reads from outside
+the process while every OS thread is stopped: the *fibre table* (one entry per
+context: every spawned fibre and every root context that has entered the fibre
+runtime) and the *per-thread table* (OS thread id to the context active on it).
+There is one of each for all pools.  The layouts, the switch protocol and the
+order of stores are specified in `docs/runtime-abi.adoc`; this section says only
+what is implemented.
+
+* The tables and their writers are in the unit `runtime.fibretable`
+  (`stdlib/src/main/pascal`).  The `runtime.` prefix is deliberate: it makes the
+  backends emit the headers under their bare names `g_fibre_table` and
+  `g_thread_table`.  Only `async.fibers.context` uses the unit, so a program
+  that links no fibre runtime links no table.
+* `FiberSpawn` registers the new fibre (Ready, parked on its synthetic first
+  frame, saved FP 0, saved PC the trampoline) and `FiberFree` releases the entry
+  after the context's finalisers ran.  `FiberCreateMain` registers the calling
+  thread's root context and claims the thread's entry in the per-thread table.
+* `FiberSwitch` follows the switch protocol: both entries' `Gen` odd, the
+  outgoing and incoming fields written, the register swap, then on the incoming
+  stack (the continuation of `FiberSwitch`, or the start of `FiberTrampoline`)
+  the thread table's active context, `g_active_ctx`, the outgoing entry's saved
+  stack pointer, resume address and frame pointer, and both `Gen` even again.
+  The scheduler already publishes a parked fibre as resumable only after that
+  step (the park handshake and the owning worker's re-enqueue run after
+  `FiberSwitch` returned), so two threads never write one entry.
+* The parked state the scheduler wants shown (Sleeping, Blocked, Done, Failed,
+  Cancelled; Ready is the default, Switched for a root) travels in
+  `TFiber.ParkAs` and is published by the switch itself, never before it.
+* `TFiberTask.Cancelled` is mirrored into the entry's cancel-pending flag by
+  `FiberCancel`; the flag is cleared when `CancelDelivered` is set (a property
+  now, so the wait queue's delivery clears it too).
+* The context-switch leaf `FiberSwapAsm` is also exported as `_FiberSwap`
+  (`__FiberSwap` on macOS), a second global label on its first instruction; its
+  saved frame is the one the ABI document fixes.
+* Not published yet: the `Bound` flag and `BoundOsThread` (bound fibres), the
+  `Name` field, and roots that a thread attaches lazily without entering the
+  fibre runtime (a foreign thread, a `TThread` thread that only touches a
+  fibre-local variable): `runtime.context` does not call out when it attaches a
+  root.  The fibre table has a fixed capacity (reserved address space, 1,048,576
+  entries, fewer if the mapping fails); a fibre that finds it full runs
+  unpublished.
+
+This is the runtime side of the OPDF fibre-aware debugging follow-on.  What the
+debugger does with the tables (locating them, walking a parked fibre) is its own
+work and is not described or claimed here.
+
 === Parking and wake-up
 
 A fiber that issues a fiber-aware I/O call that would block is *parked*: removed
@@ -549,6 +598,16 @@ A per-worker 4-ary min-heap keyed by absolute deadline (`clock_gettime`,
 `CLOCK_MONOTONIC`). It serves `FiberSleep`, I/O deadlines, and structured-
 concurrency scope timeouts. The nearest deadline bounds the reactor wait so
 timers fire promptly without a dedicated timer thread.
+
+A timed park (`FiberParkCurrentTimed`, used by every timed wait on a wait queue
+and by the timed mutex `Lock`) puts the task in the same heap as well as in the
+wake structure of the primitive it waits on, and is published as Blocked in the
+fibre table.  A `FiberResume` and the deadline claim the park with one
+compare-and-swap on the task's park word, so the fibre is resumed exactly once.
+The heap belongs to its worker, so a resume from another thread only records its
+claim and wakes the pool; the owning worker takes the task out of its heap and
+enqueues it.  Because the scheduler sees the wait, the single-worker
+`RunScheduler` sleeps to the deadline instead of reporting a stall.
 
 [#scheduler-cancellation]
 === Cancellation and structured concurrency
@@ -1364,7 +1423,9 @@ and remains outstanding under this bullet.
 * *Debugging stackful coroutines.* Swapped stacks confuse a debugger that assumes
   one stack per OS thread. Mitigation: the OPDF debugger should learn to walk a
   fiber's saved `SP`; until then, document the limitation. (This is a genuine
-  follow-on for the first-class-debugger goal.)
+  follow-on for the first-class-debugger goal.)  The runtime now publishes the fibre table and the per-thread table
+  (<<fibre-table-published>>); the debugger side is not part of this document's
+  claims.
 * *SIGPIPE / thundering herd / fd limits.* Keep `IgnoreSigPipe`; `SO_REUSEPORT`
   for accept; raise `RLIMIT_NOFILE` and document the tuning for C100k.
 
@@ -1496,7 +1557,9 @@ importance. Tackle them one at a time and tick each box when landed and verified
   non-networking use cases. (<<relationship-to-future-improvements>>.)
 * [ ] *OPDF fiber-aware debugging* — teach the debugger to walk a fiber's saved
   `SP` so swapped stacks are inspectable (a genuine follow-on for the
-  first-class-debugger goal).
+  first-class-debugger goal).  The runtime side (the published tables) is in place, see
+  <<fibre-table-published>>; this item stays open until the debugger side is
+  done.
 
 === F. Housekeeping (this cycle)
 
