@@ -374,18 +374,32 @@ other address the emitter writes.  Evidence read in this session:
   address, with no rebase ("the debugger adds the ASLR slide",
   `blaise.linker.macho`).  The symbol to reference is the *storage* label
   `_ts_<sym>` the arm64 backend defines in `__thread_data` or `__thread_bss`
-  (`EmitTlvSections`), not the TLV descriptor.  Today the OPDF emitter skips
-  an arm64 threadvar because it looks for a `_g_` symbol that does not exist
-  (`EmitGlobalVarsFromList`); the new record references `_ts_<sym>` instead.
+  (`EmitTlvSections`), not the TLV descriptor.  The OPDF emitter
+  (`EmitGlobalVarsFromList`) writes the kind-6 record against `_ts_<sym>` for a
+  fibre-local threadvar and still skips a `[NativeTLS]` one, which has no
+  `_g_` symbol to point at.
 
 So the *variable* address needs no new relocation form on any of the three
-formats.  The *template start* does need one new thing: a linker-defined symbol
-at the first byte of the TLS region (working name `__tls_template_start`),
-which the OPDF locator references.  The ELF linker already synthesises symbols
-(`AddSynthSymbol`: `__bss_start`, `_edata`) and the Mach-O linker has
-linker-defined bounds; PE has no such symbol that was read.  *Verify first* on
-each linker and add the symbol there.  The record that carries
-`TlsTemplateAddr` is the table locator (<<locator>>), so pdr resolves kind 6
+formats.  The *template start* needed one new thing: a linker-defined symbol at
+the first byte of the TLS region, `__tls_template_start` (Mach-O:
+`___tls_template_start`), which the OPDF locator references.  All three linkers
+define it:
+
+* ELF: a synthesised symbol (`DefineSynthSymbols`, beside `__bss_start`), the
+  start of the placed TLS block (`.tdata`, else `.tbss`), `0` when the program
+  has no threadvar.
+* PE: a synthesised symbol (`SynthRva`) at `FTlsRva`, the origin `V@tpoff` is
+  measured from, relocated like every other `R_X86_64_64` address in the
+  `.opdf` stream (the same base relocation as the variables' own addresses, so
+  the difference is stable); `0` when there is no TLS directory.  This follows
+  directly from the `V@tpoff` scheme; the emitted bytes were checked by
+  cross-linking a PE image and dumping it, not by running one on Windows.
+* Mach-O: the `.opdf` relocation of the name is resolved by the linker to the
+  address of `__thread_data` (of `__thread_bss` when no threadvar has an
+  initialiser), `0` when the image has no threadvar.  It is not an ordinary
+  symbol: only the OPDF stream refers to it.
+
+The record that carries `TlsTemplateAddr` is the table locator (<<locator>>), so pdr resolves kind 6
 without trusting memory the runtime wrote.
 
 The runtime copy of `TlsTemplateAddr` in the fibre table header (<<fibre-table-header>>)
@@ -1039,7 +1053,12 @@ a person with `nm` or a plain debugger can find them.
 |===
 
 The Mach-O column follows the existing rule that macOS adds a leading
-underscore to every symbol (`name-mangling.adoc`).  *Verify first* for PE:
+underscore to every symbol (`name-mangling.adoc`), with one exception found
+when the emitter was written: the arm64 backend names every global `_g_` plus
+its (unit-prefixed) name and never adds the platform underscore on top, so the
+two headers are `_g_g_fibre_table` and `_g_g_thread_table` in an arm64 object,
+not `_g_fibre_table` and `_g_thread_table`.  The OPDF locator names the labels
+the object defines; the table above is what an x86-64 object defines.  *Verify first* for PE:
 that the x86-64 PE linker applies no decoration (the x86-64 Windows C
 convention is none), and for all targets that the symbols are emitted with
 global binding and are not removed by dead-code elimination or hidden by the
@@ -1060,9 +1079,13 @@ byte, in this order:
 . the address of the first byte of the TLS template (`__tls_template_start`,
   <<slotpointer>>), or `0` when the program has no `threadvar`.
 
-If the program has no application `threadvar` and links no fibre runtime, the
-tables do not exist and the compiler writes no locator record; pdr then shows
-no fibre information.  The fibre table and the per-thread table are defined in
+The compiler writes the locator, from the program object only, when the
+program links the unit that defines the tables (`runtime.fibretable`); the
+switch-routine address is `0` unless `async.fibers.context` is linked too.  A
+program that does not link the tables, with or without a fibre-local
+`threadvar`, has no locator, because the tables it would point at do not
+exist and a debugger cannot find an active context without them; pdr then
+shows no fibre information, and a fibre-local variable is unavailable.  The fibre table and the per-thread table are defined in
 the runtime library unit that holds the active context pointer, so they are
 present whenever fibre-local storage or fibres are; the switch routine is
 defined in the stdlib unit that holds the fibre switch and is present only

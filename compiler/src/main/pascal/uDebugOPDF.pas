@@ -17,7 +17,20 @@ unit uDebugOPDF;
   assemblers.  On macOS arm64 it lands in (__OPDF,__opdf) of each object and
   the Mach-O linker keeps it in a read-only __OPDF segment, its pointers at
   their link-time addresses (no rebase -- the debugger adds the ASLR slide).
-  DarwinSymbols gives every .quad symbol the platform's leading '_'. }
+  DarwinSymbols gives every .quad symbol the platform's leading '_'.
+
+  Fibre-local threadvars (docs/runtime-abi.adoc, opdf-specification.adoc):
+  a threadvar that is not [NativeTLS] is per fibre, not per OS thread.  It is
+  published as recGlobalVarEx (26) with LocationExpr 6 whose 8-byte
+  LocationData is the link-time address of the variable's storage in the TLS
+  template (x86-64 ELF and PE: the variable's own symbol in .tdata/.tbss;
+  arm64 Mach-O: its _ts_<sym> storage label, never the TLV descriptor), and no
+  recGlobalVar is written for it.  A [NativeTLS] threadvar keeps the old
+  record (an arm64 one still has none).  The program object additionally
+  writes one recFibreTable (27) table locator when the fibre table unit is
+  linked: g_fibre_table, g_thread_table, the _FiberSwap leaf and
+  __tls_template_start, a symbol each linker defines at the first byte of the
+  TLS template.  The format version stays 2. }
 
 interface
 
@@ -47,6 +60,11 @@ type
       leading '_' (TArm64Backend.DarwinSym), so each .quad <symbol> here must
       too.  Record NAMES stay unprefixed -- they are what the user types. }
     FDarwinSymbols: Boolean;
+    { The program links the fibre table unit (runtime.fibretable) / the unit
+      holding the context-switch leaf (async.fibers.context): the table
+      locator names symbols those units define, so it is written only then. }
+    FLinksFibreTable: Boolean;
+    FLinksFiberSwitch: Boolean;
 
     function  AsmSym(const AName: string): string;
     function  DisplayName(const ASymbol: string): string;
@@ -71,6 +89,9 @@ type
     procedure EmitUtf8Str;
     procedure EmitGlobalVar(const AVarName: string; AType: TTypeDesc;
       AIsClassVar: Boolean = False);
+    function  FibreLocalSym(const AVarName: string; AType: TTypeDesc): string;
+    procedure EmitGlobalVarEx(const AVarName: string; AType: TTypeDesc);
+    procedure EmitFibreTableLocator;
     procedure EmitFunctionScope(AMethod: TMethodDecl; AScopeID: Int;
                                 ADeclIdx: Int; const ANextLabel: string;
                                 const ALabel: string);
@@ -129,6 +150,9 @@ type
     { Set for a Darwin (Mach-O) target: symbol references get the platform's
       leading underscore. }
     property DarwinSymbols: Boolean read FDarwinSymbols write FDarwinSymbols;
+    { The driver reports each unit the program links; the table locator is
+      written (program object only) when the fibre table unit is among them. }
+    procedure NoteLinkedUnit(const AUnitName: string);
     { Optional codegen facts: when set, scopes/locals/lines are emitted
       from exact backend data instead of the approximate AST walk. }
     procedure SetFacts(AFacts: TDbgFacts);
@@ -159,6 +183,10 @@ const
   REC_UNITDIR   = 19;
   REC_CONSTANT  = 20;
   REC_RUNTIMEHELPER = 25;
+  REC_GLOBALVAREX   = 26;  { global with an 8-byte LocationData }
+  REC_FIBRETABLE    = 27;  { table locator }
+  LOC_FIBRE_LOCAL   = 6;   { LocationExpr of a fibre-local threadvar }
+  FIBRE_LOCATOR_VERSION = 1;
 
   { TRuntimeHelperKind ordinals (mirror opdf_types.TRuntimeHelperKind) }
   RHK_STRING_RELEASE   = 0;
@@ -204,6 +232,8 @@ begin
   FDone               := False;
   FTargetArch         := 2;
   FDarwinSymbols      := False;
+  FLinksFibreTable    := False;
+  FLinksFiberSwitch   := False;
 end;
 
 constructor TOPDFEmitter.CreateForUnit(AUnit: TUnit; ASymTable: TSymbolTable;
@@ -227,6 +257,8 @@ begin
   FDone               := False;
   FTargetArch         := 2;
   FDarwinSymbols      := False;
+  FLinksFibreTable    := False;
+  FLinksFiberSwitch   := False;
 end;
 
 { Escape a raw string value for a GNU-as / internal-assembler `.ascii "..."`
@@ -742,7 +774,9 @@ begin
 end;
 
 { The storage symbol of a global (or class) variable, as the backend names it.
-  x86-64: the bare name (an interface global's object half is Name_obj).
+  x86-64: the owner-prefixed name (a unit's own vars; the program and the
+  unmangled RTL units are bare; an interface global's object half is
+  Name_obj).
   arm64: '_g_' + the owner-prefixed name on every OS (TArm64Backend.GlobalSym
   and EmitGlobalsSection) -- never DarwinSym'd; an interface global's object
   half is the '_g_' symbol itself, its itab half '<sym>_itab' follows it. }
@@ -756,12 +790,21 @@ begin
     else
       Result := '_g_' + AVarName;
   end
-  else if (AType <> nil) and (AType.Kind = tyInterface) then
-    { Interface globals are two labels, Name_obj + Name_itab -- there is no
-      bare Name symbol.  Point the record at the object-pointer half. }
-    Result := AVarName + '_obj'
   else
+  begin
+    { x86-64 prefixes a unit's module var with its owner like arm64 does
+      (TX86_64Backend.GlobalSymName: the program and the unmangled RTL units
+      stay bare), so a record in a unit's own object must name the prefixed
+      label; the bare name resolved to nothing (an undefined symbol, a hard
+      error on PE).  A class var keeps the name it was registered under. }
     Result := AVarName;
+    if (not AIsClassVar) and (FUnit <> nil) then
+      Result := MangleUnitPrefix(FUnit.Name) + AVarName;
+    if (AType <> nil) and (AType.Kind = tyInterface) then
+      { Interface globals are two labels, Name_obj + Name_itab -- there is no
+        bare Name symbol.  Point the record at the object-pointer half. }
+      Result := Result + '_obj';
+  end;
 end;
 
 procedure TOPDFEmitter.EmitGlobalVar(const AVarName: string; AType: TTypeDesc;
@@ -787,6 +830,97 @@ begin
   L('    .quad ' + GlobalVarSym(AVarName, AType, AIsClassVar) +
     '  # Address (linker-resolved)');
   EmitStrField(AVarName);
+end;
+
+procedure TOPDFEmitter.NoteLinkedUnit(const AUnitName: string);
+begin
+  if SameText(AUnitName, 'runtime.fibretable') then
+    FLinksFibreTable := True
+  else if SameText(AUnitName, 'async.fibers.context') then
+    FLinksFiberSwitch := True;
+end;
+
+{ The storage symbol of a fibre-local threadvar, as the backend names it.
+  x86-64 (ELF, PE): the owner-prefixed name (an interface's object half is
+  Name_obj) -- the variable's own symbol in .tdata/.tbss.
+  arm64 (Mach-O): the storage label '_ts_' + the owner-prefixed name in
+  __thread_data/__thread_bss.  The TLV descriptor's offset word is not used:
+  dyld repacks descriptors, so the label is the only stable reference.  Like
+  '_g_' it is never DarwinSym'd. }
+function TOPDFEmitter.FibreLocalSym(const AVarName: string;
+  AType: TTypeDesc): string;
+var
+  Owned: string;
+begin
+  Owned := AVarName;
+  if FUnit <> nil then
+    Owned := MangleUnitPrefix(FUnit.Name) + AVarName;
+  if FTargetArch = 4 then
+    Result := '_ts_' + Owned
+  else if (AType <> nil) and (AType.Kind = tyInterface) then
+    Result := Owned + '_obj'
+  else
+    Result := Owned;
+end;
+
+{ recGlobalVarEx (26) with LocationExpr 6: a fibre-local threadvar.  The
+  8-byte LocationData is the link-time address of the variable's storage in
+  the TLS template; pdr adds it, less the template start the locator carries,
+  to the active context's slot block. }
+procedure TOPDFEmitter.EmitGlobalVarEx(const AVarName: string; AType: TTypeDesc);
+var
+  CName: string;
+begin
+  if AType <> nil then
+  begin
+    CName := CanonicalName(AType);
+    EmitTypeDesc(AType);
+  end
+  else
+    CName := 'Pointer';
+
+  L('');
+  L('    # recGlobalVarEx (fibre-local): ' + AVarName);
+  EmitRecHdr(REC_GLOBALVAREX, 15 + Length(AVarName));
+  L('    .4byte ' + IntToStr(GetOrAllocTypeID(CName)) + '  # TypeID');
+  L('    .byte ' + IntToStr(LOC_FIBRE_LOCAL) + '  # LocationExpr (fibre-local)');
+  L('    .quad ' + FibreLocalSym(AVarName, AType) +
+    '  # LocationData (linker-resolved TLS template address)');
+  EmitStrField(AVarName);
+end;
+
+{ recFibreTable (27): the table locator.  Program object only, and only when
+  the fibre table unit is linked (its symbols are what the linker resolves).
+  The switch leaf is named only when its unit is linked too; 0 otherwise.
+  arm64 names a global '_g_' + name (unmangled for an RTL unit), so the
+  headers are _g_g_fibre_table / _g_g_thread_table there; the leaf and the
+  template start are assembler-level labels and take the platform underscore. }
+procedure TOPDFEmitter.EmitFibreTableLocator;
+var
+  FibreSym, ThreadSym: string;
+begin
+  if FTargetArch = 4 then
+  begin
+    FibreSym  := '_g_g_fibre_table';
+    ThreadSym := '_g_g_thread_table';
+  end
+  else
+  begin
+    FibreSym  := 'g_fibre_table';
+    ThreadSym := 'g_thread_table';
+  end;
+  L('');
+  L('    # recFibreTable: table locator');
+  EmitRecHdr(REC_FIBRETABLE, 33);
+  L('    .byte ' + IntToStr(FIBRE_LOCATOR_VERSION) + '  # LocatorVersion');
+  L('    .quad ' + FibreSym + '  # FibreTableAddr (linker-resolved)');
+  L('    .quad ' + ThreadSym + '  # ThreadTableAddr (linker-resolved)');
+  if FLinksFiberSwitch then
+    L('    .quad ' + AsmSym('_FiberSwap') + '  # SwitchRoutineAddr (linker-resolved)')
+  else
+    L('    .quad 0  # SwitchRoutineAddr (no fibre runtime linked)');
+  L('    .quad ' + AsmSym('__tls_template_start') +
+    '  # TlsTemplateAddr (linker-defined, link-time)');
 end;
 
 procedure TOPDFEmitter.EmitFunctionScope(AMethod: TMethodDecl; AScopeID: Int;
@@ -1478,8 +1612,16 @@ begin
   begin
     V := TVarDecl(AList.Items[I]);
     if not V.IsGlobal then Continue;
-    { an arm64 threadvar is a Mach-O TLV with no '_g_' storage symbol; the
-      record would point at nothing }
+    { a fibre-local threadvar (not [NativeTLS]) is per fibre: one
+      recGlobalVarEx of location kind 6 and no recGlobalVar }
+    if V.IsThreadVar and (not V.IsNativeTLS) then
+    begin
+      for J := 0 to V.Names.Count - 1 do
+        EmitGlobalVarEx(V.Names.Strings[J], V.ResolvedType);
+      Continue;
+    end;
+    { an arm64 [NativeTLS] threadvar is a Mach-O TLV with no '_g_' storage
+      symbol; the record would point at nothing }
     if V.IsThreadVar and (FTargetArch = 4) then Continue;
     for J := 0 to V.Names.Count - 1 do
       EmitGlobalVar(V.Names.Strings[J], V.ResolvedType);
@@ -1935,7 +2077,11 @@ begin
   { recRuntimeHelper records are emitted ONLY by the program object (one set
     per binary) — the RTL release routines are global symbols, not per-unit. }
   if FProgram <> nil then
+  begin
     EmitRuntimeHelpers();
+    if FLinksFibreTable then
+      EmitFibreTableLocator();
+  end;
   EmitFunctionScopes();
   PatchTotalRecords();
   PatchUnitDirRecordCount();
