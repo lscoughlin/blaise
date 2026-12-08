@@ -7,12 +7,17 @@ that.
 
 NOTE: in this version the connection fibres run on the *same scheduler as the
 accept loop* (they are spawned with `SpawnFiber`).  The first design gave the
-server a `TFiberPool` of its own and admitted each socket with `TrySubmit`; it
-was dropped because connection fibres doing socket I/O on a separate
-scheduler's threads, while clients and the accept loop ran on another, exposed
-a runtime hang that is being investigated separately.  `Workers` therefore only
-documents the intended parallelism and sizes the default `QueueCapacity`; it
-is not part of this version.
+server a `TFiberPool` of its own and admitted each socket with `TrySubmit`.  The
+server-owned pool variant is still not shipped: connection fibres run on the
+accept loop's scheduler.  That variant exposed a runtime hang when its socket I/O
+ran on a separate scheduler's threads.  The causes were found and fixed in the
+runtime: a yield-wait livelock in `ParkForIo`, macOS park buckets never
+initialised, and the default pool's mutexes initialised only in `Start` (and
+`TSchedPool.Shutdown` re-initialising its mutexes).  The pool-based I/O pattern
+itself is exercised without HTTP by `TFiberPoolIoTests` in
+`fiberpoolio.tests.pas`.  `Workers` therefore only documents the intended
+parallelism and sizes the default `QueueCapacity`; it is not part of this
+version.
 
 == Admission path
 
