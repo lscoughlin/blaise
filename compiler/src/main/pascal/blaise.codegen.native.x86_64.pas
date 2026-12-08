@@ -29815,7 +29815,14 @@ begin
   FFinallyStack := TList<TCompoundStmt>.Create();
   FHeldLoops.Clear();
     Self.Emit('.text');
-    Self.Emit('.globl ' + NativeMangle(AUnit.Name) + '_init');
+    { An RTL (unmangled) unit's <Unit>_init is WEAK, like its <Unit>_fini and
+      its routines: a whole-program build compiles a unit of the RTL list
+      (runtime.context) into the program object while the precompiled RTL
+      object defines it too. }
+    if IsUnmangledUnit(AUnit.Name) then
+      Self.Emit('.weak ' + NativeMangle(AUnit.Name) + '_init')
+    else
+      Self.Emit('.globl ' + NativeMangle(AUnit.Name) + '_init');
     Self.Emit(NativeMangle(AUnit.Name) + '_init:');
     Self.Emit(#9'pushq %rbp');
     Self.Emit(#9'movq %rsp, %rbp');
