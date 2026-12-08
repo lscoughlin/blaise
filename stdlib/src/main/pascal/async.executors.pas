@@ -10,8 +10,8 @@
 
   OWNERS: card C5 fills IExecutor, the shared helpers (TSubmission,
   TExecutorCore, TSubmitBox), Submit<T> and TThreadPool; card C6 fills
-  TFiberPool, which is still the frozen stub below.  Contract:
-  docs/concurrency-api.adoc, section "IExecutor, TThreadPool, TFiberPool".
+  TFiberPool.  Contract: docs/concurrency-api.adoc, section "IExecutor,
+  TThreadPool, TFiberPool".
 
   CONTRACT.  Execute, Enqueue and Submit raise EExecutorRejected when the
   executor is shutting down; on a full bounded executor they WAIT for room
@@ -76,14 +76,52 @@
   DEADLOCK.  A task that submits a child to the same saturated bounded pool and
   waits for it can wait for ever: the child needs a worker and the parent holds
   it.  Execute from a worker on a full queue blocks the worker in the same way.
-  Use a separate pool for the children, or wait with a timeout. }
+  Use a separate pool for the children, or wait with a timeout.
+
+  TFIBERPOOL (card C6).  M:N: every submission runs as a FIBRE of its own
+  scheduler pool (a TSchedPool started with its own threads, so it is
+  independent of the default pool and of every other TFiberPool; several coexist
+  and none needs the default pool to be idle or active).  Many live fibres share
+  the pool's workers; a fibre that parks (a fibre-aware wait, FiberSleep, a
+  yield) frees its worker for another, and an unbound fibre may resume on a
+  different worker (FiberBind keeps one on its worker).  The workers are marked
+  shared workers, so a blocking OS-thread wait inside a task raises
+  EBlockingWaitError (offload such a call to a separate TThreadPool).  The
+  worker count is the worker count of the TThreadPool the constructor takes; the
+  pool owns that TThreadPool exclusively (nobody else submits to it, and it is
+  shut down and joined with the fibre pool).  KNOWN LIMIT: the scheduler's
+  worker loop cannot yet run on threads supplied from outside, so the fibre
+  pool starts its own worker threads and the TThreadPool's threads stay idle
+  (the count and the ownership are what is taken from it).
+
+  Every submission is queued in a TExecutorCore (FIFO, bound, shutdown flag,
+  drain) and one runner fibre is spawned for it; the runner's first act is to
+  take the head of the queue, so submissions START in FIFO order and a runner
+  whose submission was cancelled before it started takes the next one or ends.
+  AQueueBound counts submissions that have been accepted and whose fibre has not
+  started.  A worker counts as free while fewer fibres than workers are running
+  (a parked fibre still counts as running, so a bounded fibre pool can refuse a
+  little earlier than a thread pool would), and a submission is never refused
+  while a worker is free.  Fresh fibre-local state is the fibre's own context.
+  ISubmission.Cancel of a running submission is FiberCancel of its fibre
+  (wake-and-raise, delivered once, as IThread.Terminate does for a fibre of a
+  fibre pool); a task that does not wait never sees it and may poll
+  CurrentFiberTask.Cancelled.  AwaitTermination waits until the executor is shut
+  down and every accepted submission has ended and its runner has left.
+  Destroying the pool shuts it down, waits for that, then stops the workers: it
+  blocks for as long as a task runs, and must not be done from one of its own
+  tasks.  A task that submits to its own saturated bounded pool and waits for
+  the child parks its fibre (its worker is free), so the child can run when a
+  worker is free, unlike the thread pool; only a bounded queue that stays full
+  makes the Execute itself wait. }
 
 unit async.executors;
 
 interface
 
 uses
-  SysUtils, async.errors, async.promise, async.wait, async.thread;
+  SysUtils, async.errors, async.promise, async.wait, async.thread,
+  async.fibers;
 
 type
   TTaskProc = reference to procedure;
@@ -127,6 +165,7 @@ type
     [Unretained] Prev: TSubmission;
     State: Int32;
     Token: TOsCancelToken;       { the running submission's cancel token }
+    Task: TFiberTask;            { fibre pool: the fibre running it }
     constructor Create(ACore: TExecutorCore; AProc: TTaskProc);
     procedure Cancel;
   end;
@@ -149,9 +188,24 @@ type
     FIdle: Int32;                { workers blocked in Take }
     FExited: Int32;              { workers that have seen the end }
     FShutdown: Boolean;
+    FWorkers: Int32;             { fibre pool: its worker count; 0 otherwise }
+    FRunning: Int32;             { fibre pool: submissions started, not ended }
+    FRunners: Int32;             { fibre pool: runner fibres spawned, not left }
     function HasRoomLocked: Boolean;
+    function TerminatedLocked: Boolean;
   public
     constructor Create(AConsumers: Int32; AQueueBound: Int32);
+    { Fibre-pool mode (card C6): there are no consumers that call Take; every
+      accepted submission has one runner fibre that calls TryTake and then
+      RunnerDone, and the executor is terminated when it is shut down and no
+      runner is left.  AWorkers is the pool's worker count.  Call once, before
+      the first Admit. }
+    procedure EnableFibreMode(AWorkers: Int32);
+    { The next submission for a runner fibre, marked running; nil when none is
+      queued (the one it was spawned for was cancelled).  ATask is the fibre. }
+    function TryTake(ATask: TFiberTask): TSubmission;
+    { A runner fibre is about to leave. }
+    procedure RunnerDone;
     destructor Destroy; override;
     { Accept AProc.  Shutting down: raises EExecutorRejected when AWait, else
       returns False.  Full: waits for room when AWait (a cancellation point),
@@ -214,11 +268,18 @@ type
     function AwaitTermination(ATimeoutMs: Int32): Boolean;
     function GetShutdown: Boolean;
     property IsShutdown: Boolean read GetShutdown;
+    { The number of worker threads the pool was created with. }
+    function WorkerCount: Int32;
   end;
 
   { M:N: many live fibres share the OS threads of AThreads, which the pool
     owns exclusively from construction on.  AQueueBound as for TThreadPool. }
   TFiberPool = class(IExecutor)
+  private
+    FCore: TExecutorCore;
+    FSched: TSchedPool;
+    FThreads: TThreadPool;
+    procedure StartRunner(ASub: TSubmission);
   public
     constructor Create(AThreads: TThreadPool; AQueueBound: Int32);
     destructor Destroy; override;
@@ -239,7 +300,7 @@ function Submit<T>(const AExecutor: IExecutor; AFunc: TTaskFunc<T>): IPromise<T>
 implementation
 
 uses
-  runtime.atomic, runtime.thread, runtime.context, async.fibers;
+  runtime.atomic, runtime.thread, runtime.context;
 
 { --- TSubmission ------------------------------------------------------------ }
 
@@ -252,6 +313,7 @@ begin
   Self.Prev := nil;
   Self.State := 0;
   Self.Token := nil;
+  Self.Task := nil;
 end;
 
 procedure TSubmission.Cancel;
@@ -276,6 +338,23 @@ begin
   Self.FIdle := 0;
   Self.FExited := 0;
   Self.FShutdown := False;
+  Self.FWorkers := 0;
+  Self.FRunning := 0;
+  Self.FRunners := 0;
+end;
+
+procedure TExecutorCore.EnableFibreMode(AWorkers: Int32);
+begin
+  Self.FWorkers := AWorkers;
+end;
+
+{ FMtx held. }
+function TExecutorCore.TerminatedLocked: Boolean;
+begin
+  if Self.FWorkers > 0 then
+    Result := Self.FShutdown and (Self.FRunners = 0)
+  else
+    Result := Self.FExited >= Self.FConsumers;
 end;
 
 destructor TExecutorCore.Destroy;
@@ -302,9 +381,19 @@ end;
   submissions wait, or while an idle worker is about to take the ones that
   wait. }
 function TExecutorCore.HasRoomLocked: Boolean;
+var
+  Idle: Int32;
 begin
+  Idle := Self.FIdle;
+  if Self.FWorkers > 0 then
+  begin
+    { fibre pool: a worker is free while fewer fibres than workers run }
+    Idle := Self.FWorkers - Self.FRunning;
+    if Idle < 0 then
+      Idle := 0;
+  end;
   Result := (Self.FBound <= 0) or (Self.FPending < Self.FBound) or
-            (Self.FPending < Self.FIdle);
+            (Self.FPending < Idle);
 end;
 
 function TExecutorCore.Admit(AProc: TTaskProc; AWait: Boolean;
@@ -348,7 +437,10 @@ begin
   end;
   Self.FTail := S;
   Self.FPending := Self.FPending + 1;
-  Self.FItems.WakeOne();
+  if Self.FWorkers > 0 then
+    Self.FRunners := Self.FRunners + 1
+  else
+    Self.FItems.WakeOne();
   pthread_mutex_unlock(@Self.FMtx[0]);
   ASub := S;
   Result := True;
@@ -392,6 +484,42 @@ begin
   Result := S;
 end;
 
+function TExecutorCore.TryTake(ATask: TFiberTask): TSubmission;
+var
+  S: TSubmission;
+begin
+  pthread_mutex_lock(@Self.FMtx[0]);
+  if Self.FHead = nil then
+  begin
+    pthread_mutex_unlock(@Self.FMtx[0]);
+    Exit(nil);
+  end;
+  S := Self.FHead;
+  Self.FHead := S.Next;
+  if Self.FHead = nil then
+    Self.FTail := nil
+  else
+    Self.FHead.Prev := nil;
+  S.Next := nil;
+  S.Prev := nil;
+  Self.FPending := Self.FPending - 1;
+  Self.FRunning := Self.FRunning + 1;
+  S.State := 1;
+  S.Task := ATask;
+  Self.FSpace.WakeOne();
+  pthread_mutex_unlock(@Self.FMtx[0]);
+  Result := S;
+end;
+
+procedure TExecutorCore.RunnerDone;
+begin
+  pthread_mutex_lock(@Self.FMtx[0]);
+  Self.FRunners := Self.FRunners - 1;
+  if Self.TerminatedLocked() then
+    Self.FDrain.WakeAll();
+  pthread_mutex_unlock(@Self.FMtx[0]);
+end;
+
 procedure TExecutorCore.FinishRun(ASub: TSubmission);
 var
   Tok: TOsCancelToken;
@@ -402,6 +530,11 @@ begin
   ASub.State := 2;
   Tok := ASub.Token;
   ASub.Token := nil;
+  if Self.FWorkers > 0 then
+  begin
+    ASub.Task := nil;
+    Self.FRunning := Self.FRunning - 1;
+  end;
   pthread_mutex_unlock(@Self.FMtx[0]);
   if Tok <> nil then
     Tok.Free();
@@ -410,8 +543,10 @@ end;
 procedure TExecutorCore.CancelSubmission(ASub: TSubmission);
 var
   Dropped: TTaskProc;
+  Fibre: TFiberTask;
 begin
   Dropped := nil;
+  Fibre := nil;
   pthread_mutex_lock(@Self.FMtx[0]);
   if ASub.State = 0 then
   begin
@@ -433,9 +568,14 @@ begin
     Self.FSpace.WakeOne();
   end
   else if (ASub.State = 1) and (ASub.Token <> nil) then
-    ASub.Token.RequestCancel();
+    ASub.Token.RequestCancel()
+  else if (ASub.State = 1) and (ASub.Task <> nil) then
+    Fibre := ASub.Task;
   pthread_mutex_unlock(@Self.FMtx[0]);
   Dropped := nil;
+  { outside the lock: FiberCancel takes scheduler locks of its own }
+  if Fibre <> nil then
+    FiberCancel(Fibre);
 end;
 
 procedure TExecutorCore.Shutdown;
@@ -446,6 +586,8 @@ begin
     Self.FShutdown := True;
     Self.FItems.WakeAll();
     Self.FSpace.WakeAll();
+    if Self.TerminatedLocked() then
+      Self.FDrain.WakeAll();
   end;
   pthread_mutex_unlock(@Self.FMtx[0]);
 end;
@@ -469,7 +611,7 @@ begin
   while True do
   begin
     pthread_mutex_lock(@Self.FMtx[0]);
-    if Self.FExited >= Self.FConsumers then
+    if Self.TerminatedLocked() then
     begin
       pthread_mutex_unlock(@Self.FMtx[0]);
       Exit(True);
@@ -493,7 +635,7 @@ begin
     if R = wrTimedOut then
     begin
       pthread_mutex_lock(@Self.FMtx[0]);
-      Result := Self.FExited >= Self.FConsumers;
+      Result := Self.TerminatedLocked();
       pthread_mutex_unlock(@Self.FMtx[0]);
       Exit;
     end;
@@ -689,48 +831,124 @@ begin
   Result := Self.FCore.IsShutdown();
 end;
 
+function TThreadPool.WorkerCount: Int32;
+begin
+  Result := Self.FStarted;
+end;
+
+{ --- TFiberPool ------------------------------------------------------------- }
+
+{ The body of a runner fibre: take the head of the queue and run it as this
+  fibre.  The fibre's own slot context is the submission's fresh fibre-local
+  state.  AArg is the pool's TExecutorCore, kept alive by the pool until every
+  runner has left. }
+procedure FiberPoolRunner(AArg: Pointer);
+var
+  Core: TExecutorCore;
+  S: TSubmission;
+begin
+  Core := TExecutorCore(AArg);
+  S := Core.TryTake(CurrentFiberTask());
+  if S <> nil then
+  begin
+    try
+      try
+        S.Proc();
+      except
+        { the failure belongs to the submission (see RunSubmission) }
+      end;
+      S.Proc := nil;
+    finally
+      Core.FinishRun(S);
+    end;
+    S := nil;
+  end;
+  Core.RunnerDone();
+end;
+
 constructor TFiberPool.Create(AThreads: TThreadPool; AQueueBound: Int32);
+var
+  N: Int32;
 begin
   inherited Create();
+  if AThreads = nil then
+    raise EConcurrencyError.Create('TFiberPool: AThreads must not be nil');
+  Self.FThreads := AThreads;
+  N := AThreads.WorkerCount();
+  Self.FCore := TExecutorCore.Create(0, AQueueBound);
+  Self.FCore.EnableFibreMode(N);
+  Self.FSched := TSchedPool.Create();
+  Self.FSched.Start(N, True);
 end;
 
 destructor TFiberPool.Destroy;
 begin
+  if Self.FCore <> nil then
+  begin
+    Self.FCore.Shutdown();
+    { every accepted submission ends and every runner leaves }
+    Self.FCore.AwaitTermination(-1);
+    Self.FSched.Shutdown();
+    Self.FSched := nil;
+    Self.FCore := nil;
+    { the owned thread pool is shut down and joined by its destructor }
+    Self.FThreads := nil;
+  end;
   inherited Destroy();
 end;
 
-procedure TFiberPool.Execute(AProc: TTaskProc);
+{ Spawn the runner fibre of an accepted submission. }
+procedure TFiberPool.StartRunner(ASub: TSubmission);
 begin
-  raise ENotImplemented.Create('TFiberPool.Execute: owner card C6');
+  try
+    Self.FSched.Spawn(@FiberPoolRunner, Pointer(Self.FCore), 0);
+  except
+    { no runner will come: give the accepted submission back }
+    Self.FCore.CancelSubmission(ASub);
+    Self.FCore.RunnerDone();
+    raise;
+  end;
+end;
+
+procedure TFiberPool.Execute(AProc: TTaskProc);
+var
+  S: TSubmission;
+begin
+  Self.FCore.Admit(AProc, True, S);
+  Self.StartRunner(S);
 end;
 
 function TFiberPool.Enqueue(AProc: TTaskProc): ISubmission;
+var
+  S: TSubmission;
 begin
-  Result := nil;
-  raise ENotImplemented.Create('TFiberPool.Enqueue: owner card C6');
+  Self.FCore.Admit(AProc, True, S);
+  Self.StartRunner(S);
+  Result := S;
 end;
 
 function TFiberPool.TrySubmit(AProc: TTaskProc): Boolean;
+var
+  S: TSubmission;
 begin
-  Result := False;
-  raise ENotImplemented.Create('TFiberPool.TrySubmit: owner card C6');
+  Result := Self.FCore.Admit(AProc, False, S);
+  if Result then
+    Self.StartRunner(S);
 end;
 
 procedure TFiberPool.Shutdown;
 begin
-  raise ENotImplemented.Create('TFiberPool.Shutdown: owner card C6');
+  Self.FCore.Shutdown();
 end;
 
 function TFiberPool.AwaitTermination(ATimeoutMs: Int32): Boolean;
 begin
-  Result := False;
-  raise ENotImplemented.Create('TFiberPool.AwaitTermination: owner card C6');
+  Result := Self.FCore.AwaitTermination(ATimeoutMs);
 end;
 
 function TFiberPool.GetShutdown: Boolean;
 begin
-  Result := False;
-  raise ENotImplemented.Create('TFiberPool.GetShutdown: owner card C6');
+  Result := Self.FCore.IsShutdown();
 end;
 
 end.

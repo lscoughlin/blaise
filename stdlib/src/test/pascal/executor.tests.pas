@@ -6,8 +6,8 @@
   See LICENSE file in the project root for full license terms.
 }
 
-{ Tests for IExecutor, Submit<T> and TThreadPool (unit async.executors,
-  card C5).  Card C6 adds the TFiberPool tests after these.
+{ Tests for IExecutor, Submit<T>, TThreadPool and TFiberPool (unit
+  async.executors; TExecutorTests is card C5, TFiberPoolTests card C6).
 
   Covers: a worker reused after a submission starts the next one with fresh
   fibre-local threadvar values; a failure reaches only its own promise; and a
@@ -25,6 +25,15 @@
   Every wait is bounded: a task that waits for a gate gives up after
   GATE_MS, and every Get, AwaitTermination and poll of a flag has a limit, so
   a failed expectation fails the test and never hangs it.
+
+  TFiberPoolTests runs the same contract against TFiberPool (its tasks are
+  fibres, so a task that must keep its worker busy sleeps in the OS and a task
+  that must free it waits through the scheduler) and adds the M:N cases: one
+  worker interleaves many live fibres; a parked fibre frees its worker; a
+  blocking OS wait on a shared worker raises; a bound fibre stays on its OS
+  thread; several fibre pools coexist, with the default pool active as well; a
+  task may wait for a child on its own one-worker pool.  No test here does
+  fibre I/O, so none needs GetReactor on the test thread.
 
   NATIVE BACKEND ONLY.  Self-registers via the initialization section. }
 
@@ -57,6 +66,31 @@ type
     procedure TestDeadlock_ChildOnSaturatedPoolTimesOut;
   end;
 
+  TFiberPoolTests = class(TTestCase)
+  published
+    procedure TestWorkerReuse_StartsNextWithFreshFibreLocals;
+    procedure TestSubmitValue_RoundTrip;
+    procedure TestFailure_ReachesOnlyItsOwnPromise;
+    procedure TestExecute_FailureDoesNotEndThePool;
+    procedure TestTrySubmit_FalseWhenFull;
+    procedure TestTrySubmit_FalseWhenShuttingDown;
+    procedure TestExecute_FullWaitsForRoom;
+    procedure TestExecute_FullThenShutdownIsRejected;
+    procedure TestShutdown_AwaitTerminationDrainsAcceptedWork;
+    procedure TestAwaitTermination_TimesOutWhileBusy;
+    procedure TestCancel_QueuedNeverRunsAndFreesRoom;
+    procedure TestCancel_RunningCooperativeTask;
+    procedure TestMany_ConservationAcrossWorkers;
+    procedure TestMany_BoundedQueueConservation;
+    procedure TestDestroy_DrainsAndJoins;
+    procedure TestOneWorker_InterleavesManyLiveFibres;
+    procedure TestParkedFibre_FreesItsWorker;
+    procedure TestBlockingOsWait_RaisesOnSharedWorker;
+    procedure TestBoundFibre_StaysOnItsOsThread;
+    procedure TestSeveralPools_CoexistWithTheDefaultPool;
+    procedure TestChildOnOneWorkerPool_DoesNotDeadlock;
+  end;
+
 implementation
 
 uses
@@ -87,6 +121,8 @@ var
   GPool: TThreadPool;
   GChild: TTaskFunc<Int32>;
   GWork: TTaskProc;
+  GFPool: TFiberPool;
+  GRoots: array[0..15] of Int64;
 
 { --- helpers ------------------------------------------------------------------ }
 
@@ -140,6 +176,25 @@ end;
 procedure OpenGate;
 begin
   _AtomicAddInt32(@GGate, 1);
+end;
+
+{ As WaitGate for a fibre: parks in the scheduler, so the worker is free. }
+procedure FibreWaitGate;
+var
+  I: Int32;
+begin
+  I := 0;
+  while (Load(GGate) = 0) and (I < GATE_MS) do
+  begin
+    FiberSleep(1);
+    I := I + 1;
+  end;
+end;
+
+{ A fibre pool of AWorkers workers; it owns the thread pool it is given. }
+function MakeFiberPool(AWorkers, ABound: Int32): TFiberPool;
+begin
+  Result := TFiberPool.Create(TThreadPool.Create(AWorkers, 0), ABound);
 end;
 
 function GetI32(const P: IPromise<Int32>): Int32;
@@ -849,7 +904,699 @@ begin
   Pool.Free();
 end;
 
+{ --- TFiberPool -------------------------------------------------------------- }
+
+procedure TFiberPoolTests.TestWorkerReuse_StartsNextWithFreshFibreLocals;
+var
+  Pool: TFiberPool;
+  F1, F2: TTaskFunc<Int32>;
+  P1, P2: IPromise<Int32>;
+  V1, V2: Int32;
+begin
+  ResetState();
+  Pool := MakeFiberPool(1, 0);
+  F1 := function: Int32
+    var
+      C: PSlotContext;
+    begin
+      Result := GTv;
+      C := CtxCurrent();
+      GCtx1 := Int64(C^.Id);
+      if (UInt(@GTv) >= UInt(C^.SlotBlock)) and
+         (UInt(@GTv) < UInt(C^.SlotBlock) + UInt(C^.SlotSize)) then
+        GLocal := 1;
+      GTv := 77;
+    end;
+  F2 := function: Int32
+    begin
+      GCtx2 := Int64(CtxCurrent()^.Id);
+      Result := GTv;
+    end;
+  P1 := Submit<Int32>(Pool, F1);
+  V1 := GetI32(P1);
+  P2 := Submit<Int32>(Pool, F2);
+  V2 := GetI32(P2);
+  AssertEquals('first submission starts from the declared value', 11, V1);
+  AssertTrue('each submission ran in a context of its own',
+    (GCtx1 <> 0) and (GCtx2 <> 0) and (GCtx1 <> GCtx2));
+  if GLocal = 1 then
+    AssertEquals('the next submission starts with fresh fibre-local values', 11,
+      V2);
+  Pool.Shutdown();
+  AssertTrue('drained', Pool.AwaitTermination(GET_MS));
+  Pool.Free();
+end;
+
+procedure TFiberPoolTests.TestSubmitValue_RoundTrip;
+var
+  Pool: TFiberPool;
+  F: TTaskFunc<Int32>;
+  P: IPromise<Int32>;
+begin
+  ResetState();
+  Pool := MakeFiberPool(2, 0);
+  F := function: Int32
+    begin
+      Result := 42;
+    end;
+  P := Submit<Int32>(Pool, F);
+  AssertEquals('the value arrives', 42, GetI32(P));
+  Pool.Shutdown();
+  AssertTrue('drained', Pool.AwaitTermination(GET_MS));
+  Pool.Free();
+end;
+
+procedure TFiberPoolTests.TestFailure_ReachesOnlyItsOwnPromise;
+var
+  Pool: TFiberPool;
+  Bad, Good: TTaskFunc<Int32>;
+  PB, PG: IPromise<Int32>;
+  Raised: Boolean;
+  V: Int32;
+begin
+  ResetState();
+  Pool := MakeFiberPool(2, 0);
+  Bad := function: Int32
+    begin
+      raise Exception.Create('boom');
+      Result := 0;
+    end;
+  Good := function: Int32
+    begin
+      Result := 5;
+    end;
+  PB := Submit<Int32>(Pool, Bad);
+  PG := Submit<Int32>(Pool, Good);
+  Raised := False;
+  try
+    V := GetI32(PB);
+  except
+    on E: Exception do
+      Raised := True;
+  end;
+  AssertTrue('the failure reaches its own promise', Raised);
+  AssertEquals('the other submission is unaffected', 5, GetI32(PG));
+  Pool.Shutdown();
+  AssertTrue('drained', Pool.AwaitTermination(GET_MS));
+  Pool.Free();
+end;
+
+procedure TFiberPoolTests.TestExecute_FailureDoesNotEndThePool;
+var
+  Pool: TFiberPool;
+  Bad, Good: TTaskProc;
+begin
+  ResetState();
+  Pool := MakeFiberPool(1, 0);
+  Bad := procedure
+    begin
+      raise Exception.Create('dropped');
+    end;
+  Good := procedure
+    begin
+      _AtomicAddInt32(@GCount, 1);
+    end;
+  Pool.Execute(Bad);
+  Pool.Execute(Good);
+  Pool.Execute(Good);
+  AssertTrue('the pool ran the tasks after the failing one',
+    WaitCount(GCount, 2, GET_MS));
+  Pool.Shutdown();
+  AssertTrue('drained', Pool.AwaitTermination(GET_MS));
+  Pool.Free();
+end;
+
+procedure TFiberPoolTests.TestTrySubmit_FalseWhenFull;
+var
+  Pool: TFiberPool;
+  Block, Work: TTaskProc;
+begin
+  ResetState();
+  Pool := MakeFiberPool(1, 1);
+  { the blocker keeps the one worker busy in the OS: no fibre can start }
+  Block := MakeBlocker();
+  Work := procedure
+    begin
+      _AtomicAddInt32(@GSum, 1);
+    end;
+  AssertTrue('the first task is accepted', Pool.TrySubmit(Block));
+  AssertTrue('the worker took it', WaitCount(GStarted, 1, GET_MS));
+  AssertTrue('one may wait for the busy worker', Pool.TrySubmit(Work));
+  AssertFalse('the queue is full', Pool.TrySubmit(Work));
+  AssertFalse('still full', Pool.TrySubmit(Work));
+  OpenGate();
+  Pool.Shutdown();
+  AssertTrue('drained', Pool.AwaitTermination(GET_MS));
+  AssertEquals('the refused submissions never ran', 1, Load(GSum));
+  Pool.Free();
+end;
+
+procedure TFiberPoolTests.TestTrySubmit_FalseWhenShuttingDown;
+var
+  Pool: TFiberPool;
+  Work: TTaskProc;
+  Func: TTaskFunc<Int32>;
+  Raised: Boolean;
+  P: IPromise<Int32>;
+begin
+  ResetState();
+  Pool := MakeFiberPool(2, 0);
+  Work := procedure
+    begin
+      _AtomicAddInt32(@GCount, 1);
+    end;
+  Func := function: Int32
+    begin
+      Result := 1;
+    end;
+  Pool.Shutdown();
+  Pool.Shutdown();      { idempotent }
+  AssertTrue('IsShutdown', Pool.IsShutdown);
+  AssertFalse('TrySubmit is refused', Pool.TrySubmit(Work));
+  Raised := False;
+  try
+    Pool.Execute(Work);
+  except
+    on E: EExecutorRejected do
+      Raised := True;
+  end;
+  AssertTrue('Execute raises EExecutorRejected', Raised);
+  Raised := False;
+  try
+    P := Submit<Int32>(Pool, Func);
+  except
+    on E: EExecutorRejected do
+      Raised := True;
+  end;
+  AssertTrue('Submit raises EExecutorRejected', Raised);
+  AssertTrue('drained', Pool.AwaitTermination(GET_MS));
+  AssertEquals('nothing ran', 0, Load(GCount));
+  Pool.Free();
+end;
+
+procedure TFiberPoolTests.TestExecute_FullWaitsForRoom;
+var
+  Pool: TFiberPool;
+  Producers: TThreadPool;
+  Block, Work, Produce: TTaskProc;
+begin
+  ResetState();
+  Pool := MakeFiberPool(1, 1);
+  Producers := TThreadPool.Create(1, 0);
+  Block := MakeBlocker();
+  Work := procedure
+    begin
+      _AtomicAddInt32(@GSum, 1);
+    end;
+  GWork := Work;
+  GFPool := Pool;
+  Produce := procedure
+    begin
+      GFPool.Execute(GWork);       { the third: waits for room }
+      _AtomicAddInt32(@GFlag, 1);
+    end;
+  Pool.Execute(Block);
+  AssertTrue('the worker took the blocker', WaitCount(GStarted, 1, GET_MS));
+  Pool.Execute(Work);              { fills the one place }
+  Producers.Execute(Produce);
+  Sleep(150);
+  AssertEquals('Execute is still waiting for room', 0, Load(GFlag));
+  OpenGate();                      { the worker frees a place }
+  AssertTrue('the waiting Execute got in', WaitCount(GFlag, 1, GET_MS));
+  Pool.Shutdown();
+  AssertTrue('drained', Pool.AwaitTermination(GET_MS));
+  AssertEquals('both queued tasks ran', 2, Load(GSum));
+  Producers.Shutdown();
+  AssertTrue('producers drained', Producers.AwaitTermination(GET_MS));
+  Producers.Free();
+  Pool.Free();
+end;
+
+procedure TFiberPoolTests.TestExecute_FullThenShutdownIsRejected;
+var
+  Pool: TFiberPool;
+  Producers: TThreadPool;
+  Block, Work, Produce: TTaskProc;
+begin
+  ResetState();
+  Pool := MakeFiberPool(1, 1);
+  Producers := TThreadPool.Create(1, 0);
+  Block := MakeBlocker();
+  Work := procedure
+    begin
+      _AtomicAddInt32(@GSum, 1);
+    end;
+  GWork := Work;
+  GFPool := Pool;
+  Produce := procedure
+    begin
+      try
+        GFPool.Execute(GWork);
+      except
+        on E: EExecutorRejected do
+          _AtomicAddInt32(@GFlag, 1);
+      end;
+      _AtomicAddInt32(@GSeen, 1);
+    end;
+  Pool.Execute(Block);
+  AssertTrue('the worker took the blocker', WaitCount(GStarted, 1, GET_MS));
+  Pool.Execute(Work);
+  Producers.Execute(Produce);
+  Sleep(100);
+  AssertEquals('the producer is waiting', 0, Load(GSeen));
+  Pool.Shutdown();
+  AssertTrue('the waiting Execute ended', WaitCount(GSeen, 1, GET_MS));
+  AssertEquals('and was rejected', 1, Load(GFlag));
+  OpenGate();
+  AssertTrue('drained', Pool.AwaitTermination(GET_MS));
+  AssertEquals('only the accepted task ran', 1, Load(GSum));
+  Producers.Shutdown();
+  AssertTrue('producers drained', Producers.AwaitTermination(GET_MS));
+  Producers.Free();
+  Pool.Free();
+end;
+
+procedure TFiberPoolTests.TestShutdown_AwaitTerminationDrainsAcceptedWork;
+var
+  Pool: TFiberPool;
+  Work: TTaskProc;
+  I: Int32;
+begin
+  ResetState();
+  Pool := MakeFiberPool(2, 0);
+  Work := procedure
+    begin
+      FiberSleep(2);
+      _AtomicAddInt32(@GCount, 1);
+    end;
+  for I := 1 to 30 do
+    Pool.Execute(Work);
+  Pool.Shutdown();
+  AssertTrue('the accepted work drains', Pool.AwaitTermination(GET_MS));
+  AssertEquals('every accepted task ran', 30, Load(GCount));
+  AssertTrue('a second wait returns at once', Pool.AwaitTermination(0));
+  Pool.Free();
+end;
+
+procedure TFiberPoolTests.TestAwaitTermination_TimesOutWhileBusy;
+var
+  Pool: TFiberPool;
+  Block: TTaskProc;
+begin
+  ResetState();
+  Pool := MakeFiberPool(1, 0);
+  Block := MakeBlocker();
+  Pool.Execute(Block);
+  AssertTrue('started', WaitCount(GStarted, 1, GET_MS));
+  AssertFalse('not drained before Shutdown', Pool.AwaitTermination(30));
+  Pool.Shutdown();
+  AssertFalse('a running task keeps the pool from draining',
+    Pool.AwaitTermination(50));
+  OpenGate();
+  AssertTrue('drained once it ends', Pool.AwaitTermination(GET_MS));
+  AssertEquals('the task finished', 1, Load(GCount));
+  Pool.Free();
+end;
+
+procedure TFiberPoolTests.TestCancel_QueuedNeverRunsAndFreesRoom;
+var
+  Pool: TFiberPool;
+  Block, Work: TTaskProc;
+  Func: TTaskFunc<Int32>;
+  P: IPromise<Int32>;
+  Raised: Boolean;
+  V: Int32;
+begin
+  ResetState();
+  Pool := MakeFiberPool(1, 1);
+  Block := MakeBlocker();
+  Work := procedure
+    begin
+      _AtomicAddInt32(@GSum, 1);
+    end;
+  Func := function: Int32
+    begin
+      _AtomicAddInt32(@GFlag, 1);
+      Result := 1;
+    end;
+  Pool.Execute(Block);
+  AssertTrue('the worker is busy', WaitCount(GStarted, 1, GET_MS));
+  P := Submit<Int32>(Pool, Func);          { queued behind the blocker }
+  AssertFalse('the queue is full', Pool.TrySubmit(Work));
+  P.Cancel();
+  AssertTrue('cancelling a queued submission ends its promise', P.GetDone());
+  Raised := False;
+  try
+    V := GetI32(P);
+  except
+    on E: EPromiseCancelled do
+      Raised := True;
+  end;
+  AssertTrue('Get raises EPromiseCancelled', Raised);
+  AssertTrue('its room is free again', Pool.TrySubmit(Work));
+  OpenGate();
+  Pool.Shutdown();
+  AssertTrue('drained', Pool.AwaitTermination(GET_MS));
+  AssertEquals('the cancelled task never ran', 0, Load(GFlag));
+  AssertEquals('the replacement ran', 1, Load(GSum));
+  Pool.Free();
+end;
+
+procedure TFiberPoolTests.TestCancel_RunningCooperativeTask;
+var
+  Pool: TFiberPool;
+  Func: TTaskFunc<Int32>;
+  P: IPromise<Int32>;
+  Raised: Boolean;
+  V: Int32;
+begin
+  ResetState();
+  Pool := MakeFiberPool(1, 0);
+  Func := function: Int32
+    begin
+      Result := CooperativeBody();
+    end;
+  P := Submit<Int32>(Pool, Func);
+  AssertTrue('started', WaitCount(GStarted, 1, GET_MS));
+  P.Cancel();
+  Raised := False;
+  try
+    V := GetI32(P);
+  except
+    on E: EPromiseCancelled do
+      Raised := True;
+  end;
+  AssertTrue('the promise ends cancelled', Raised);
+  AssertTrue('the task unwound (finalisers ran)', WaitCount(GFlag, 1, GET_MS));
+  Pool.Shutdown();
+  AssertTrue('drained', Pool.AwaitTermination(GET_MS));
+  Pool.Free();
+end;
+
+procedure TFiberPoolTests.TestMany_ConservationAcrossWorkers;
+const
+  N = 400;
+var
+  Pool: TFiberPool;
+  Work: TTaskProc;
+  F: TTaskFunc<Int32>;
+  P: array[0..49] of IPromise<Int32>;
+  I: Int32;
+  Total: Int32;
+begin
+  ResetState();
+  Pool := MakeFiberPool(4, 0);
+  Work := procedure
+    begin
+      FiberYield();
+      _AtomicAddInt32(@GCount, 1);
+      _AtomicAddInt32(@GSum, 2);
+    end;
+  F := function: Int32
+    begin
+      FiberYield();
+      _AtomicAddInt32(@GCount, 1);
+      _AtomicAddInt32(@GSum, 2);
+      Result := 1;
+    end;
+  for I := 1 to N do
+    Pool.Execute(Work);
+  for I := 0 to 49 do
+    P[I] := Submit<Int32>(Pool, F);
+  Total := 0;
+  for I := 0 to 49 do
+    Total := Total + GetI32(P[I]);
+  AssertEquals('every promise delivered its value', 50, Total);
+  Pool.Shutdown();
+  AssertTrue('drained', Pool.AwaitTermination(GET_MS));
+  AssertEquals('every submission ran exactly once', N + 50, Load(GCount));
+  AssertEquals('and its effect was counted exactly once', 2 * (N + 50),
+    Load(GSum));
+  Pool.Free();
+end;
+
+procedure TFiberPoolTests.TestMany_BoundedQueueConservation;
+const
+  N = 300;
+var
+  Pool: TFiberPool;
+  Work: TTaskProc;
+  I: Int32;
+begin
+  ResetState();
+  { the producer (this thread) waits for room whenever the queue is full }
+  Pool := MakeFiberPool(3, 4);
+  Work := procedure
+    begin
+      _AtomicAddInt32(@GCount, 1);
+      _AtomicAddInt32(@GSum, 3);
+    end;
+  for I := 1 to N do
+    Pool.Execute(Work);
+  Pool.Shutdown();
+  AssertTrue('drained', Pool.AwaitTermination(GET_MS));
+  AssertEquals('nothing lost or run twice', N, Load(GCount));
+  AssertEquals('the effects add up', 3 * N, Load(GSum));
+  Pool.Free();
+end;
+
+procedure TFiberPoolTests.TestDestroy_DrainsAndJoins;
+var
+  Pool: TFiberPool;
+  Work: TTaskProc;
+  I: Int32;
+begin
+  ResetState();
+  Pool := MakeFiberPool(3, 0);
+  Work := procedure
+    begin
+      FiberSleep(20);
+      _AtomicAddInt32(@GCount, 1);
+    end;
+  for I := 1 to 9 do
+    Pool.Execute(Work);
+  { no Shutdown: destroying the pool shuts it down, drains and joins }
+  Pool.Free();
+  AssertEquals('every accepted task ended before Free returned', 9,
+    Load(GCount));
+end;
+
+{ --- M:N --------------------------------------------------------------------- }
+
+procedure TFiberPoolTests.TestOneWorker_InterleavesManyLiveFibres;
+const
+  N = 20;
+var
+  Pool: TFiberPool;
+  Work: TTaskProc;
+  I: Int32;
+begin
+  ResetState();
+  Pool := MakeFiberPool(1, 0);
+  Work := procedure
+    begin
+      _AtomicAddInt32(@GStarted, 1);
+      FibreWaitGate();                 { parks: the one worker is free }
+      _AtomicAddInt32(@GCount, 1);
+    end;
+  for I := 1 to N do
+    Pool.Execute(Work);
+  AssertTrue('all fibres are live at once on the single worker',
+    WaitCount(GStarted, N, GET_MS));
+  AssertEquals('none has finished yet', 0, Load(GCount));
+  OpenGate();
+  Pool.Shutdown();
+  AssertTrue('drained', Pool.AwaitTermination(GET_MS));
+  AssertEquals('all finished', N, Load(GCount));
+  Pool.Free();
+end;
+
+procedure TFiberPoolTests.TestParkedFibre_FreesItsWorker;
+var
+  Pool: TFiberPool;
+  Parker, Other: TTaskProc;
+begin
+  ResetState();
+  Pool := MakeFiberPool(1, 0);
+  Parker := procedure
+    begin
+      _AtomicAddInt32(@GStarted, 1);
+      FibreWaitGate();
+      _AtomicAddInt32(@GCount, 1);
+    end;
+  Other := procedure
+    begin
+      _AtomicAddInt32(@GFlag, 1);
+    end;
+  Pool.Execute(Parker);
+  AssertTrue('the parker runs', WaitCount(GStarted, 1, GET_MS));
+  Pool.Execute(Other);
+  AssertTrue('another fibre ran on the freed worker',
+    WaitCount(GFlag, 1, GET_MS));
+  AssertEquals('while the first is still parked', 0, Load(GCount));
+  OpenGate();
+  Pool.Shutdown();
+  AssertTrue('drained', Pool.AwaitTermination(GET_MS));
+  AssertEquals('the parker finished', 1, Load(GCount));
+  Pool.Free();
+end;
+
+procedure TFiberPoolTests.TestBlockingOsWait_RaisesOnSharedWorker;
+var
+  Pool: TFiberPool;
+  Work: TTaskProc;
+begin
+  ResetState();
+  Pool := MakeFiberPool(1, 0);
+  Work := procedure
+    var
+      Q: TWaitQueue;
+      W: TWaiter;
+      Saved: Boolean;
+    begin
+      if IsSharedWorkerThread() then
+        _AtomicAddInt32(@GSeen, 1);
+      Saved := SharedWorkerRaises();
+      SetSharedWorkerRaises(True);
+      Q := TWaitQueue.Create();
+      try
+        try
+          W := TWaiter.Create(Q, nil, nil);   { an OS-context wait }
+          W.Wait(10);
+        except
+          on E: EBlockingWaitError do
+            _AtomicAddInt32(@GFlag, 1);
+        end;
+      finally
+        Q.Free();
+        SetSharedWorkerRaises(Saved);
+      end;
+    end;
+  Pool.Execute(Work);
+  Pool.Shutdown();
+  AssertTrue('drained', Pool.AwaitTermination(GET_MS));
+  AssertEquals('the worker thread is a marked shared worker', 1, Load(GSeen));
+  AssertEquals('the blocking OS wait raised', 1, Load(GFlag));
+  Pool.Free();
+end;
+
+procedure TFiberPoolTests.TestBoundFibre_StaysOnItsOsThread;
+const
+  N = 8;
+var
+  Pool: TFiberPool;
+  Work: TTaskProc;
+  I: Int32;
+begin
+  ResetState();
+  Pool := MakeFiberPool(4, 0);
+  Work := procedure
+    var
+      Root: Int64;
+      K: Int32;
+      Moved: Boolean;
+    begin
+      FiberBind();
+      Root := Int64(CtxRoot()^.Id);
+      Moved := False;
+      for K := 1 to 40 do
+      begin
+        if (K mod 2) = 0 then
+          FiberYield()
+        else
+          FiberSleep(1);
+        if Int64(CtxRoot()^.Id) <> Root then
+          Moved := True;
+      end;
+      if not FiberUnbind() then
+        Moved := True;
+      if Moved then
+        _AtomicAddInt32(@GFlag, 1);
+      _AtomicAddInt32(@GCount, 1);
+    end;
+  for I := 1 to N do
+    Pool.Execute(Work);
+  Pool.Shutdown();
+  AssertTrue('drained', Pool.AwaitTermination(GET_MS));
+  AssertEquals('every fibre finished', N, Load(GCount));
+  AssertEquals('no bound fibre changed OS thread', 0, Load(GFlag));
+  Pool.Free();
+end;
+
+procedure TFiberPoolTests.TestSeveralPools_CoexistWithTheDefaultPool;
+var
+  A, B: TFiberPool;
+  Work: TTaskProc;
+  I: Int32;
+begin
+  ResetState();
+  { the legacy default pool is active; it neither blocks nor is used }
+  FiberPoolStart(2);
+  try
+    A := MakeFiberPool(2, 0);
+    B := MakeFiberPool(1, 0);
+    Work := procedure
+      begin
+        FiberYield();
+        _AtomicAddInt32(@GCount, 1);
+        if CurrentPool() <> DefaultPool() then
+          _AtomicAddInt32(@GSum, 1);
+      end;
+    for I := 1 to 50 do
+    begin
+      A.Execute(Work);
+      B.Execute(Work);
+    end;
+    A.Shutdown();
+    B.Shutdown();
+    AssertTrue('A drained', A.AwaitTermination(GET_MS));
+    AssertTrue('B drained', B.AwaitTermination(GET_MS));
+    AssertEquals('every submission ran', 100, Load(GCount));
+    AssertEquals('none ran on the default pool', 100, Load(GSum));
+    AssertEquals('the default pool was not used', 0,
+      DefaultPool().LiveCount());
+    A.Free();
+    B.Free();
+  finally
+    FiberPoolShutdown();
+  end;
+end;
+
+procedure TFiberPoolTests.TestChildOnOneWorkerPool_DoesNotDeadlock;
+var
+  Pool: TFiberPool;
+  Parent: TTaskProc;
+begin
+  ResetState();
+  Pool := MakeFiberPool(1, 0);
+  GFPool := Pool;
+  GChild := function: Int32
+    begin
+      Result := 7;
+    end;
+  Parent := procedure
+    var
+      PC: IPromise<Int32>;
+      V: Int32;
+    begin
+      { the parent parks while it waits, so the one worker runs the child }
+      V := 0;
+      PC := Submit<Int32>(GFPool, GChild);
+      if PC.GetWithin(GATE_MS, V) and (V = 7) then
+        _AtomicAddInt32(@GFlag, 1);
+      _AtomicAddInt32(@GCount, 1);
+    end;
+  Pool.Execute(Parent);
+  AssertTrue('the parent ended', WaitCount(GCount, 1, GET_MS));
+  AssertEquals('the child ran and delivered while the parent waited', 1,
+    Load(GFlag));
+  Pool.Shutdown();
+  AssertTrue('drained', Pool.AwaitTermination(GET_MS));
+  Pool.Free();
+end;
+
 initialization
   RegisterTest(TExecutorTests);
+  RegisterTest(TFiberPoolTests);
 
 end.
