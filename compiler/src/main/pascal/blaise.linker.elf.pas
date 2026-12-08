@@ -1209,6 +1209,11 @@ begin
   Self.AddSynthSymbol('_edata', DataEnd);
   Self.AddSynthSymbol('_end', BssEnd);
   Self.AddSynthSymbol('__TMC_END__', BssEnd);
+  { The first byte of the TLS template (.tdata, else .tbss), 0 when the
+    program has no threadvar.  The OPDF table locator carries it: pdr turns a
+    fibre-local variable's template address into a slot offset by subtracting
+    it (docs/runtime-abi.adoc, "What SlotPointer points at"). }
+  Self.AddSynthSymbol('__tls_template_start', FTlsAddr);
 
   { GNU ld's __start_<name> / __stop_<name> for an output section whose name
     is a C identifier: the unwind tables (blaise_unwind) are found this way }
@@ -1230,7 +1235,8 @@ var
   Rest: string;
 begin
   if (AName = '_GLOBAL_OFFSET_TABLE_') or (AName = '__bss_start') or
-     (AName = '_edata') or (AName = '_end') or (AName = '__TMC_END__') then
+     (AName = '_edata') or (AName = '_end') or (AName = '__TMC_END__') or
+     (AName = '__tls_template_start') then
     Exit(True);
   Rest := '';
   if Pos('__start_', AName) = 0 then

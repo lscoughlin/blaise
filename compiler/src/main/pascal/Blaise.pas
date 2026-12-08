@@ -1880,6 +1880,15 @@ begin
           if Opts.Target.CPU = cpuArm64 then
             OE.TargetArch := 4;         { opdf_types archAArch64 }
           OE.DarwinSymbols := Opts.Target.OS = osMacOS;
+          { The table locator (program object only) names symbols of the
+            fibre table unit: tell the emitter which units are linked. }
+          if Units <> nil then
+            for I := 0 to Units.Count - 1 do
+              OE.NoteLinkedUnit(TUnit(Units.Items[I]).Name);
+          if Loader <> nil then
+            for I := 0 to Loader.PrebuiltIfaces.Count - 1 do
+              OE.NoteLinkedUnit(
+                TUnitInterface(Loader.PrebuiltIfaces.Items[I]).Name);
           { Native backend: codegen collected exact debug facts (frame
             offsets, per-statement labels, function end labels).  Append the
             OPDF section to the SAME assembly text — local labels resolve in
