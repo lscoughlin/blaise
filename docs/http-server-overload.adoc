@@ -12,8 +12,7 @@ was dropped because connection fibres doing socket I/O on a separate
 scheduler's threads, while clients and the accept loop ran on another, exposed
 a runtime hang that is being investigated separately.  `Workers` therefore only
 documents the intended parallelism and sizes the default `QueueCapacity`; it
-becomes a pool size again when a `TFiberPool` is passed in by the application
-(a later change).
+is not part of this version.
 
 == Admission path
 
@@ -81,8 +80,7 @@ closes the socket after the hook returns.  The hook must not block.
 counts; a keep-alive connection counts once for its lifetime.
 |===
 
-The defaults are starting values.  They have not been tuned: the benchmark
-harness that would tune them is a later card.  `Workers`, `QueueCapacity`,
+The defaults are starting values.  They have not been tuned.  `tools/httpbench` measures a server with these settings; it records no results (see its README).  `Workers`, `QueueCapacity`,
 `MaxActiveConnections` and `OnOverload` are read at `Serve`.  The open-file
 limit is read at `Start` (see below), and `Serve` may clamp `MaxActiveConnections`
 to it.
@@ -128,7 +126,4 @@ raise the soft limit inside the test process and restore it afterwards.  The
 `resource` module on each host.  The test does not check the constant itself:
 the server and the test use the same value.
 
-Verified on Linux x86-64 and on macOS arm64 (the clamp tests and the overload
-and fibre suites).  FreeBSD needs verification on FreeBSD: its constant (8) and
-the clamp.  The Windows branch (no check, no hook) needs verification on
-Windows.
+Verification: the clamp tests are POSIX-only.  They ran in the Linux x86-64 and macOS arm64 gates.  The FreeBSD 14.4 guest ran the full stdlib suite, which includes the overload suites; its runs passed except for one timed-lock test that failed once under host load.  The Windows Server 2022 guest ran the full stdlib suite; the failures recorded there were in other suites (see the concurrency guide).
