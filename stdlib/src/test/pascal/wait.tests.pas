@@ -6,32 +6,490 @@
   See LICENSE file in the project root for full license terms.
 }
 
-{ Placeholder test unit for the caller-aware wait primitive.
+{ Tests for the caller-aware wait queue (async.wait, card B2): a fibre waiter
+  parks, an OS-context waiter blocks its thread, both are served in arrival
+  order from one queue, a timeout racing a wake never loses or misdelivers it,
+  and a cancelled waiter leaves the queue and is cancelled exactly once.
 
-  OWNER: card B2.  Created empty by card P0-3 and already registered in
-  Test.Registry, so the owning card replaces the placeholder test with its
-  real tests in this file and does not edit any registry.
+  OS-context waiters are plain pthreads (no fibre, no scheduler), fibre
+  waiters run under the scheduler.  Races are checked with per-iteration
+  equivalences and atomic counters, never with timing.
 
-  Self-registers via the initialization section. }
+  NATIVE BACKEND ONLY.  Self-registers via the initialization section. }
 
 unit Wait.Tests;
 
 interface
 
 uses
-  blaise.testing;
+  blaise.testing, SysUtils, async.fibers, async.wait, async.errors;
 
 type
   TWaitTests = class(TTestCase)
   published
-    procedure TestPlaceholder;
+    procedure TestFibreWaiterWoken;
+    procedure TestOsWaiterWokenFromFibre;
+    procedure TestOsWaiterTimesOut;
+    procedure TestTimeoutRaceFibres;
+    procedure TestTimeoutRaceOsThreads;
+    procedure TestCancelRemovesMiddleWaiterFifo;
+    procedure TestCancelHeadWakeGoesToNext;
+    procedure TestCancelDeliveredOnceFibre;
+    procedure TestCancelDeliveredOnceOs;
+    procedure TestOsNonCancellableDefersCancel;
+    procedure TestMixedQueueServedInArrivalOrder;
+    procedure TestSharedWorkerThreadRaises;
   end;
 
 implementation
 
-procedure TWaitTests.TestPlaceholder;
+uses
+  runtime.atomic, runtime.thread;
+
+const
+  MAXN = 256;
+
+var
+  GQ: TWaitQueue;
+  GRes: array[0..MAXN - 1] of Int32;      { per-waiter result }
+  GRes2: array[0..MAXN - 1] of Int32;     { per-waker result }
+  GQs: array[0..MAXN - 1] of TWaitQueue;
+  GOrder: array[0..15] of Int32;
+  GRecN: Int32;                           { atomic: waiters recorded so far }
+  GCancelled: array[0..7] of Int32;
+  GTasks: array[0..7] of TFiberTask;
+  GCancelIdx: Int32;
+  GTok: TOsCancelToken;
+  GFlag1, GFlag2: Int32;
+
+procedure Reset;
+var
+  I: Int;
 begin
-  AssertTrue('placeholder (card B2)', True);
+  for I := 0 to MAXN - 1 do
+  begin
+    GRes[I] := -1;
+    GRes2[I] := -1;
+  end;
+  for I := 0 to 15 do
+    GOrder[I] := 0;
+  for I := 0 to 7 do
+  begin
+    GCancelled[I] := 0;
+    GTasks[I] := nil;
+  end;
+  GRecN := 0;
+  GFlag1 := 0;
+  GFlag2 := 0;
+end;
+
+procedure SpinUntilCount(AQ: TWaitQueue; AN: Int);
+begin
+  while AQ.Count() < AN do
+    FiberSleep(1);
+end;
+
+procedure SpinUntilRec(AN: Int32);
+begin
+  while _AtomicAddInt32(@GRecN, 0) < AN do
+    FiberSleep(1);
+end;
+
+{ Record a served waiter's id in service order. }
+procedure NoteServed(AId: Int32);
+var
+  K: Int32;
+begin
+  K := _AtomicAddInt32(@GRecN, 1);
+  GOrder[K] := AId;
+end;
+
+{ --- 1. fibre waiter woken ------------------------------------------------- }
+
+procedure FibreWaiter(Arg: Pointer);
+begin
+  GRes[0] := Ord(GQ.Wait(-1));
+end;
+
+procedure FibreWaker(Arg: Pointer);
+begin
+  SpinUntilCount(GQ, 1);
+  GRes2[0] := Ord(GQ.WakeOne());
+end;
+
+procedure TWaitTests.TestFibreWaiterWoken;
+begin
+  Reset();
+  GQ := TWaitQueue.Create();
+  SpawnFiber(@FibreWaiter, nil);
+  SpawnFiber(@FibreWaker, nil);
+  RunScheduler();
+  ResetScheduler();
+  AssertEquals('waiter woken', Ord(wrWoken), GRes[0]);
+  AssertEquals('wake reported a waiter', 1, GRes2[0]);
+  AssertEquals('queue empty', 0, GQ.Count());
+  GQ.Free();
+end;
+
+{ --- 2. OS-context waiter woken from a fibre -------------------------------- }
+
+procedure OsWaiterBody(Arg: Pointer);
+begin
+  GRes[0] := Ord(GQ.Wait(20000));
+end;
+
+procedure TWaitTests.TestOsWaiterWokenFromFibre;
+var
+  T: Int64;
+begin
+  Reset();
+  GQ := TWaitQueue.Create();
+  T := 0;
+  pthread_create(@T, nil, Pointer(@OsWaiterBody), nil);
+  SpawnFiber(@FibreWaker, nil);
+  RunScheduler();
+  ResetScheduler();
+  pthread_join(T, nil);
+  AssertEquals('OS waiter woken', Ord(wrWoken), GRes[0]);
+  AssertEquals('wake reported a waiter', 1, GRes2[0]);
+  AssertEquals('queue empty', 0, GQ.Count());
+  GQ.Free();
+end;
+
+procedure TWaitTests.TestOsWaiterTimesOut;
+begin
+  GQ := TWaitQueue.Create();
+  AssertEquals('timed out', Ord(wrTimedOut), Ord(GQ.Wait(20)));
+  AssertEquals('poll times out', Ord(wrTimedOut), Ord(GQ.Wait(0)));
+  AssertEquals('left the queue', 0, GQ.Count());
+  AssertFalse('a later wake finds nobody', GQ.WakeOne());
+  GQ.Free();
+end;
+
+{ --- 3. timeout racing a wake ----------------------------------------------- }
+
+const
+  RACE_N = 200;
+
+procedure RaceWaiter(Arg: Pointer);
+var
+  I: Int32;
+begin
+  I := Int32(Arg);
+  GRes[I] := Ord(GQs[I].Wait(2));            { 2 ms deadline }
+end;
+
+procedure RaceWaker(Arg: Pointer);
+var
+  I: Int32;
+begin
+  I := Int32(Arg);
+  FiberSleep(1 + (I mod 3));                 { 1, 2 or 3 ms: straddles it }
+  GRes2[I] := Ord(GQs[I].WakeOne());
+end;
+
+procedure TWaitTests.TestTimeoutRaceFibres;
+var
+  I, Woken, Wakes: Int;
+begin
+  Reset();
+  for I := 0 to RACE_N - 1 do
+    GQs[I] := TWaitQueue.Create();
+  for I := 0 to RACE_N - 1 do
+  begin
+    SpawnFiber(@RaceWaiter, Pointer(I));
+    SpawnFiber(@RaceWaker, Pointer(I));
+  end;
+  RunSchedulerMC(4);
+  Woken := 0;
+  Wakes := 0;
+  for I := 0 to RACE_N - 1 do
+  begin
+    { The wake reported a waiter if and only if that waiter reports woken:
+      no wakeup is lost and none goes to a waiter that timed out. }
+    AssertEquals('wake and waiter agree', GRes2[I],
+      Ord(GRes[I] = Ord(wrWoken)));
+    AssertEquals('queue drained', 0, GQs[I].Count());
+    if GRes[I] = Ord(wrWoken) then
+      Woken := Woken + 1;
+    Wakes := Wakes + GRes2[I];
+  end;
+  AssertEquals('wakes equal woken waiters', Wakes, Woken);
+  for I := 0 to RACE_N - 1 do
+    GQs[I].Free();
+end;
+
+procedure RaceOsWaiter(Arg: Pointer);
+begin
+  GRes[0] := Ord(GQ.Wait(1));
+end;
+
+procedure TWaitTests.TestTimeoutRaceOsThreads;
+var
+  I: Int;
+  T: Int64;
+  Start, Delay: Int64;
+  R: Boolean;
+begin
+  GQ := TWaitQueue.Create();
+  for I := 0 to 149 do
+  begin
+    Reset();
+    T := 0;
+    pthread_create(@T, nil, Pointer(@RaceOsWaiter), nil);
+    while GQ.Count() < 1 do
+      FiberSleep(0);
+    { Land the wake around the 1 ms deadline. }
+    Delay := Int64(700000) + Int64(I mod 60) * Int64(10000);
+    Start := MonotonicNowNs();
+    while MonotonicNowNs() - Start < Delay do
+      ;
+    R := GQ.WakeOne();
+    pthread_join(T, nil);
+    AssertEquals('wake and waiter agree', Ord(R),
+      Ord(GRes[0] = Ord(wrWoken)));
+    AssertEquals('queue drained', 0, GQ.Count());
+  end;
+  GQ.Free();
+end;
+
+{ --- 4. cancel removes the waiter; the next wake goes to the next ----------- }
+
+procedure CancelWaiter(Arg: Pointer);
+var
+  Id: Int32;
+begin
+  Id := Int32(Arg);
+  try
+    if GQ.Wait(-1) = wrWoken then
+      NoteServed(Id);
+  except
+    on E: EFiberCancelled do
+      GCancelled[Id] := 1;
+  end;
+end;
+
+procedure CancelOrchestrator(Arg: Pointer);
+begin
+  GTasks[1] := SpawnFiber(@CancelWaiter, Pointer(1));
+  SpinUntilCount(GQ, 1);
+  GTasks[2] := SpawnFiber(@CancelWaiter, Pointer(2));
+  SpinUntilCount(GQ, 2);
+  GTasks[3] := SpawnFiber(@CancelWaiter, Pointer(3));
+  SpinUntilCount(GQ, 3);
+  FiberCancel(GTasks[GCancelIdx]);
+  SpinUntilCount(GQ, 2);                      { the cancelled one left }
+  GQ.WakeOne();
+  SpinUntilRec(1);
+  GQ.WakeOne();
+  SpinUntilRec(2);
+end;
+
+procedure TWaitTests.TestCancelRemovesMiddleWaiterFifo;
+begin
+  Reset();
+  GQ := TWaitQueue.Create();
+  GCancelIdx := 2;
+  SpawnFiber(@CancelOrchestrator, nil);
+  RunSchedulerMC(4);
+  AssertEquals('cancelled waiter saw the cancel', 1, GCancelled[2]);
+  AssertEquals('first wake went to the head', 1, GOrder[0]);
+  AssertEquals('second wake skipped the cancelled one', 3, GOrder[1]);
+  AssertEquals('queue empty', 0, GQ.Count());
+  GQ.Free();
+end;
+
+procedure TWaitTests.TestCancelHeadWakeGoesToNext;
+begin
+  Reset();
+  GQ := TWaitQueue.Create();
+  GCancelIdx := 1;
+  SpawnFiber(@CancelOrchestrator, nil);
+  RunSchedulerMC(4);
+  AssertEquals('cancelled head saw the cancel', 1, GCancelled[1]);
+  AssertEquals('first wake went past the head', 2, GOrder[0]);
+  AssertEquals('second wake', 3, GOrder[1]);
+  AssertEquals('queue empty', 0, GQ.Count());
+  GQ.Free();
+end;
+
+{ --- 5. cancel is delivered once -------------------------------------------- }
+
+procedure OnceWaiter(Arg: Pointer);
+begin
+  try
+    GQ.Wait(-1);
+  except
+    on E: EFiberCancelled do
+      GFlag1 := 1;
+  end;
+  { Unwinding: the next wait blocks normally and times out. }
+  GRes[0] := Ord(GQ.Wait(10));
+  GFlag2 := 1;
+end;
+
+procedure OnceCanceller(Arg: Pointer);
+begin
+  SpinUntilCount(GQ, 1);
+  FiberCancel(GTasks[0]);
+end;
+
+procedure TWaitTests.TestCancelDeliveredOnceFibre;
+begin
+  Reset();
+  GQ := TWaitQueue.Create();
+  GTasks[0] := SpawnFiber(@OnceWaiter, nil);
+  SpawnFiber(@OnceCanceller, nil);
+  RunSchedulerMC(2);
+  AssertEquals('first wait raised', 1, GFlag1);
+  AssertEquals('second wait ran to completion', 1, GFlag2);
+  AssertEquals('second wait timed out, no second raise',
+    Ord(wrTimedOut), GRes[0]);
+  AssertTrue('Cancelled stays set for polling', GTasks[0].Cancelled);
+  AssertEquals('queue empty', 0, GQ.Count());
+  GQ.Free();
+end;
+
+procedure OnceOsBody(Arg: Pointer);
+begin
+  SetOsCancelToken(GTok);
+  try
+    GQ.Wait(-1);
+  except
+    on E: EFiberCancelled do
+      GFlag1 := 1;
+  end;
+  GRes[0] := Ord(GQ.Wait(10));
+  GFlag2 := 1;
+  SetOsCancelToken(nil);
+end;
+
+procedure TWaitTests.TestCancelDeliveredOnceOs;
+var
+  T: Int64;
+begin
+  Reset();
+  GQ := TWaitQueue.Create();
+  GTok := TOsCancelToken.Create();
+  T := 0;
+  pthread_create(@T, nil, Pointer(@OnceOsBody), nil);
+  while GQ.Count() < 1 do
+    FiberSleep(1);
+  GTok.RequestCancel();
+  pthread_join(T, nil);
+  AssertEquals('first wait raised', 1, GFlag1);
+  AssertEquals('second wait ran to completion', 1, GFlag2);
+  AssertEquals('second wait timed out, no second raise',
+    Ord(wrTimedOut), GRes[0]);
+  AssertEquals('queue empty', 0, GQ.Count());
+  GTok.Free();
+  GQ.Free();
+end;
+
+procedure TWaitTests.TestOsNonCancellableDefersCancel;
+var
+  Tok: TOsCancelToken;
+  Raised: Boolean;
+begin
+  GQ := TWaitQueue.Create();
+  Tok := TOsCancelToken.Create();
+  SetOsCancelToken(Tok);
+  Tok.EnterNonCancellable();
+  Tok.RequestCancel();
+  AssertEquals('wait inside the block is not interrupted',
+    Ord(wrTimedOut), Ord(GQ.Wait(10)));
+  Tok.LeaveNonCancellable();
+  Raised := False;
+  try
+    GQ.Wait(10);
+  except
+    on E: EFiberCancelled do
+      Raised := True;
+  end;
+  AssertTrue('first wait after the block raises', Raised);
+  AssertEquals('then waits block normally', Ord(wrTimedOut),
+    Ord(GQ.Wait(10)));
+  SetOsCancelToken(nil);
+  Tok.Free();
+  GQ.Free();
+end;
+
+{ --- 6. mixed fibre and OS waiters served in arrival order ------------------ }
+
+procedure MixedOsWaiter(Arg: Pointer);
+begin
+  if GQ.Wait(20000) = wrWoken then
+    NoteServed(Int32(Arg));
+end;
+
+procedure MixedFibreWaiter(Arg: Pointer);
+begin
+  if GQ.Wait(-1) = wrWoken then
+    NoteServed(Int32(Arg));
+end;
+
+procedure MixedOrchestrator(Arg: Pointer);
+var
+  T1, T3: Int64;
+  I: Int;
+begin
+  T1 := 0;
+  T3 := 0;
+  pthread_create(@T1, nil, Pointer(@MixedOsWaiter), Pointer(1));
+  SpinUntilCount(GQ, 1);
+  SpawnFiber(@MixedFibreWaiter, Pointer(2));
+  SpinUntilCount(GQ, 2);
+  pthread_create(@T3, nil, Pointer(@MixedOsWaiter), Pointer(3));
+  SpinUntilCount(GQ, 3);
+  SpawnFiber(@MixedFibreWaiter, Pointer(4));
+  SpinUntilCount(GQ, 4);
+  for I := 1 to 4 do
+  begin
+    GQ.WakeOne();
+    SpinUntilRec(I);
+  end;
+  pthread_join(T1, nil);
+  pthread_join(T3, nil);
+end;
+
+procedure TWaitTests.TestMixedQueueServedInArrivalOrder;
+begin
+  Reset();
+  GQ := TWaitQueue.Create();
+  SpawnFiber(@MixedOrchestrator, nil);
+  RunSchedulerMC(4);
+  AssertEquals('1st served', 1, GOrder[0]);
+  AssertEquals('2nd served', 2, GOrder[1]);
+  AssertEquals('3rd served', 3, GOrder[2]);
+  AssertEquals('4th served', 4, GOrder[3]);
+  AssertEquals('queue empty', 0, GQ.Count());
+  GQ.Free();
+end;
+
+{ --- 7. shared-worker check ------------------------------------------------- }
+
+procedure TWaitTests.TestSharedWorkerThreadRaises;
+var
+  Raised: Boolean;
+begin
+  AssertFalse('false until B4 sets it', IsSharedWorkerThread());
+  GQ := TWaitQueue.Create();
+  SetSharedWorkerThread(True);
+  Raised := False;
+  try
+    try
+      GQ.Wait(10);
+    except
+      on E: EBlockingWaitError do
+        Raised := True;
+    end;
+  finally
+    SetSharedWorkerThread(False);
+  end;
+  AssertTrue('blocking wait on a shared worker raises', Raised);
+  AssertEquals('the refused wait left no waiter', 0, GQ.Count());
+  AssertFalse('flag cleared', IsSharedWorkerThread());
+  GQ.Free();
 end;
 
 initialization
