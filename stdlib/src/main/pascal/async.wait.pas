@@ -103,6 +103,7 @@ type
     FRequested: Boolean;
     FDelivered: Boolean;
     FNoCancelDepth: Int32;
+    FPolls: Boolean;                 { set for a CancelOnTerminate facade only }
     [Unretained] FWaiter: TWaiter;   { the wait in progress, or nil }
   public
     constructor Create;
@@ -113,6 +114,16 @@ type
       inside a non-cancellable block. }
     function Pending: Boolean;
     function Requested: Boolean;
+    { Delivers the pending request once: True when one was pending (it is now
+      delivered, and the caller raises EFiberCancelled).  For a wait that parks
+      outside TWaitQueue (TEvent), which polls the token instead of being woken
+      through the park word. }
+    function TakeCancel: Boolean;
+    { Marks the token of a CancelOnTerminate facade: only such a thread's
+      TEvent waits poll it.  Other tokens (root contexts, dedicated handles)
+      leave TEvent's park unchanged. }
+    procedure SetPolls;
+    function Polls: Boolean;
     procedure EnterNonCancellable;
     procedure LeaveNonCancellable;
   end;
@@ -358,6 +369,7 @@ begin
   Self.FRequested := False;
   Self.FDelivered := False;
   Self.FNoCancelDepth := 0;
+  Self.FPolls := False;
   Self.FWaiter := nil;
 end;
 
@@ -388,6 +400,26 @@ end;
 function TOsCancelToken.Requested: Boolean;
 begin
   Result := Self.FRequested;
+end;
+
+procedure TOsCancelToken.SetPolls;
+begin
+  Self.FPolls := True;
+end;
+
+function TOsCancelToken.Polls: Boolean;
+begin
+  Result := Self.FPolls;
+end;
+
+function TOsCancelToken.TakeCancel: Boolean;
+begin
+  pthread_mutex_lock(@Self.FMtx[0]);
+  Result := Self.FRequested and (not Self.FDelivered) and
+            (Self.FNoCancelDepth = 0);
+  if Result then
+    Self.FDelivered := True;
+  pthread_mutex_unlock(@Self.FMtx[0]);
 end;
 
 procedure TOsCancelToken.EnterNonCancellable;
