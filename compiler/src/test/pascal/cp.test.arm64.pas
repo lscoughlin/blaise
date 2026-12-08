@@ -2835,7 +2835,7 @@ begin
     '''
     program P;
     threadvar
-      Counter: Int64;
+      [NativeTLS] Counter: Int64;
     begin
       Counter := 5;
       WriteLn(Counter)
