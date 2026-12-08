@@ -8,14 +8,15 @@
 
 { Tests for THttpFiberServer overload handling (card D1, docs/http-server-overload.adoc):
   the admission path, the 503 answer written by the accept loop, the
-  OnOverload hook, the active-connection limit, pool refusal when the queue is
-  full, and Destroy cancelling idle keep-alive connections.
+  OnOverload hook, the active-connection limit, refusal when too many accepted
+  connections are waiting to start, and Destroy cancelling idle keep-alive
+  connections.  Connection fibres run on the accept loop's scheduler.
 
     * TestRefusesAtConnectionLimitWith503  - complete 503 read from a real socket
     * TestHookReplacesRefusal              - the hook changes the refusal
     * TestKeepAliveCountsOnce              - one keep-alive connection = one count
-    * TestPoolRefusalWhenQueueFull         - the pool refuses; complete 503
-    * TestDestroyCancelsIdleKeepAlive      - Destroy closes an idle connection
+    * TestPoolRefusalWhenQueueFull         - the queue is full; complete 503
+    * TestDestroyCancelsIdleKeepAlive      - Destroy (on a fibre) closes an idle connection
 
   Every server listens on an ephemeral port (picked with TcpListenEphemeral),
   so these tests never collide with other runs on the host.  Every wait is
@@ -64,19 +65,11 @@ type
     procedure Handle(ARequest: THttpRequest; AResponse: THttpResponse);
   end;
 
-  { Marks that it started, then spins (no fibre park, so it holds its pool
-    worker) until the test opens the gate or a generous bound passes. }
-  TOvSpinHandler = class(IRequestHandler)
-    procedure Handle(ARequest: THttpRequest; AResponse: THttpResponse);
-  end;
-
 implementation
 
 const
   { Bound on every fibre wait, in FiberSleep(1) steps (about two seconds). }
   WAIT_STEPS  = 2000;
-  { Bound on the spin in TOvSpinHandler (a failure-only backstop). }
-  SPIN_LIMIT  = 1000000000;
   { Client read timeout: a missing response fails the test instead of hanging. }
   CLIENT_READ_MS = 5000;
 
@@ -89,25 +82,12 @@ var
   GRaw3: string;
   GSeen: Boolean;
   GHookReason: Int32;
-  GStarted: Int32;
-  GGate: Int32;
   GFreed: Boolean;
   GKeep: TTcpConn;
 
 procedure TOvPathHandler.Handle(ARequest: THttpRequest; AResponse: THttpResponse);
 begin
   AResponse.SetText(200, 'text/plain', 'path=' + ARequest.Path);
-end;
-
-procedure TOvSpinHandler.Handle(ARequest: THttpRequest; AResponse: THttpResponse);
-var
-  Guard: Int;
-begin
-  _AtomicAddInt32(@GStarted, 1);
-  Guard := 0;
-  while (_AtomicAddInt32(@GGate, 0) = 0) and (Guard < SPIN_LIMIT) do
-    Guard := Guard + 1;
-  AResponse.SetText(200, 'text/plain', 'spun');
 end;
 
 { An ephemeral loopback port, free again by the time the server binds it. }
@@ -216,20 +196,6 @@ begin
   Result := GServer.ActiveConnections = AWant;
 end;
 
-{ Wait, bounded, until the spin handler has started. }
-function WaitStarted: Boolean;
-var
-  Steps: Int;
-begin
-  Steps := 0;
-  while (_AtomicAddInt32(@GStarted, 0) = 0) and (Steps < WAIT_STEPS) do
-  begin
-    FiberSleep(1);
-    Steps := Steps + 1;
-  end;
-  Result := _AtomicAddInt32(@GStarted, 0) <> 0;
-end;
-
 { The OnOverload hook of TestHookReplacesRefusal. }
 procedure OvHook(AReason: Int32; AResponse: THttpResponse);
 begin
@@ -328,49 +294,43 @@ begin
   GServer.Stop();
 end;
 
-{ Workers 1, queue 1.  C1's handler spins on the only worker, so C2 is admitted
-  and waits in the queue, and C3 finds the queue full: the pool refuses it.
-  Opening the gate then lets C1 and C2 finish. }
+{ Queue capacity 2.  Five clients connect and send their request before the
+  accept fibre runs, so the kernel queue holds all five and the accept loop
+  takes them back to back.  The first two are admitted (their dispatcher fibres
+  have not started: the accept fibre has not yielded), the third finds the
+  queue full and is refused with a 503 -- which parks the accept fibre and lets
+  the dispatchers start, so the later ones are usually admitted again. }
+const
+  QN = 5;
+
+var
+  GQFd: array[0..QN - 1] of Int;
+  GQRaw: array[0..QN - 1] of string;
+  GQDone: Int32;
+
+procedure QueueReaderFiber(AArg: Pointer);
+var
+  I: Int;
+  C: TTcpConn;
+begin
+  I := Int(AArg);
+  C := TTcpConn.Create(GQFd[I]);
+  C.ReadTimeoutMs := CLIENT_READ_MS;
+  GQRaw[I] := ReadToEof(C);
+  C.Free();
+  _AtomicAddInt32(@GQDone, 1);
+end;
+
 procedure QueueControllerFiber(AArg: Pointer);
 var
-  C1, C2, C3: TTcpConn;
+  Steps: Int;
 begin
-  GRaw1 := '';
-  GRaw2 := '';
-  GRaw3 := '';
-  C1 := OvConnect(GPort);
-  if C1 <> nil then
-    C1.Write(OvGet('/1', False));
-  if (C1 = nil) or (not WaitStarted()) or (not WaitActive(1)) then
+  Steps := 0;
+  while (_AtomicAddInt32(@GQDone, 0) < QN) and (Steps < WAIT_STEPS) do
   begin
-    if C1 <> nil then C1.Free();
-    _AtomicAddInt32(@GGate, 1);
-    GServer.Stop();
-    Exit;
+    FiberSleep(1);
+    Steps := Steps + 1;
   end;
-  C2 := OvConnect(GPort);
-  if C2 <> nil then
-    C2.Write(OvGet('/2', False));
-  if (C2 = nil) or (not WaitActive(2)) then
-  begin
-    if C2 <> nil then C2.Free();
-    C1.Free();
-    _AtomicAddInt32(@GGate, 1);
-    GServer.Stop();
-    Exit;
-  end;
-  C3 := OvConnect(GPort);
-  if C3 <> nil then
-  begin
-    C3.Write(OvGet('/3', False));
-    GRaw3 := ReadToEof(C3);
-    C3.Free();
-  end;
-  _AtomicAddInt32(@GGate, 1);
-  GRaw1 := ReadToEof(C1);
-  GRaw2 := ReadToEof(C2);
-  C1.Free();
-  C2.Free();
   GServer.Stop();
 end;
 
@@ -387,6 +347,10 @@ begin
   end;
   WaitActive(1);
   GServer.Stop();
+  { Destroy on a fibre cancels the idle connection fibre and waits for it }
+  GServer.Free();
+  GServer := nil;
+  GFreed := True;
 end;
 
 procedure THttpOverloadTests.TestRefusesAtConnectionLimitWith503;
@@ -458,24 +422,39 @@ begin
 end;
 
 procedure THttpOverloadTests.TestPoolRefusalWhenQueueFull;
+var
+  I: Int;
+  Req: string;
 begin
   GPort := PickPort();
   GServer := THttpFiberServer.Create(GPort);
-  GServer.Workers := 1;
-  GServer.QueueCapacity := 1;
+  GServer.QueueCapacity := 2;
   AssertTrue('start', GServer.Start());
-  GApp := TOvSpinHandler.Create();
-  GStarted := 0;
-  GGate := 0;
+  GApp := TOvPathHandler.Create();
+  GQDone := 0;
+  Req := OvGet('/q', False);
+  for I := 0 to QN - 1 do
+  begin
+    GQRaw[I] := '';
+    GQFd[I] := TcpConnectLocal(GPort);
+    AssertTrue('client connects', GQFd[I] >= 0);
+    AssertTrue('request sent', SendAll(GQFd[I], Req));
+    SetNonBlocking(GQFd[I]);
+  end;
   SpawnFiber(@ServerFiber, nil);
+  for I := 0 to QN - 1 do
+    SpawnFiber(@QueueReaderFiber, Pointer(I));
   SpawnFiber(@QueueControllerFiber, nil);
   RunScheduler();
 
-  AssertTrue('the third connection was refused with a 503',
-    StartsStr('HTTP/1.1 503 Service Unavailable' + #13#10, GRaw3));
-  AssertTrue('the refusal is complete', EndsStr(#13#10 + 'Service Unavailable', GRaw3));
-  AssertTrue('the running connection is answered', EndsStr('spun', GRaw1));
-  AssertTrue('the queued connection is answered', EndsStr('spun', GRaw2));
+  AssertTrue('first is served', EndsStr('path=/q', GQRaw[0]));
+  AssertTrue('second is served', EndsStr('path=/q', GQRaw[1]));
+  AssertTrue('the third found the queue full: a complete 503',
+    StartsStr('HTTP/1.1 503 Service Unavailable' + #13#10, GQRaw[2]));
+  AssertTrue('the refusal is complete', EndsStr(#13#10 + 'Service Unavailable', GQRaw[2]));
+  for I := 3 to QN - 1 do
+    AssertTrue('connection ' + IntToStr(I) + ' got a complete answer',
+      EndsStr('path=/q', GQRaw[I]) or EndsStr(#13#10 + 'Service Unavailable', GQRaw[I]));
   ResetScheduler();
   GServer.Free();
   GApp := nil;
@@ -497,11 +476,7 @@ begin
 
   AssertTrue('the idle connection was served once before the destroy',
     EndsStr('path=/k', GRaw1));
-  { Destroy runs on the main thread, after the scheduler is idle.  The idle
-    connection fibre is parked in a read; Destroy must cancel it and return. }
-  GServer.Free();
-  GFreed := True;
-  AssertTrue('Destroy returned', GFreed);
+  AssertTrue('Destroy returned (it ran on a fibre and the scheduler then drained)', GFreed);
   After := '';
   if GKeep <> nil then
   begin

@@ -28,13 +28,13 @@ interface
 uses
   Generics.Collections,
   Net.Tcp,
-  async.executors,
   async.fibers,
   async.mutex;
 
 const
   { The reasons THttpFiberServer passes to its OnOverload hook. }
-  OVERLOAD_POOL_REFUSED     = 1;   { the TFiberPool refused the connection }
+  OVERLOAD_QUEUE_FULL       = 1;   { QueueCapacity connections were already waiting to start }
+  OVERLOAD_POOL_REFUSED     = 1;   { the same reason; the name of the first design }
   OVERLOAD_CONNECTION_LIMIT = 2;   { MaxActiveConnections was reached }
 
 type
@@ -125,20 +125,39 @@ type
     block. }
   TOverloadHook = procedure(AReason: Int32; AResponse: THttpResponse);
 
-  { Internal to THttpFiberServer: the count of connections admitted and not yet
-    finished, and the fibres that serve them (so Destroy can cancel them).
-    Public only because the dispatch tasks and the admitter use it. }
+  THttpConnRegistry = class;
+
+  { One admitted connection, handed to its dispatcher fibre.  The registry
+    holds it until the fibre has finished, so the fibre's pointer to it is
+    always valid. }
+  THttpConnJob = class
+  public
+    Fd: Int;
+    Handler: IConnHandler;
+    Reg: THttpConnRegistry;
+  end;
+
+  { Internal to THttpFiberServer: the connections admitted and not yet
+    finished, the ones accepted but whose dispatcher fibre has not started, and
+    the fibres that serve them (so Destroy can cancel them).  Public only
+    because the dispatcher fibres and the admitter use it. }
   THttpConnRegistry = class
   private
     FLock: TMutex;
     FActive: Int32;
+    FPending: Int32;
     FTasks: TList<TFiberTask>;
+    FJobs: TList<THttpConnJob>;
     FClosing: Boolean;
   public
     constructor Create;
     destructor Destroy; override;
     function ActiveCount: Int32;
+    function PendingCount: Int32;
     procedure AddActive(ADelta: Int32);
+    procedure AddPending(ADelta: Int32);
+    procedure AddJob(AJob: THttpConnJob);
+    procedure RemoveJob(AJob: THttpConnJob);
     { False once CancelAll ran: the caller must not serve the connection. }
     function Enter(ATask: TFiberTask): Boolean;
     procedure Leave(ATask: TFiberTask);
@@ -161,17 +180,19 @@ type
     per worker on the same port.
 
     NATIVE BACKEND ONLY (pulls in Net.Tcp -> async.io -> async.fibers). }
-  { Admission for a connection: the server owns one TFiberPool and admits each
-    accepted socket to it with TrySubmit.  A refused socket (the pool refused
-    it, or MaxActiveConnections is reached) gets a 503 written by the accept
-    loop itself, with no fibre, then a brief drain before close.
+  { Admission for a connection.  The accept loop admits each accepted socket by
+    spawning its dispatcher fibre on the SAME scheduler as the accept loop (see
+    docs/http-server-overload.adoc: this version has no pool of its own).  A
+    socket is refused, with no fibre, when MaxActiveConnections connections are
+    admitted and unfinished, or when QueueCapacity admitted connections have not
+    started yet; the accept loop then writes a 503 itself and drains briefly
+    before closing.
 
-    Start creates the pool (Workers threads, QueueCapacity waiting
-    submissions).  Set Workers, QueueCapacity, MaxActiveConnections and
-    OnOverload before Start (MaxActiveConnections and OnOverload are read at
-    Serve).  Destroy stops accepting, cancels the connection fibres, waits a
-    few seconds for them to end and then releases the pool, whose own
-    destructor waits for the rest. }
+    Workers is the intended parallelism (default: the CPU count) and only sizes
+    the default QueueCapacity (4 x Workers).  Set Workers, QueueCapacity,
+    MaxActiveConnections and OnOverload before Serve.  Destroy stops accepting,
+    cancels the connection fibres and, when called from a fibre, waits a few
+    seconds for them to end. }
   THttpFiberServer = class
   private
     FPort: Int;
@@ -182,9 +203,7 @@ type
     FQueueCapacity: Int;   { 0 = 4 x workers }
     FMaxActive: Int;       { admitted, not yet finished connections; default 1024 }
     FOnOverload: TOverloadHook;
-    FPool: TFiberPool;     { created by Start; nil before it }
     FRegistry: THttpConnRegistry;
-    procedure OpenPool;
     procedure CloseConnections;
     function GetActiveConnections: Int;
   public
@@ -224,7 +243,6 @@ uses
   Net.WebSockets,
   Net.Tcp,
   async.fibers,
-  async.executors,
   async.mutex,
   runtime.atomic,
   runtime.thread;
@@ -795,13 +813,16 @@ begin
   inherited Create();
   FLock := TMutex.Create();
   FActive := 0;
+  FPending := 0;
   FTasks := TList<TFiberTask>.Create();
+  FJobs := TList<THttpConnJob>.Create();
   FClosing := False;
 end;
 
 destructor THttpConnRegistry.Destroy;
 begin
   FTasks.Free();
+  FJobs.Free();
   inherited Destroy();
 end;
 
@@ -810,9 +831,37 @@ begin
   Result := _AtomicAddInt32(@FActive, 0);
 end;
 
+function THttpConnRegistry.PendingCount: Int32;
+begin
+  Result := _AtomicAddInt32(@FPending, 0);
+end;
+
 procedure THttpConnRegistry.AddActive(ADelta: Int32);
 begin
   _AtomicAddInt32(@FActive, ADelta);
+end;
+
+procedure THttpConnRegistry.AddPending(ADelta: Int32);
+begin
+  _AtomicAddInt32(@FPending, ADelta);
+end;
+
+procedure THttpConnRegistry.AddJob(AJob: THttpConnJob);
+begin
+  FLock.Lock();
+  FJobs.Add(AJob);
+  FLock.Unlock();
+end;
+
+procedure THttpConnRegistry.RemoveJob(AJob: THttpConnJob);
+var
+  Idx: Int;
+begin
+  FLock.Lock();
+  Idx := FJobs.IndexOf(AJob);
+  if Idx >= 0 then
+    FJobs.Delete(Idx);
+  FLock.Unlock();
 end;
 
 function THttpConnRegistry.Enter(ATask: TFiberTask): Boolean;
@@ -848,75 +897,85 @@ begin
   FLock.Unlock();
 end;
 
-{ The body of one admitted connection, run as a fibre of the pool.  The fibre
-  registers itself, serves the connection with the keep-alive handler, and
-  always closes the socket and releases its active count. }
-procedure RunConnection(AFd: Int; AHandler: IConnHandler; AReg: THttpConnRegistry);
+{ The body of one admitted connection, run as a fibre on the accept loop's
+  scheduler.  The fibre registers itself, serves the connection with the
+  keep-alive handler, and always closes the socket and releases its count.
+  AArg is the THttpConnJob, which the registry keeps alive until the end. }
+procedure HttpConnFibre(AArg: Pointer);
 var
+  Job: THttpConnJob;
+  Reg: THttpConnRegistry;
   Conn: TTcpConn;
   Task: TFiberTask;
 begin
-  Conn := TTcpConn.Create(AFd);
+  Job := THttpConnJob(AArg);
+  Reg := Job.Reg;
+  Reg.AddPending(-1);
+  Conn := TTcpConn.Create(Job.Fd);
   try
     Task := CurrentFiberTask();
-    if AReg.Enter(Task) then
+    if Reg.Enter(Task) then
     try
-      AHandler.Handle(Conn);
+      Job.Handler.Handle(Conn);
     finally
-      AReg.Leave(Task);
+      Reg.Leave(Task);
     end;
   finally
     Conn.Close();
     Conn.Free();
-    AReg.AddActive(-1);
+    Reg.AddActive(-1);
+    Reg.RemoveJob(Job);
   end;
 end;
 
-{ The task TrySubmit queues for one admitted socket.  It captures only the fd,
-  the handler and the registry, never the server. }
-function MakeConnTask(AFd: Int; AHandler: IConnHandler; AReg: THttpConnRegistry): TTaskProc;
-begin
-  Result := procedure begin RunConnection(AFd, AHandler, AReg); end;
-end;
-
 type
-  { The IConnAdmitter the accept loop of one Serve call uses.  Holds the pool and
-    the registry, and a copy of the settings taken when Serve starts. }
+  { The IConnAdmitter the accept loop of one Serve call uses.  Holds the
+    registry and a copy of the settings taken when Serve starts. }
   THttpAdmitter = class(IConnAdmitter)
   private
-    FPool: TFiberPool;
     FRegistry: THttpConnRegistry;
     FMaxActive: Int;
+    FQueueCap: Int;
     FHook: TOverloadHook;
   public
-    constructor Create(APool: TFiberPool; ARegistry: THttpConnRegistry;
-      AMaxActive: Int; AHook: TOverloadHook);
+    constructor Create(ARegistry: THttpConnRegistry; AMaxActive, AQueueCap: Int;
+      AHook: TOverloadHook);
     function Admit(AFd: Int; AHandler: IConnHandler): Int32;
     procedure Refuse(AFd: Int; AReason: Int32);
   end;
 
-constructor THttpAdmitter.Create(APool: TFiberPool; ARegistry: THttpConnRegistry;
-  AMaxActive: Int; AHook: TOverloadHook);
+constructor THttpAdmitter.Create(ARegistry: THttpConnRegistry;
+  AMaxActive, AQueueCap: Int; AHook: TOverloadHook);
 begin
-  FPool := APool;
   FRegistry := ARegistry;
   FMaxActive := AMaxActive;
+  FQueueCap := AQueueCap;
   FHook := AHook;
 end;
 
 function THttpAdmitter.Admit(AFd: Int; AHandler: IConnHandler): Int32;
 var
-  Reg: THttpConnRegistry;
+  Job: THttpConnJob;
 begin
   if FRegistry.ActiveCount() >= Int32(FMaxActive) then
     Exit(OVERLOAD_CONNECTION_LIMIT);
-  Reg := FRegistry;
-  { counted before the submit so the task's decrement cannot run first }
-  Reg.AddActive(1);
-  if not FPool.TrySubmit(MakeConnTask(AFd, AHandler, Reg)) then
-  begin
-    Reg.AddActive(-1);
-    Exit(OVERLOAD_POOL_REFUSED);
+  if FRegistry.PendingCount() >= Int32(FQueueCap) then
+    Exit(OVERLOAD_QUEUE_FULL);
+  Job := THttpConnJob.Create();
+  Job.Fd := AFd;
+  Job.Handler := AHandler;
+  Job.Reg := FRegistry;
+  { counted before the spawn so the fibre's decrements cannot run first }
+  FRegistry.AddActive(1);
+  FRegistry.AddPending(1);
+  FRegistry.AddJob(Job);
+  try
+    SpawnFiber(@HttpConnFibre, Pointer(Job));
+  except
+    FRegistry.RemoveJob(Job);
+    FRegistry.AddPending(-1);
+    FRegistry.AddActive(-1);
+    Exit(OVERLOAD_QUEUE_FULL);
   end;
   Result := 0;
 end;
@@ -966,7 +1025,6 @@ begin
   FQueueCapacity := 0;
   FMaxActive := DEFAULT_MAX_ACTIVE;
   FOnOverload := nil;
-  FPool := nil;
   FRegistry := THttpConnRegistry.Create();
   FServer := TTcpServer.Create(UInt16(APort), AReusePort);
 end;
@@ -975,37 +1033,26 @@ destructor THttpFiberServer.Destroy;
 begin
   FServer.Free();
   Self.CloseConnections();
-  FRegistry.Free();
+  FRegistry := nil;
   inherited Destroy();
 end;
 
-procedure THttpFiberServer.OpenPool;
-var
-  N, Q: Int;
-  Threads: TThreadPool;
-begin
-  if FPool <> nil then
-    Exit;
-  N := FWorkers;
-  if N <= 0 then
-    N := GetCPUCount();
-  Q := FQueueCapacity;
-  if Q <= 0 then
-    Q := 4 * N;
-  Threads := TThreadPool.Create(N, 0);
-  FPool := TFiberPool.Create(Threads, Q);
-end;
-
 procedure THttpFiberServer.CloseConnections;
+var
+  Waited: Int;
 begin
-  if FPool = nil then
-    Exit;
   FRegistry.CancelAll();
-  FPool.Shutdown();
-  { Cancelled connections end at their next park point.  Wait a bounded time;
-    the pool's destructor waits for whatever remains. }
-  FPool.AwaitTermination(CLOSE_WAIT_MS);
-  FPool := nil;
+  { Cancelled connections end at their next park point, which needs the
+    scheduler: wait (bounded) only when this runs on a fibre.  Off a scheduler
+    they end when it next runs; they hold the registry, not this server. }
+  if CurrentFiberTask() = nil then
+    Exit;
+  Waited := 0;
+  while (FRegistry.ActiveCount() > 0) and (Waited < CLOSE_WAIT_MS) do
+  begin
+    FiberSleep(1);
+    Waited := Waited + 1;
+  end;
 end;
 
 function THttpFiberServer.GetActiveConnections: Int;
@@ -1016,26 +1063,27 @@ end;
 function THttpFiberServer.Start: Boolean;
 begin
   Result := FServer.Start();
-  if Result then
-    Self.OpenPool();
 end;
 
 function THttpFiberServer.StartAny: Boolean;
 begin
   Result := FServer.StartOn(INADDR_ANY);
-  if Result then
-    Self.OpenPool();
 end;
 
 procedure THttpFiberServer.Serve(AHandler: IRequestHandler);
 var
   Conn: IConnHandler;
   Adm: IConnAdmitter;
+  Workers, Queue: Int;
 begin
-  if FPool = nil then
-    Exit;
+  Workers := FWorkers;
+  if Workers <= 0 then
+    Workers := GetCPUCount();
+  Queue := FQueueCapacity;
+  if Queue <= 0 then
+    Queue := 4 * Workers;
   Conn := THttpKeepAliveHandler.Create(AHandler, FMaxKeepAlive);
-  Adm := THttpAdmitter.Create(FPool, FRegistry, FMaxActive, FOnOverload);
+  Adm := THttpAdmitter.Create(FRegistry, FMaxActive, Queue, FOnOverload);
   FServer.ServeAdmitted(Conn, Adm);
 end;
 

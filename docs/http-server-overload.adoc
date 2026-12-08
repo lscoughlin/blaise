@@ -3,8 +3,17 @@
 
 This document describes how `THttpFiberServer` (unit `Net.Http.Server`) admits
 connections, what it does when it cannot take one, and the limits that decide
-that.  The contract for the pool it uses is in `concurrency-api.adoc`
-(`TFiberPool`, `TrySubmit`).
+that.
+
+NOTE: in this version the connection fibres run on the *same scheduler as the
+accept loop* (they are spawned with `SpawnFiber`).  The first design gave the
+server a `TFiberPool` of its own and admitted each socket with `TrySubmit`; it
+was dropped because connection fibres doing socket I/O on a separate
+scheduler's threads, while clients and the accept loop ran on another, exposed
+a runtime hang that is being investigated separately.  `Workers` therefore only
+documents the intended parallelism and sizes the default `QueueCapacity`; it
+becomes a pool size again when a `TFiberPool` is passed in by the application
+(a later change).
 
 == Admission path
 
@@ -12,15 +21,18 @@ The accept loop is `TTcpServer.ServeAdmitted` in `Net.Tcp`.  For each accepted
 socket it calls an `IConnAdmitter`:
 
 . `Admit` checks the active-connection limit.  At the limit it returns the
-  reason `OVERLOAD_CONNECTION_LIMIT` without touching the pool.
-. Otherwise the count of active connections goes up and the server calls
-  `TrySubmit` on its own `TFiberPool`, with a task that captures only the
-  socket, the application's handler and the connection registry.
-. If `TrySubmit` returns False (the queue is full, or the pool is shutting
-  down) the count goes back down and `Admit` returns `OVERLOAD_POOL_REFUSED`.
-. Admitted: the task runs as a fibre of the pool.  It serves the connection
-  with the keep-alive handler, and when the connection ends it closes the
-  socket and lowers the count.
+  reason `OVERLOAD_CONNECTION_LIMIT`.
+. Then it checks the queue: the number of admitted connections whose
+  dispatcher fibre has not started yet.  At `QueueCapacity` it returns
+  `OVERLOAD_QUEUE_FULL` (also named `OVERLOAD_POOL_REFUSED`).  The accept loop
+  does not yield while connections keep arriving, so a burst larger than the
+  queue is refused rather than all admitted.
+. Otherwise the counts of active and pending connections go up and the server
+  spawns the dispatcher fibre with `SpawnFiber`.  A failure to spawn undoes the
+  counts and returns `OVERLOAD_QUEUE_FULL`.
+. Admitted: the fibre lowers the pending count when it starts, serves the
+  connection with the keep-alive handler, and when the connection ends closes
+  the socket and lowers the active count.
 
 A refused socket never gets a fibre.  The accept loop writes the answer itself
 (`Refuse`).
@@ -44,7 +56,7 @@ reset, and the client may discard the response.  The write waits at most
 == The OnOverload hook
 
 `OnOverload` (type `TOverloadHook`) is called on the accept fibre with the
-reason (`OVERLOAD_POOL_REFUSED` or `OVERLOAD_CONNECTION_LIMIT`) and the default
+reason (`OVERLOAD_QUEUE_FULL` or `OVERLOAD_CONNECTION_LIMIT`) and the default
 answer, which the hook may change: status, content type, body, and extra
 headers through `AddHeader`.  The server still writes `Connection: close` and
 closes the socket after the hook returns.  The hook must not block.
@@ -57,11 +69,11 @@ closes the socket after the hook returns.  The hook must not block.
 
 |`Workers`
 |CPU count
-|OS threads of the server's `TFiberPool`.
+|Intended parallelism.  Only sizes the default `QueueCapacity` in this version.
 
 |`QueueCapacity`
 |4 x `Workers`
-|Admitted connections that may wait for a worker before the pool refuses.
+|Admitted connections whose dispatcher fibre has not started yet; at the limit the next connection is refused.
 
 |`MaxActiveConnections`
 |1024
@@ -70,9 +82,8 @@ counts; a keep-alive connection counts once for its lifetime.
 |===
 
 The defaults are starting values.  They have not been tuned: the benchmark
-harness that would tune them is a later card.  Changing `Workers` or
-`QueueCapacity` takes effect at `Start`; `MaxActiveConnections` and
-`OnOverload` are read at `Serve`.
+harness that would tune them is a later card.  `Workers`, `QueueCapacity`,
+`MaxActiveConnections` and `OnOverload` are read at `Serve`.
 
 `ActiveConnections` reports the current count.
 
@@ -81,11 +92,13 @@ harness that would tune them is a later card.  Changing `Workers` or
 `Stop` stops accepting.  Connections already admitted run until their client
 closes them.
 
-`Destroy` stops accepting, cancels every connection fibre, and waits up to
-3 seconds for them to end.  A fibre that is parked waiting for data (an idle
-keep-alive connection, for example) is cancelled at that wait and closes its
-socket.  After the wait the server releases its pool; the pool's destructor
-waits for anything left.
+`Destroy` stops accepting and cancels every connection fibre.  Called from a
+fibre it then waits up to 3 seconds for them to end (the cancelled fibres need
+the scheduler to run, which the wait gives them).  A fibre that is parked
+waiting for data (an idle keep-alive connection, for example) is cancelled at
+that wait and closes its socket.  Called off a scheduler it cannot wait: the
+connection fibres end when the scheduler next runs.  They hold the registry,
+not the server, so the server can be freed first.
 
 == Open questions
 

@@ -18,8 +18,9 @@ unit Net.Tcp;
 //
 // ServeAdmitted is the same accept loop with an admitter (IConnAdmitter) in
 // place of the fiber spawn: each accepted fd is handed to the admitter, which
-// may run the handler on a fibre of its own choosing (THttpFiberServer uses a
-// TFiberPool) or refuse the fd, in which case the accept loop calls Refuse.
+// may run the handler on a fibre of its own choosing (THttpFiberServer spawns
+// it on this scheduler after its admission checks) or refuse the fd, in which
+// case the accept loop calls Refuse.
 //
 // TTcpClient.Connect dials a host name or a numeric IPv4/IPv6 address.  Names
 // resolve through Net.Sockets.ResolveHost (getaddrinfo), which BLOCKS the
