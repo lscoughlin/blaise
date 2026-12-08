@@ -26,7 +26,7 @@ interface
 
 uses
   blaise.testing, SysUtils, Net.Tcp, Net.Imap, Net.Mail.Reply,
-  async.fibers, Net.Sockets, Generics.Collections;
+  async.fibers, Net.Sockets, Generics.Collections, Test.Ports;
 
 type
   TImapTests = class(TTestCase)
@@ -145,11 +145,19 @@ begin
 end;
 
 procedure TImapTests.TestLoginSelectFetchSearchLogout;
-const
-  PORT = 29701;
+var
+  PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
 begin
-  GServer := TTcpServer.Create(PORT);
-  AssertTrue('server start', GServer.Start());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    GServer := TTcpServer.Create(PORT);
+    Started := GServer.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('server start', Started);
   GHandler := TMockImapHandler.Create();
   GPort := PORT;
   GLoginOk := False;
