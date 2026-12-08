@@ -1876,22 +1876,7 @@ discovered later.
   for PIE executables.  The linker must not mark `.opdf` discardable if pdr
   is to read it from the running process; it may if pdr reads the file.  The
   first version keeps it loadable.
-* *Thread-local variables.*  Two kinds exist (`runtime-abi.adoc`).  A
-  `[NativeTLS]` threadvar lives in the loader's per-thread block, reached
-  through the thread environment block and `_tls_index`; its OPDF location is
-  an offset from the start of that block.  Every other threadvar is
-  fibre-local: its slot is `SlotBlock` of the active context plus the variable's
-  offset from the start of the TLS template (location kind 6 in the ABI:
-  `SlotBlock(active context) + (LocationData - TlsTemplateAddr)`, with both
-  addresses link-time values).  On PE the offset is the `TPOFF32` value the
-  linker already resolves (`S - FTlsRva`), so no new PE relocation exists; the
-  one piece the ABI asks the PE linker for, a symbol at the template start
-  (`__tls_template_start`), is not defined yet.  What the compiler emits today
-  is the old global record for every threadvar on PE (the address of its
-  `.tbss`/`.tdata` symbol, unrelated to which context is active); there is no
-  kind-6 record.  A debugger that resolves a fibre-local variable through the
-  thread's TEB block would therefore read the thread's unused native copy, not
-  the slot.  Unverified on Windows.
+* *Thread-local variables.*  Two kinds exist (`runtime-abi.adoc`).  A `[NativeTLS]` threadvar lives in the loader's per-thread block, reached through the thread environment block and `_tls_index`; its OPDF location is an offset from the start of that block.  Every other threadvar is fibre-local and has a kind-6 record: its location is `SlotBlock` of the active context plus the variable's offset from the start of the TLS template (`LocationData - TlsTemplateAddr`, both link-time values).  `LocationData` is the variable's own symbol address, and `TlsTemplateAddr` comes from the table locator, whose template address is the symbol `__tls_template_start` that the PE linker defines at the start of the TLS region.  The Windows Server 2022 run checked the PE kind-6 record at run time (see `native-target-architecture.adoc`).  pdr's Windows integration has not been run, so no debugger reads these records on Windows yet.
 * *Frames.*  Routines use an `RBP` frame, so a frame-pointer walk works
   without `.pdata`.  Foreign-entry routines save extra registers below the
   frame pointer; parameter locations in OPDF must reflect the homes the body

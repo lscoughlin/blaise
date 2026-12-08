@@ -124,6 +124,31 @@ construct."  A
 stdlib test catches "this function returns the wrong result at runtime."
 Both are needed; neither replaces the other.
 
+== Concurrency test layers
+
+The concurrency work added these layers.  The concurrency guide (`docs/concurrency-guide.adoc`) describes the behaviour they check.
+
+Stdlib concurrency suites::
+Each area has its own suite in `stdlib/src/test/pascal/`, registered in `Test.Registry` like every other suite.  Examples: `scheduler.tests` and `schedulermc.tests` (the scheduler and its multicore mode), `pool.tests`, `defaultpool.tests` and `fiberpoolio.tests` (pools, and fibre I/O on a pool), `wait.tests` (the caller-aware wait queue), `mutex.tests`, `asyncsync.tests`, `taskgroup.tests`, `cancel.tests` and `bind.tests` (cancellation and binding), `ithread.tests` and `thread.tests` (handles and `TThread`), `promise.tests`, `executor.tests`, `blockingqueue.tests`, `collections.tests` and `concdict.tests` (collections), and `asyncstress.tests`.  A single suite runs with `scripts/macos-dev.sh stdlib-test --suite <Name>`.
+
+Fibre-local semantics::
+`threadvarfibre.tests` checks what a `threadvar` means in a fibre: two fibres on one worker hold distinct slots with stable addresses, a migrating fibre keeps its value and address, a fresh fibre starts from the declared initial value, a managed value is finalised once, and a `[NativeTLS]` variable stays per OS thread while a fibre-local one differs.  `fibretable.tests` reads the published fibre table and per-thread table back from the running process, including the main thread's root, a raw pthread root, a `TThread` root, and detach followed by reattach.  The compiler suites cover the code generation and the OPDF records: `cp.test.fibrelocal`, `cp.test.e2e.fibrelocal`, `cp.test.opdf.fibrelocal`, `cp.test.nativetls`, `cp.test.threadvar` and `cp.test.e2e.tls`, with `cp.test.arm64` for the arm64 access sequence.
+
+Repeated runs::
+A race or a hang that shows up once in a full run is not treated as fixed until it has been reproduced.  Run the suite, or one test with `--suite`, many times in a loop on a host under the load it has in practice, and count the failing iterations.  Re-run a test that fails in a full run alone: it counts as a failure only when it fails every time.  No script does this; the loop is the method, not a gate.
+
+Ephemeral ports::
+A socket test must never bind a fixed port, because several test runs share one host.  Use `Test.Ports.PickPort` (`stdlib/src/test/pascal/test.ports.pas`): it binds port 0, reads the port the kernel chose, closes the probe, and returns the number.  A test server then binds that port.  The stdlib's socket and protocol suites use it.
+
+Platform runs::
+The Linux x86-64 suites, the Windows self-hosting gate and the FreeBSD full suite run through `scripts/linux-vm.sh`, `scripts/windows-vm.sh` and `scripts/freebsd-vm.sh`, or in CI.  The concurrency guide records which platforms ran which suites.
+
+Debugger integration (opdebugger repository)::
+The pdr integration programs 48 to 50 in `tests/integration-blaise` run real fibres and check fibre-local values, `next` over a `FiberYield`, and a real cancellation that pdr skips by default.  The DAP fibre sessions in `tests/dap-integration` (`dap_fibres_test.py`) cover a parked fibre, the thread cap and the fibre list, and a stop on a raw pthread.  These tests live in the opdebugger repository and run against the compiler built from this tree.
+
+Load measurement, not a gate::
+`tools/httpbench` drives a loopback `THttpFiberServer` and reports counts, requests per second and latency percentiles.  It asserts no threshold and records no results.  Its README says how to build and run it.
+
 == Required tests for new features
 
 Every new language feature requires both a unit test (a semantic assertion,

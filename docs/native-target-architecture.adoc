@@ -474,18 +474,7 @@ attaching when it is nil, exactly as on ELF.  `_tvn_` arming attaches the
 context first (the three loads, the test, the stub) for the same reason as on
 ELF.
 
-*What a Windows run must verify* (none of it has been run): that the
-first fibre-local access on a thread reaches `_CtxAttachRoot` and the slot is
-then found at `SlotPointer + Var@tpoff`; that `SlotPointer` (the copied block
-start) agrees with the offsets the PE linker produced, including a variable in
-`.tdata`; that a slot written on one thread is not seen on another; that the
-Fiber Local Storage callback installed by `runtime.context` fires at thread
-exit, including for a statically linked executable, and runs the finalisers
-while the thread's TEB TLS array is still readable; that `_TlsTemplate` in
-`rtl.platform.layout.windows` returns the TLS directory's raw data and zero
-fill sizes the loader actually uses (the loader sizes the block from the raw
-data range; the PE linker writes `.tbss` as raw zero bytes); and
-`scripts/windows-vm.sh selfhost`.
+*What the Windows run checked.*  The Windows Server 2022 guest (Docker, see `docs/concurrency-guide.adoc`, "Platforms and verification") ran these: the first fibre-local access on a thread reaches `_CtxAttachRoot`, and the slot is then found at `SlotPointer + Var@tpoff` for a variable in `.tdata` and for one in `.tbss`; a slot written on one thread is not seen on another; the Fiber Local Storage callback installed by `runtime.context` runs the finalisers when a foreign thread exits; `_TlsTemplate` in `rtl.platform.layout.windows` gives the sizes the loader uses; the PE OPDF kind-6 record resolves at run time; and `scripts/windows-vm.sh selfhost` passed.  The statically linked case is not separated from the dynamic one in that record.
 
 Every other x86_64 difference between these targets lives outside the
 backend: in the toolkit (image format, library names and directories), in

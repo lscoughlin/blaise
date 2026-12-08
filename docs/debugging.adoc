@@ -138,7 +138,7 @@ TlsTemplateAddr)`, with the slot block taken from the fibre table
 
 The *table locator* (`recFibreTable`, record type 27) is written once, by the
 program object, when the program links the fibre table (`runtime.fibretable`,
-which `async.fibers.context` uses).  It carries the link-time addresses of
+which `async.fibers` and `async.fibers.context` use).  It carries the link-time addresses of
 `g_fibre_table`, `g_thread_table`, the context-switch leaf `_FiberSwap` (0
 when `async.fibers.context` is not linked) and `__tls_template_start`, a symbol
 the linker defines at the first byte of the TLS template (0 when the program

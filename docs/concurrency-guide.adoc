@@ -1,0 +1,286 @@
+= Concurrency in Blaise: a guide
+:toc: left
+:toclevels: 2
+:sectnums:
+:icons: font
+
+This guide explains how to write concurrent code with the Blaise runtime and standard library: OS threads, fibres, pools, cancellation, fibre-local variables, promises, executors, collections, and the HTTP server's behaviour under overload.  It describes what the code does.  The exact declarations are in link:concurrency-api.adoc[concurrency-api.adoc]; the runtime contract for fibre-local storage and the fibre table is in link:runtime-abi.adoc[runtime-abi.adoc]; the design rationale is in link:async-networking-design.adoc[async-networking-design.adoc]; the overload rules are in link:http-server-overload.adoc[http-server-overload.adoc].
+
+The fibre runtime uses inline assembly for its context switch, so it needs the native backend.  Every unit named here is in `stdlib/src/main/pascal/`.
+
+== Concepts
+
+OS thread::
+A thread the operating system schedules.  Blaise code can run on any of them.
+
+Fibre::
+A stackful, cooperatively switched task.  A fibre runs on a worker of a pool, yields or parks, and is resumed by a worker later.  It keeps its own stack and its own fibre-local variables.
+
+Root context::
+The context an OS thread attaches lazily when it runs Blaise code outside any fibre.  `CurrentThread()` attaches one; so does any first use of a fibre-local variable on a thread.
+
+Dedicated context::
+An OS thread that a handle owns for its whole life: a `TThread`, a dedicated handle, or a worker of a `TThreadPool`.
+
+Slot context::
+The storage behind fibre-local variables.  Each fibre (and each root context) has one.
+
+== Threads and fibres
+
+=== Running fibres on the default pool
+
+`SpawnFiber(AProc, AArg)` creates a fibre on the pool of the calling worker, or on the default pool from any other thread.  `RunScheduler` runs the default pool's single worker on the calling thread until every fibre has finished.  Inside a fibre:
+
+* `FiberYield` gives up the worker and requeues the fibre;
+* `FiberSleep(Ms)` parks the fibre for at least `Ms` milliseconds;
+* `CurrentFiberTask` returns the running fibre's task, or nil outside a fibre.
+
+When no fibre is ready the single worker sleeps until the nearest timer deadline; it does not busy-wait.
+
+For more than one OS thread, use the legacy multicore API on the default pool: `RunSchedulerMC(N)` runs `N` workers (`N <= 0` means the CPU count) for one batch.  `FiberPoolStart(N)`, `FiberPoolRun` and `FiberPoolShutdown` keep the worker threads alive between batches.  A second `FiberPoolStart` while the default pool is active raises an exception.
+
+=== Pools
+
+The scheduler's state belongs to a `TSchedPool` object, and several pools can coexist in one process.
+
+`DefaultPool`:: always exists; the legacy API drives it.
+`CurrentPool`:: the pool of the calling worker, or the default pool.
+`TSchedPool.Create`:: a pool of its own.  `Start(N, True)` gives it `N` threads of its own; `Start(N, False)` on the default pool keeps the batch model of `FiberPoolRun`.  `StartExternal(N)` creates no threads: the caller runs `RunWorker(I)` on one thread per worker.  `Run` drives a batch, `Shutdown` stops the workers, `Spawn` targets the pool explicitly, and `LiveCount` reports the unfinished fibres.
+
+`FiberResume` and `FiberCancel` route to the pool that owns the task.  Work stealing stays inside one pool.  Do not free a pool while a handle of one of its tasks may still be resumed or cancelled.
+
+The default pool is a `TSchedPool`, not a `TFiberPool`: the executors unit uses the scheduler, so the default pool cannot be a `TFiberPool`.  `TFiberPool` is described under <<executors>>.
+
+=== Handles: IThread, CurrentThread and TThread
+
+`IThread` is the one handle for a fibre or an OS thread:
+
+[source,pascal]
+----
+procedure Start;          // make the workload eligible to run
+procedure Terminate;      // request termination (see <<cancellation>>)
+procedure WaitFor;        // wait for the target to finish
+procedure Bind;           // tie the calling fibre to its OS thread (<<binding>>)
+procedure Unbind;
+property Finished: Boolean;
+property Terminated: Boolean;
+property FreeOnTerminate: Boolean;
+----
+
+`CurrentThread()` returns the active fibre's handle, or attaches a root context to the thread.  The same object comes back on every call until `DetachCurrentThread()`.  `DetachCurrentThread()` finalises the root now; otherwise the runtime finalises it at thread exit.
+
+`WaitFor` is decided by the caller's own context: a fibre parks and frees its worker, and any other caller blocks its OS thread.  Waiting for yourself raises `EThreadError`.
+
+`TThread` (unit `classes`) is the facade kind of the same handle: it runs its `Execute` on an OS thread of its own.
+
+[source,pascal]
+----
+type
+  TLoop = class(TThread)
+  protected
+    procedure Execute; override;
+  end;
+
+var
+  T: TLoop;
+begin
+  T := TLoop.Create(False);   // starts after the constructor returns
+  // ... other work ...
+  T.WaitFor;                    // or drop the last reference: ARC terminates and joins
+end;
+----
+
+* `Create(True)` defers the start to `Start`; `Create(False)` starts the thread after the outermost constructor has returned, so a subclass constructor can set fields first.
+* `Execute` must poll `Terminated` in long loops unless `CancelOnTerminate` is set.
+* When the last reference goes, `Destroy` sets `Terminated` and joins the OS thread.  A running thread does not keep its own object alive, so `Execute` must not store `Self` anywhere that outlives the call.
+* `FreeOnTerminate` (set before start) makes the thread hold a reference to itself until `Execute` returns.  Setting it after start raises `EThreadError`.
+
+== Cancellation [[cancellation]]
+
+Cancellation is cooperative and delivered once.
+
+`Terminate` sets the handle's `Terminated` flag.  For every handle except a `TThread` without `CancelOnTerminate`, it also requests cancellation: for a fibre this is the request `FiberCancel` makes, and it wakes the wait the target is in.  That wait raises `EFiberCancelled` once, so the target unwinds through its ordinary `try`/`finally` blocks.  Later waits during the unwinding block normally, and `Terminated` stays `True` for polling.
+
+A `TThread` without `CancelOnTerminate` only sets the flag: its waits are not interrupted, and its `Execute` must poll `Terminated`.  Set `CancelOnTerminate` before `Start`; setting it after start raises `EThreadError`.
+
+The waits of the scheduler and of the synchronisation objects are cancellation points.  These include `FiberSleep`, `TMutex.Lock`, promise `Get` and `GetWithin`, the blocking queue's `Put` and `Take`, channel `Send` and `Recv`, the waits of `TFiberEvent` and `TFiberWaitGroup`, `TTaskGroup.Wait`, and an executor's wait for room.  This guide does not make that claim for socket I/O waits.  A task that does not wait can poll `CurrentFiberTask.Cancelled`.  A `TThread`'s `Execute` polls `Terminated`; a `TThreadPool` task can poll `OsCancelToken()`, as the executors unit documents.
+
+FiberCancelAgain::
+Delivers a second cancellation to a fibre that has already been cancelled and swallowed the first.  `TTaskGroup` uses it: when its timeout expires with children still running, it cancels them again and keeps waiting.
+
+NonCancellable::
+`NonCancellable(Proc)` (unit `async.fibers`) defers delivery.  A cancellation that arrives inside `Proc` stays pending and raises at the first wait after the outermost block ends.  Nested blocks count as one.  A timeout on an I/O wait is not a cancellation: it resumes the waiting fibre and reports the timeout.
+
+Keep a `NonCancellable` block short: while the block runs, `Terminate` does not wake a fibre parked inside it.
+
+== Fibre-local variables (`threadvar`) [[threadvar]]
+
+A `threadvar` in Blaise is fibre-local.  Each fibre has its own slot, so:
+
+* two fibres on one worker hold distinct values at distinct, stable addresses;
+* a fibre keeps its value and address across `FiberYield`, migration to another worker, and `Bind`/`Unbind`;
+* a fibre that has not run yet starts from the declared initial value, or zero;
+* a root context (for example a raw pthread, or a `TThread`) has its own slot too.
+
+A `threadvar` that must stay per OS thread is declared with the `[NativeTLS]` attribute.  It then uses ordinary thread-local storage.  The runtime's own per-thread state (the active context pointer and the allocator's state) is native.
+
+A managed value (a string, an interface, a class instance) held in a fibre-local `threadvar` is finalised once, when its fibre finishes, fails, is cancelled, or its context is freed.
+
+Fibre-local storage is implemented on x86-64 (ELF and PE) and on arm64 (Mach-O).  Each submission of a `TThreadPool` runs in a fresh context, so it starts from the initial values even when its worker thread is reused.
+
+[NOTE]
+====
+A `threadvar` declared in one unit and another `threadvar` of the same name in another unit used together do not share storage: each is its own variable.
+====
+
+== Binding a fibre to its thread [[binding]]
+
+`Bind` (or `FiberBind`) ties the calling fibre to the OS thread that runs it, until the matching `Unbind`.  Bindings nest; only the outermost call and the outermost `Unbind` matter.  An unmatched `Unbind` raises `EThreadError` (`FiberUnbind` returns False).
+
+A bound fibre resumes only on the worker it is bound to.  Its wakeups go to that worker's pinned queue, which work stealing never sees.  Use binding when code needs one OS thread, for example a thread-affine library.
+
+The cost is starvation.  If a bound fibre becomes ready while its worker runs another fibre that does not yield, the bound fibre waits.  `BoundDelayedCount` counts these occasions.  If that other fibre waits on the bound one, the two deadlock: the scheduler does not compensate.
+
+For a dedicated context, a `TThread` or a root context, `Bind` and `Unbind` only count and enforce the pairing; those already own their thread.
+
+The fibre table shows the `Bound` flag and the bound OS thread for a bound fibre (see <<pdr>>).
+
+== Blocking on an OS thread in a pool [[blocking]]
+
+A fibre waits by parking; an OS thread waits by blocking.  A worker thread of a shared pool (the multicore default pool, or a `TFiberPool`) must not block its OS thread, because that stops every fibre on the worker.
+
+* In a debug build, a blocking OS-thread wait on such a worker raises `EBlockingWaitError`.
+* In a release build (no leak tracker, detected when the first pool starts), the wait is not refused.  `SharedWorkerBlockCount` counts it, and nothing compensates.
+* Detection covers the waits that go through the library's wait queue and its runtime primitives.  It does not detect an arbitrary foreign blocking call.
+
+Send blocking foreign calls to a `TThreadPool`, not to a fibre pool.
+
+== Synchronisation (`async.mutex`, `async.sync`)
+
+=== TMutex
+
+`TMutex` (unit `async.mutex`) is a non-recursive mutex for every kind of caller.
+
+* `Lock` waits; `Lock(Ms)` returns `True` when the mutex is held and `False` on timeout (a negative timeout polls, like zero); `TryLock` never waits.
+* `Unlock` by a non-owner, and `Lock` by the owner, raise `EMutexError`.  `TryLock` by the owner returns `False`.
+* Waiters are served in arrival order, and ownership is handed to the next waiter, never to one that has timed out or been cancelled.
+
+=== Fibre-aware objects
+
+`async.sync` provides these.  Each is caller-aware: a fibre parks, and an OS thread blocks.
+
+`TFiberMutex`:: a mutex over `TMutex`, with `Lock` and `Unlock`.
+`TFiberEvent`:: `Create(AAutoReset)`.  `Wait` waits for `Signal`.  With auto-reset, one waiter is released and the event resets; otherwise `Signal` releases all waiters and stays set until `Reset`.
+`TFiberWaitGroup`:: `Add`, `Done` and `Wait`, which returns when the count reaches zero.
+`TChannel<T>`:: `Create(ACapacity)`.  `Send` parks while the buffer is full; `Recv` parks while it is empty; a capacity of `-1` is unbounded.  `Close` wakes every waiter, and `Recv` then drains what is left.
+`TTaskGroup`:: a nursery.  `Spawn` takes a plain procedure with an argument, or a closure.  `Wait` returns `True` when every child finished normally.  The first child failure cancels the others and sets `Failed` and `FailMessage`.  A deadline (constructor argument) cancels the children when it elapses and makes `Wait` return `False`.  `Wait(Ms)` with no deadline cancels the children again at each expiry and keeps waiting.  `Free` joins the children and cancels any that remain.
+
+== Promises [[promises]]
+
+`IPromise<T>` (unit `async.promise`) is the result of one submission.
+
+`Get`:: waits, then returns the value, raises `EPromiseFailed` if the task raised, or raises `EPromiseCancelled`.  The message of `EPromiseFailed` is the original class name and message.  Any number of callers may call `Get`, and each gets the same value.
+`GetWithin(Ms, out Value)`:: returns `False` with `Value` unchanged on timeout.  A negative timeout waits without a limit.
+`Cancel`:: cooperative: it calls the cancel hook of the producer once.
+`Done`, `Cancelled`:: state properties.
+
+The producer uses `TPromise<T>` with `SetResult`, `SetFailure(ClassName, Message)` and `SetCancelHook`.  Its rules:
+
+* The first completion wins; a later `SetResult` or `SetFailure` is ignored.
+* A promise cancelled before it completed stays cancelled: `Get` raises `EPromiseCancelled` even if the producer completes it afterwards.
+* A caller that obtains the value sees every write the producer made before completing.
+
+[[executors]]
+== Executors (`async.executors`)
+
+`IExecutor` runs submitted procedures:
+
+`Execute(Proc)`:: queues `Proc`.
+`Enqueue(Proc)`:: queues `Proc` and returns an `ISubmission` whose `Cancel` removes the submission if it has not started, or cancels it if it runs.
+`TrySubmit(Proc)`:: queues `Proc` unless the executor is full or shut down; returns whether it was accepted.  It never waits.
+`Submit<T>(Executor, Func)`:: queues a function and returns its `IPromise<T>`.  A failure reaches only that promise.
+`Shutdown`:: stops admission; accepted work drains.  `AwaitTermination(Ms)` returns `True` when the drain has finished (a negative timeout waits without a limit).
+
+`Execute`, `Enqueue` and `Submit` raise `EExecutorRejected` when the executor is shutting down.  On a full bounded executor they wait for room (a cancellation point) and raise only if the executor shuts down meanwhile.
+
+`TThreadPool.Create(AWorkers, AQueueBound)`:: 1:1.  Each worker is an OS thread with a dedicated context.  Submissions start in FIFO order.  `AQueueBound = 0` means unbounded.  A task that submits a child to the same saturated bounded pool and waits for it can wait forever; use a second pool or a timeout.
+
+`TFiberPool.Create(AThreads, AQueueBound)`:: M:N.  The fibre pool owns the `TThreadPool` it is given, and runs one fibre per submission on that pool's threads.  Its workers are shared workers, so in a debug build a blocking OS-thread call inside a task raises `EBlockingWaitError`; a release build counts it instead (see <<blocking>>).  A task that submits to its own bounded fibre pool and waits parks its fibre, so the child can run on a free worker.  Those threads are occupied for as long as the fibre pool lives.
+
+Destroying either pool shuts it down, lets accepted work finish, and joins its workers.  It blocks while a task runs, so do not destroy a pool from one of its own tasks.
+
+An exception that leaves a submission's procedure is caught on its worker.  For `Submit<T>` it is recorded on that submission's promise; for `Execute` it is dropped.  Neither ends the worker or cancels another submission.
+
+== Blocking queue and concurrent dictionary (`async.collections`)
+
+`IBlockingQueue<T>` via `TBlockingQueue<T>.Create(ACapacity)`, where `ACapacity` must be greater than zero:
+
+* `Put` and `Take` wait; `PutWithin` and `TakeWithin` give up after a timeout and return `False`.
+* `TryPut` and `TryTake` never wait.
+* `Close` ends admission and wakes every waiter.  `Put` on a closed queue raises `EQueueClosed`; `Take` on a closed and drained queue raises `EQueueClosed`; `TakeWithin` returns `False` instead.
+
+`IConcurrentDictionary<K,V>` via `TConcurrentDictionary<K,V>.Create(AValueComparer)`.  The comparer is required (a nil comparer raises), because the language gives a generic `V` no default equality.
+
+* `PutIfAbsent` inserts when the key is absent.
+* `TryReplace` and `TryRemove` act only when the stored value equals the expected value under the comparer.
+* `TryGet` reads a value; `Count` gives the number of entries.
+* `Snapshot` returns a copy taken at one instant that the caller owns.
+
+Both are lock-based.  Each keeps its state under a brief lock that is never held across a wait.  Neither is lock-free.
+
+== HTTP server under overload (`net.http.server`) [[http]]
+
+`THttpFiberServer` serves each connection as a fibre.  In this version the connection fibres run on the same scheduler as the accept loop; the server does not have a pool of its own.  See link:http-server-overload.adoc[http-server-overload.adoc] for the full rules.
+
+Admission:: a connection is refused, with no fibre, when `MaxActiveConnections` connections are already admitted and unfinished (default 1024), or when `QueueCapacity` admitted connections have not started yet (default 4 times `Workers`, and `Workers` defaults to the CPU count).
+The 503 answer:: the accept loop writes `503 Service Unavailable` with `Retry-After: 1`, `Connection: close` and a short text body, half-closes the socket and drains a few bytes so that the client receives the response.
+`OnOverload`:: a hook called on the accept fibre with the reason (`OVERLOAD_QUEUE_FULL` or `OVERLOAD_CONNECTION_LIMIT`) and the default answer.  It may change the status, type, body and headers.  It must not block.  The server still sends `Connection: close`.
+Open-file limit:: `Start` and `StartAny` read the soft `RLIMIT_NOFILE`.  `Serve` lowers `MaxActiveConnections` to the usable count (the soft limit less 64, at least 1) when it is higher, calls `OnFdLimit`, and reports the cap in `EffectiveMaxActive`.  It never raises the limit.  Windows has no such check.
+Shutdown:: `Stop` stops accepting.  `Destroy` cancels every connection fibre and, when called from a fibre, waits up to 3 seconds for them to end.
+
+Set `Workers`, `QueueCapacity`, `MaxActiveConnections` and `OnOverload` before `Serve`.  The defaults have not been tuned.  The `tools/httpbench` harness drives a server with these settings and reports numbers, but this repository records no results; its README says how to run it.
+
+== Debugging fibres with pdr [[pdr]]
+
+Build the program with `--debug-opdf` and run `pdr <program>`.  The reference is link:debugging.adoc[debugging.adoc].
+
+* The runtime publishes a table of every fibre and of the OS thread each one runs on.  pdr reads it from the stopped process, through the table locator.  A program that links no fibre table has no locator, so pdr shows no fibre information and a fibre-local variable is unavailable.  A program that declares `threadvar`s and uses no fibres has no table.
+* The fibre-aware DAP requests (`threads`, the `pdrFibres` list, and `stackTrace` for a parked fibre) list and show fibres that are parked.  A stop on a thread shows the fibre that the table lists for that thread, with its own `threadvar` values.
+* `next` over a `FiberYield` ends on the next line of the same fibre, while other fibres run in between.
+* `EFiberCancelled` is not a stop by default; `catchcancel` makes pdr stop on it.
+* A fibre that is running on a thread other than the stopped thread cannot be unwound: pdr shows no stack for it.
+
+The integration tests that exercise these paths live in the opdebugger repository (`tests/integration-blaise`, programs 48 to 50, and `tests/dap-integration`).
+
+== Platforms and verification [[platforms]]
+
+The statements below record what was run, on which platform, and what did not pass.  They describe the commit where the platform work landed.  Later commits on the concurrency branch were not run on FreeBSD or Windows, and the documentation change that added this guide ran no tests.
+
+Linux x86-64::
+The compiler suite, the stdlib suite (including the fibre, pool, socket and HTTP suites), the pdr integration programs and the DAP fibre sessions were run on Linux x86-64 during the work.  The final tree was not re-run by the change that added this guide.
+
+macOS arm64::
+The same suites ran on macOS arm64, the development host.  In the fibre-pool I/O suite, `TestPoolServes_SingleWorkerClients` and its timed form are ignored on macOS, and a scenario with many clients is ignored when the open-file limit is too low for it.  With the clients on the single-worker scheduler, a few replies are not delivered: an open issue on this platform.
+
+FreeBSD 14.4 x86-64 (Docker guest)::
+The guest ran the cross-check, and the unit tests of pdr cross-built for it passed.  The full stdlib suite passed in two of three runs.  The failing run had one failure in a timed-lock test (`TMutexTests.TestTimedLock_OwnPool`) on a loaded host; it was classed as flaky.  The platform work found and fixed a TLS-template bug: the C library's auxiliary-vector call returned no program headers, so the TLS template was empty, fibre-local variables started at zero, and the heap was corrupted.  pdr's FreeBSD integration tests were not run.
+
+Windows Server 2022 x86-64 (Docker guest)::
+The self-hosting gate passed.  The PE runtime checks for fibre-local variables passed: a thread attaches its root on first use, a slot is found at the slot pointer plus the variable's offset, slots are per thread, the Fiber Local Storage callback runs the finalisers when a foreign thread exits, and the template sizes match what the loader uses.  The PE OPDF kind-6 record resolved at run time.  The stdlib suite had three failures:
++
+* one test that depends on a base-compiler gap: the Win64 code generator clobbers a literal argument when a later argument is a call to an external `cdecl` routine.  It is not a fault of the concurrency work, and it is not fixed here;
+* two `TThread` `CancelOnTerminate` tests that failed in the full run and passed when run alone three times in a row (flaky under the full run).
++
+pdr's Windows integration was not run.  The FLS callback record does not separate a statically linked executable from a dynamic one.
+
+Not verified::
+* pdr on FreeBSD and on Windows: no ptrace or Windows debug-API integration was run.
+* The FreeBSD and Windows results above are from the commit where the platform work landed, not from the final tree.
+* No performance numbers are recorded for any platform.  `tools/httpbench` is a measuring tool; it has produced no recorded results.
+
+== Known limits
+
+* There is no `async`/`await` syntax.  Closures (`reference to` types) are used by `TTaskGroup.Spawn`, `Submit<T>`, `Execute`, `Enqueue`, `NonCancellable` and the promise cancel hook.
+* No lock-free collections are provided; the collections are lock-based.
+* A blocking call on a shared worker is not compensated.  A bound fibre that waits for a worker running a non-yielding fibre waits as well.
+* Known compiler limits, found while the library was written: a generic class's private method is not callable from its own methods when the class is instantiated in another unit (use a protected or public helper); routines in the implementation section of a unit are not visible to a generic body; a closure created in a generic free routine can leave an undefined environment symbol at link time; a closure that captures a managed local of its enclosing routine failed to link in a test; the `Done` property of a generic interface was not found, so `GetDone` is used.

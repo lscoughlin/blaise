@@ -106,9 +106,8 @@ offer.
   inline-assembly leaf — no parser, semantic, or codegen change. (Contrast:
   async/await is a multi-week compiler feature.) *Caveat:* the runtime needs
   three *core-RTL* changes that are not in `Async.Fibers` itself — see
-  <<rtl-prerequisites>> — and the *ergonomic* public API (anonymous-procedure
-  `Spawn`) depends on the separately-tracked anonymous-methods feature
-  (`docs/anonymous-methods-design.adoc`). The available-today API uses a plain
+  <<rtl-prerequisites>> — and the closure form of `Spawn` uses the anonymous-methods feature
+  (`docs/anonymous-methods-design.adoc`). The plain-procedure form takes a
   `procedure(Arg: Pointer)` + argument; both forms are shown in <<components>>.
 . *Synchronous-looking, opt-in at the application level.* `uses Async.Fibers`
   switches the I/O primitives to their fiber-aware implementations; a program
@@ -585,11 +584,8 @@ what is implemented.
 * The context-switch leaf `FiberSwapAsm` is also exported as `_FiberSwap`
   (`__FiberSwap` on macOS), a second global label on its first instruction; its
   saved frame is the one the ABI document fixes.
-* Not published yet: the `Bound` flag and `BoundOsThread` (bound fibres), the
-  `Name` field, and roots that a thread attaches lazily without entering the
-  fibre runtime (a foreign thread, a `TThread` thread that only touches a
-  fibre-local variable): `runtime.context` does not call out when it attaches a
-  root.  The fibre table has a fixed capacity (reserved address space, 1,048,576
+* Bound fibres publish the `Bound` flag and `BoundOsThread`, written by `FiberBind` and `FiberUnbind`.  A root context that a thread attaches lazily, a foreign thread or a `TThread` thread included, is published too: `runtime.fibretable` installs the root call-outs of `runtime.context`.  The `Name` field stays 0.
+* The fibre table has a fixed capacity (reserved address space, 1,048,576
   entries, fewer if the mapping fails); a fibre that finds it full runs
   unpublished.
 
@@ -643,13 +639,12 @@ servers (drop a request that blew its deadline).
   sound once per-fiber exception state lands* (<<rtl-prerequisites>> P1) — the
   `try/finally` that releases ARC refs runs on the parking fiber's stack, and the
   exception chain must travel with it across the swap.
-* Cancellation is *delivered once*, not sticky.  `FiberCancel` (and, later,
-  `Terminate`) sets `Cancelled`; the first wait that observes it raises
+* Cancellation is *delivered once*, not sticky.  `FiberCancel` (for a fibre, also `IThread.Terminate`) sets `Cancelled`; the first wait that observes it raises
   `EFiberCancelled` and records the delivery.  Later waits during unwinding
   (a `finally` block that waits on an event, joins a child or calls `Get`) block
   normally, and `Cancelled` stays true for polling.  A child that swallows the
   exception and waits again is therefore no longer stopped by a second look at
-  the flag; re-cancelling stragglers is the task group's follow-up work.
+  the flag; `FiberCancelAgain` delivers a second cancellation, and `TTaskGroup` uses it each time its timeout expires with children still running.
 * `NonCancellable(proc)` (unit `async.fibers`) defers delivery.  While a fiber is
   inside the block a cancellation stays pending: `FiberCancel` does not wake a
   fiber parked inside it, and the first wait after the outermost block raises
@@ -660,7 +655,7 @@ servers (drop a request that blew its deadline).
   children when the scope exits or any child fails, and *joins* on scope exit so
   no fiber leaks. This is the recommended public API for spawning concurrency.
 
-*Available-today form* — `Spawn` takes a plain procedure + an untyped argument,
+*Plain-procedure form* — `Spawn` takes a plain procedure + an untyped argument,
 exactly as `SpawnFiber` does (no language change):
 
 [source,pascal]
@@ -680,9 +675,7 @@ finally
 end;
 ----
 
-*Ergonomic form (future)* — the closure version below depends on the
-anonymous-methods language feature (`docs/anonymous-methods-design.adoc`),
-which is *not* implemented. It is the target API, not today's:
+*Closure form* — `TTaskGroup.Spawn` also takes a closure (`TSpawnProc`).  It needs the anonymous-methods language feature (`docs/anonymous-methods-design.adoc`).  The example below uses it:
 
 [source,pascal]
 ----
@@ -1106,9 +1099,9 @@ per connection/request — with no I/O-multiplexing logic of their own.
 
 === Example: a high-concurrency server
 
-The two examples below use the *ergonomic (future)* closure form for brevity;
-they require the anonymous-methods feature (see the dual-form note under
-<<scheduler-cancellation>>). The available-today form passes a named procedure
+The two examples below use the closure form for brevity; they require the
+anonymous-methods feature (see the dual-form note under
+<<scheduler-cancellation>>).  The plain-procedure form passes a named procedure
 + argument.
 
 [source,pascal]
@@ -1577,8 +1570,8 @@ importance. Tackle them one at a time and tick each box when landed and verified
 * [ ] *OPDF fiber-aware debugging* — teach the debugger to walk a fiber's saved
   `SP` so swapped stacks are inspectable (a genuine follow-on for the
   first-class-debugger goal).  The runtime side (the published tables) is in place, see
-  <<fibre-table-published>>; this item stays open until the debugger side is
-  done.
+  <<fibre-table-published>>; the debugger side is recorded in the opdebugger
+  repository, and this list does not mark it done.
 
 === F. Housekeeping (this cycle)
 

@@ -18,14 +18,7 @@ This document is the contract between three parties:
 * pdr, the debugger, which reads the tables from outside the process with
   ordinary memory reads.
 
-*Status.*  This is a specification.  When it was written none of it was
-implemented: the commit that added it changed no code.  Each statement below
-says what the runtime, the compiler or pdr must do.  A part of the text is
-marked *verify first* where it names source that was not read when the document
-was written; whoever implements that part reads the source first and, if it
-differs, changes this document in the same commit as the code.  Symbol and
-field names in the layouts are frozen by this document; a change to a name, an
-offset or a size bumps the version field of the structure it belongs to.
+*Status.*  This document describes the implemented contract.  The runtime, the native backends for x86-64 (ELF and PE) and arm64 (Mach-O), and pdr's reader follow it.  Where the code differed from the first text, the text was changed to match the code: the Mach-O slot pointer (<<slotpointer>>), the arm64 table symbols and the table locator (<<locator>>).  A passage still marked *verify first* names a point that has not been confirmed on the platform it names; the other passages describe the code as it is.  Symbol and field names in the layouts are frozen by this document; a change to a name, an offset or a size bumps the version field of the structure it belongs to.
 
 *Naming.*  Existing source spells the word `Fiber` (`TFiber`, `TFiberContext`,
 `FiberSwapAsm`).  Prose here says "fibre".  `TFiberContext` already exists and
@@ -1023,13 +1016,13 @@ a person with `nm` or a plain debugger can find them.
 
 |fibre table header
 |`g_fibre_table`
-|`_g_fibre_table`
+|`_g_g_fibre_table`
 |`g_fibre_table`
 |Data symbol, global binding.  Defined in the runtime unit that owns the tables.
 
 |per-thread table header
 |`g_thread_table`
-|`_g_thread_table`
+|`_g_g_thread_table`
 |`g_thread_table`
 |Same.
 
@@ -1041,7 +1034,7 @@ a person with `nm` or a plain debugger can find them.
 
 |active context pointer
 |`g_active_ctx`
-|`_g_active_ctx`
+|`_tv_g_active_ctx` (the thread-local descriptor the arm64 backend emits)
 |`g_active_ctx`
 |A native thread-local symbol; not part of the locator.
 
@@ -1052,23 +1045,17 @@ a person with `nm` or a plain debugger can find them.
 |Called by the generated sequence; not part of the locator.
 |===
 
-The Mach-O column follows the existing rule that macOS adds a leading
-underscore to every symbol (`name-mangling.adoc`), with one exception found
-when the emitter was written: the arm64 backend names every global `_g_` plus
-its (unit-prefixed) name and never adds the platform underscore on top, so the
-two headers are `_g_g_fibre_table` and `_g_g_thread_table` in an arm64 object,
-not `_g_fibre_table` and `_g_thread_table`.  The OPDF locator names the labels
-the object defines; the table above is what an x86-64 object defines.  *Verify first* for PE:
-that the x86-64 PE linker applies no decoration (the x86-64 Windows C
-convention is none), and for all targets that the symbols are emitted with
-global binding and are not removed by dead-code elimination or hidden by the
-unit-cache path (`GlobalLinkWeak` makes a bare runtime symbol weak so that
-duplicates collapse; a weak definition is acceptable here but exactly one must
-be present).  *Verify first:* whether the language can name a routine's
-emitted symbol (the switch leaf is today `FiberSwapAsm` in
-`async.fibers.context`, whose emitted name is the unit-prefixed form); if not,
-the implementer adds an alias or a thin definition with the name above, and
-the alias must resolve to the same address as the leaf's first instruction.
+On Mach-O the headers are `_g_g_fibre_table` and `_g_g_thread_table`: the arm64 backend, the only
+Mach-O backend, names every global `_g_` plus its (unit-prefixed) name and never adds the platform
+underscore on top.  The OPDF locator names the labels the object defines.  On PE the linker applies no
+decoration to these names; the PE OPDF check on Windows Server 2022 resolved them.  For every target
+the symbols must be emitted with global binding and must not be removed by dead-code elimination or
+hidden by the unit-cache path.  `GlobalLinkWeak` makes a bare runtime symbol weak so that duplicates
+collapse; a weak definition is acceptable here but exactly one must be present.
+
+The switch routine is `FiberSwapAsm` in `async.fibers.context`, whose emitted name is the
+unit-prefixed form.  The label `_FiberSwap` (`__FiberSwap` on Mach-O) is a second global label on the
+leaf's first instruction, so the address in the locator is the leaf itself, not a wrapper.
 
 *What the locator carries.*  Exactly four addresses and a locator version
 byte, in this order:
@@ -1079,17 +1066,21 @@ byte, in this order:
 . the address of the first byte of the TLS template (`__tls_template_start`,
   <<slotpointer>>), or `0` when the program has no `threadvar`.
 
-The compiler writes the locator, from the program object only, when the
-program links the unit that defines the tables (`runtime.fibretable`); the
-switch-routine address is `0` unless `async.fibers.context` is linked too.  A
-program that does not link the tables, with or without a fibre-local
-`threadvar`, has no locator, because the tables it would point at do not
-exist and a debugger cannot find an active context without them; pdr then
-shows no fibre information, and a fibre-local variable is unavailable.  The fibre table and the per-thread table are defined in
-the runtime library unit that holds the active context pointer, so they are
-present whenever fibre-local storage or fibres are; the switch routine is
-defined in the stdlib unit that holds the fibre switch and is present only
-when that unit is linked.
+The compiler writes the locator, from the program object only, when the program links
+`runtime.fibretable`, the unit that defines the tables.  The switch-routine address is `0` unless
+`async.fibers.context` is linked too.  A program that does not link `runtime.fibretable` has no locator,
+whether or not it has a fibre-local `threadvar`: its tables do not exist, so a debugger cannot find an
+active context, and pdr shows no fibre information and reports a fibre-local variable as unavailable.
+A program that declares `threadvar`s and uses no fibres therefore has kind-6 records and no tables and
+no locator.
+
+The tables are defined in `runtime.fibretable`, and only programs that use fibres link that unit:
+`async.fibers` and `async.fibers.context` use it.  `runtime.context` does not depend on it.  It offers
+call-outs instead, set with `CtxSetRootHooks`, that run when a root context is attached and when it is
+torn down.  The initialization section of `runtime.fibretable` installs them, so a root that a thread
+attaches lazily (a foreign thread, or a `TThread` thread) is published only in a program that links
+that unit.  The switch routine is defined in `async.fibers.context` and is present only when that unit
+is linked.
 
 [#native-list]
 == What stays in native TLS, and how the list changes
