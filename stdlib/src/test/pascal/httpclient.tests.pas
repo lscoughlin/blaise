@@ -37,7 +37,7 @@ interface
 
 uses
   blaise.testing, SysUtils, StrUtils,
-  Classes, Net.Http.Server, Net.Http.Client, Net.Tcp, Net.Sockets, async.fibers;
+  Classes, Net.Http.Server, Net.Http.Client, Net.Tcp, Net.Sockets, async.fibers, Test.Ports;
 
 type
   THttpClientTests = class(TTestCase)
@@ -111,9 +111,10 @@ begin
 end;
 
 procedure THttpClientTests.TestClientGet;
-const
-  PORT = 29431;
+var
+  PORT: UInt16;
 begin
+  PORT := PickPort();
   GHcHttpServer := THttpFiberServer.Create(PORT);
   AssertTrue('server start', GHcHttpServer.Start());
   GHcHandler := THcPathHandler.Create();
@@ -166,9 +167,10 @@ begin
 end;
 
 procedure THttpClientTests.TestClientPost;
-const
-  PORT = 29432;
+var
+  PORT: UInt16;
 begin
+  PORT := PickPort();
   GHcHttpServer := THttpFiberServer.Create(PORT);
   AssertTrue('server start', GHcHttpServer.Start());
   GHcHandler := THcEchoHandler.Create();
@@ -249,9 +251,10 @@ begin
 end;
 
 procedure THttpClientTests.TestClientChunked;
-const
-  PORT = 29433;
+var
+  PORT: UInt16;
 begin
+  PORT := PickPort();
   GChunkListenPort := PORT;
   GChunkServer := TTcpServer.Create(UInt16(PORT));
   AssertTrue('chunk server start', GChunkServer.Start());
@@ -340,9 +343,10 @@ begin
 end;
 
 procedure THttpClientTests.TestClientKeepAlive;
-const
-  PORT = 29434;
+var
+  PORT: UInt16;
 begin
+  PORT := PickPort();
   GKaListenPort := PORT;
   GKaServer := TTcpServer.Create(UInt16(PORT));
   AssertTrue('ka server start', GKaServer.Start());
@@ -456,9 +460,10 @@ begin
 end;
 
 procedure THttpClientTests.TestClientRedirect;
-const
-  PORT = 29435;
+var
+  PORT: UInt16;
 begin
+  PORT := PickPort();
   GRedirListenPort := PORT;
   GRedirServer := TTcpServer.Create(UInt16(PORT));
   AssertTrue('redir server start', GRedirServer.Start());
@@ -504,11 +509,12 @@ end;
 
 procedure THttpClientTests.TestClientConcurrent;
 const
-  PORT = 29436;
   NCLIENTS = 10;
 var
+  PORT: UInt16;
   I: Int;
 begin
+  PORT := PickPort();
   GHcHttpServer := THttpFiberServer.Create(PORT);
   AssertTrue('server start', GHcHttpServer.Start());
   GHcHandler := THcPathHandler.Create();
@@ -601,9 +607,10 @@ begin
 end;
 
 procedure THttpClientTests.TestClientSharedAcrossThreads;
-const
-  PORT = 29439;
+var
+  PORT: UInt16;
 begin
+  PORT := PickPort();
   GHcHttpServer := THttpFiberServer.Create(PORT);
   AssertTrue('server start', GHcHttpServer.Start());
   GHcHandler := THcPathHandler.Create();
@@ -645,9 +652,10 @@ begin
 end;
 
 procedure THttpClientTests.TestClientGetByName;
-const
-  PORT = 29437;
+var
+  PORT: UInt16;
 begin
+  PORT := PickPort();
   GHcHttpServer := THttpFiberServer.Create(PORT);
   AssertTrue('server start', GHcHttpServer.Start());
   GHcHandler := THcPathHandler.Create();

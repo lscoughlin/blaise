@@ -24,7 +24,7 @@ unit HttpFiber.Tests;
 interface
 
 uses
-  blaise.testing, SysUtils, StrUtils, Net.Http.Server, Net.Tcp, async.fibers;
+  blaise.testing, SysUtils, StrUtils, Net.Http.Server, Net.Tcp, async.fibers, Test.Ports;
 
 type
   THttpFiberTests = class(TTestCase)
@@ -80,13 +80,18 @@ function c_getrlimit(AResource: Int32; ARlim: Pointer): Int32;
   external name 'getrlimit';
 
 const
-  { The RESOURCE number differs per OS: Linux x86_64 = 7, FreeBSD = 8.  The
-    getrlimit/setrlimit externals bind libc on the dynamic Linux path and the
-    runtime.syscall leaves on freestanding builds (FreeBSD, --static). }
+  { The RESOURCE number differs per OS: Linux x86_64 = 7, Darwin = 8, FreeBSD = 8
+    (7 is RLIMIT_NPROC on Darwin).  The getrlimit/setrlimit externals bind libc
+    on the dynamic Linux path and the runtime.syscall leaves on freestanding
+    builds (FreeBSD, --static). }
+  {$IFDEF DARWIN}
+  RLIMIT_NOFILE = 8;
+  {$ELSE}
   {$IFDEF FREEBSD}
   RLIMIT_NOFILE = 8;
   {$ELSE}
   RLIMIT_NOFILE = 7;
+  {$ENDIF}
   {$ENDIF}
 
 { Raise the soft NOFILE limit toward the hard limit (or ADesired, whichever is
@@ -274,9 +279,10 @@ begin
 end;
 
 procedure THttpFiberTests.TestFiberHttpGet;
-const
-  PORT = 29411;
+var
+  PORT: UInt16;
 begin
+  PORT := PickPort();
   GHttpServer := THttpFiberServer.Create(PORT);
   AssertTrue('http server start', GHttpServer.Start());
   GHandler := TPathHandler.Create();
@@ -296,9 +302,10 @@ begin
 end;
 
 procedure THttpFiberTests.TestFiberHttpKeepAlive;
-const
-  PORT = 29412;
+var
+  PORT: UInt16;
 begin
+  PORT := PickPort();
   GHttpServer := THttpFiberServer.Create(PORT);
   AssertTrue('http server start', GHttpServer.Start());
   GHandler := TPathHandler.Create();
@@ -318,11 +325,12 @@ end;
 
 procedure THttpFiberTests.TestFiberHttpConcurrent;
 const
-  PORT = 29413;
   NCLIENTS = 12;
 var
+  PORT: UInt16;
   I, Cnt: Int;
 begin
+  PORT := PickPort();
   GHttpServer := THttpFiberServer.Create(PORT);
   AssertTrue('http server start', GHttpServer.Start());
   GHandler := TPathHandler.Create();
@@ -422,14 +430,15 @@ end;
 
 procedure THttpFiberTests.TestFiberHttpHighConcurrency;
 const
-  PORT = 29414;
   WANT = 2000;        { the C10k-proxy target when the fd budget allows it }
   FLOOR = 200;        { still a meaningful concurrency test below this }
   RESERVE = 40;       { listener + stdio + RTL fds held aside }
 var
+  PORT: UInt16;
   I, NClients: Int;
   SoftLimit, Budget: UInt64;
 begin
+  PORT := PickPort();
   { Each client holds ~2 fds concurrently (its own socket + the server-accepted
     peer).  Raise the soft NOFILE limit toward what WANT needs, then size the
     client count to whatever the resulting limit actually permits — never demand
@@ -476,13 +485,14 @@ end;
 
 procedure THttpFiberTests.TestFiberHttpLargeBody;
 const
-  PORT = 29415;
   SIZE = 1024 * 1024 + 4321;
 var
+  PORT: UInt16;
   SB: TStringBuilder;
   Body: string;
   I: Int;
 begin
+  PORT := PickPort();
   SB := TStringBuilder.Create();
   for I := 0 to SIZE - 1 do
     SB.AppendByte(Byte((I * 7 + I div 251) mod 256));

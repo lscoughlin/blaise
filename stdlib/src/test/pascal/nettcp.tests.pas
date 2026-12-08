@@ -24,7 +24,7 @@ unit NetTcp.Tests;
 interface
 
 uses
-  blaise.testing, SysUtils, Net.Tcp, async.fibers, Net.Sockets;
+  blaise.testing, SysUtils, Net.Tcp, async.fibers, Net.Sockets, Test.Ports;
 
 type
   TNetTcpTests = class(TTestCase)
@@ -112,9 +112,10 @@ begin
 end;
 
 procedure TNetTcpTests.TestClientServerEcho;
-const
-  PORT = 29401;
+var
+  PORT: UInt16;
 begin
+  PORT := PickPort();
   GServer := TTcpServer.Create(PORT);
   AssertTrue('server start', GServer.Start());
   GHandler := TLineEchoHandler.Create();
@@ -136,11 +137,12 @@ end;
 
 procedure TNetTcpTests.TestConcurrentClients;
 const
-  PORT = 29402;
   NCLIENTS = 8;
 var
+  PORT: UInt16;
   I, Cnt: Int;
 begin
+  PORT := PickPort();
   GServer := TTcpServer.Create(PORT);
   AssertTrue('server start', GServer.Start());
   GHandler := TLineEchoHandler.Create();
@@ -179,9 +181,10 @@ begin
 end;
 
 procedure TNetTcpTests.TestGracefulStop;
-const
-  PORT = 29403;
+var
+  PORT: UInt16;
 begin
+  PORT := PickPort();
   GServer := TTcpServer.Create(PORT);
   AssertTrue('server start', GServer.Start());
   GHandler := TLineEchoHandler.Create();
@@ -279,9 +282,10 @@ begin
 end;
 
 procedure TNetTcpTests.TestWrite_PeerClosed_ClientSide;
-const
-  PORT = 29404;
+var
+  PORT: UInt16;
 begin
+  PORT := PickPort();
   GServer := TTcpServer.Create(PORT);
   AssertTrue('server start', GServer.Start());
   GHandler := TCloseHandler.Create();
@@ -299,9 +303,10 @@ begin
 end;
 
 procedure TNetTcpTests.TestWrite_PeerClosed_ServerSide;
-const
-  PORT = 29405;
+var
+  PORT: UInt16;
 begin
+  PORT := PickPort();
   GServer := TTcpServer.Create(PORT);
   AssertTrue('server start', GServer.Start());
   GHandler := TWriteUntilFailHandler.Create();

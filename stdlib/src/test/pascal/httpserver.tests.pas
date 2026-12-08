@@ -16,7 +16,7 @@ interface
 
 uses
   blaise.testing, Classes, SysUtils, Net.Http.Server, Net.Sockets, Net.WebSockets,
-  StrUtils;
+  StrUtils, Test.Ports;
 
 type
   THttpServerTests = class(TTestCase)
@@ -193,14 +193,14 @@ begin
 end;
 
 procedure THttpServerTests.TestRoundTrip;
-const
-  PORT = 28991;
 var
+  PORT: UInt16;
   Srv: THttpServer;
   H: IRequestHandler;
   Cli: Int;
   Resp: string;
 begin
+  PORT := PickPort();
   Srv := THttpServer.Create(PORT);
   AssertTrue('start', Srv.Start());
   H := TEchoHandler.Create();
@@ -227,14 +227,14 @@ end;
   correctly.  It does NOT prove external reachability — the suite has no second
   host — and no assertion here should be read as claiming otherwise. }
 procedure THttpServerTests.TestStartAnyRoundTrip;
-const
-  PORT = 28993;
 var
+  PORT: UInt16;
   Srv: THttpServer;
   H: IRequestHandler;
   Cli: Int;
   Resp: string;
 begin
+  PORT := PickPort();
   Srv := THttpServer.Create(PORT);
   AssertTrue('start any', Srv.StartAny());
   H := TEchoHandler.Create();
@@ -253,15 +253,15 @@ begin
 end;
 
 procedure THttpServerTests.TestWebSocketUpgradeAndBroadcast;
-const
-  PORT = 28992;
 var
+  PORT: UInt16;
   Srv: THttpServer;
   H: IRequestHandler;
   Cli: Int;
   Resp: string;
   D: TWsFrame;
 begin
+  PORT := PickPort();
   Srv := THttpServer.Create(PORT);
   AssertTrue('start', Srv.Start());
   H := TEchoHandler.Create();
@@ -295,15 +295,16 @@ end;
   the connection closed with the body cut short (Luhmann's cytoscape.min.js). }
 procedure THttpServerTests.TestLargeBody_NonBlockingListener;
 const
-  PORT = 28994;
   SIZE = 1024 * 1024 + 4321;
 var
+  PORT: UInt16;
   Srv: THttpServer;
   H: IRequestHandler;
   Body, Resp: string;
   Cli, Sep: Int;
   T: TPollServeThread;
 begin
+  PORT := PickPort();
   Body := PatternBody(SIZE);
   Srv := THttpServer.Create(PORT);
   AssertTrue('start', Srv.Start());
@@ -334,15 +335,15 @@ end;
   client, or a large request still in flight).  An accepted connection that
   inherited O_NONBLOCK read nothing, so the server parsed an empty request. }
 procedure THttpServerTests.TestSlowClient_NonBlockingListener;
-const
-  PORT = 28995;
 var
+  PORT: UInt16;
   Srv: THttpServer;
   H: IRequestHandler;
   Resp: string;
   Cli: Int;
   T: TPollServeThread;
 begin
+  PORT := PickPort();
   Srv := THttpServer.Create(PORT);
   AssertTrue('start', Srv.Start());
   Srv.SetNonBlocking();
@@ -365,14 +366,14 @@ begin
 end;
 
 procedure THttpServerTests.TestAddHeader_SentWithResponse;
-const
-  PORT = 28995;
 var
+  PORT: UInt16;
   Srv: THttpServer;
   H: IRequestHandler;
   Cli: Int;
   Resp: string;
 begin
+  PORT := PickPort();
   Srv := THttpServer.Create(PORT);
   AssertTrue('start', Srv.Start());
   H := THeaderHandler.Create();

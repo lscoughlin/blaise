@@ -26,7 +26,7 @@ interface
 
 uses
   blaise.testing, SysUtils, Net.Tcp, Net.WebSockets,
-  Net.WebSocket.Server, Net.WebSocket.Client, async.fibers;
+  Net.WebSocket.Server, Net.WebSocket.Client, async.fibers, Test.Ports;
 
 type
   TWebSocketClientTests = class(TTestCase)
@@ -97,9 +97,10 @@ begin
 end;
 
 procedure TWebSocketClientTests.TestTextEcho;
-const
-  PORT = 29601;
+var
+  PORT: UInt16;
 begin
+  PORT := PickPort();
   GServer := TWebSocketServer.Create(PORT);
   AssertTrue('server start', GServer.Start());
   GHandler := TCliEchoHandler.Create();
@@ -146,9 +147,10 @@ begin
 end;
 
 procedure TWebSocketClientTests.TestBinaryEcho;
-const
-  PORT = 29602;
+var
+  PORT: UInt16;
 begin
+  PORT := PickPort();
   GServer := TWebSocketServer.Create(PORT);
   AssertTrue('server start', GServer.Start());
   GHandler := TCliEchoHandler.Create();
@@ -194,9 +196,10 @@ begin
 end;
 
 procedure TWebSocketClientTests.TestCleanClose;
-const
-  PORT = 29603;
+var
+  PORT: UInt16;
 begin
+  PORT := PickPort();
   GServer := TWebSocketServer.Create(PORT);
   AssertTrue('server start', GServer.Start());
   GHandler := TCliEchoHandler.Create();
@@ -244,11 +247,12 @@ end;
 
 procedure TWebSocketClientTests.TestConcurrent;
 const
-  PORT = 29604;
   NCLIENTS = 6;
 var
+  PORT: UInt16;
   I: Int;
 begin
+  PORT := PickPort();
   GServer := TWebSocketServer.Create(PORT);
   AssertTrue('server start', GServer.Start());
   GHandler := TCliEchoHandler.Create();

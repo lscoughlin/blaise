@@ -78,13 +78,13 @@ end;
   send a message client->server and read it back on the server side. }
 procedure TSocketsTests.TestTcpRoundTrip_Local;
 const
-  PORT = 28765;
   MSG  = 'hello over tcp';
 var
+  PORT: UInt16;
   Srv, Cli, Conn: Int;
   Received: string;
 begin
-  Srv := TcpListenLocal(PORT, 8);
+  Srv := TcpListenEphemeral(INADDR_LOOPBACK, 8, PORT);
   AssertTrue('listen', Srv >= 0);
 
   Cli := TcpConnectLocal(PORT);
@@ -143,12 +143,11 @@ end;
   server that made its listener non-blocking (to poll for connections) still
   gets the blocking connection its read and write loops assume. }
 procedure TSocketsTests.TestAcceptConn_BlockingFromNonBlockingListener;
-const
-  PORT = 28766;
 var
+  PORT: UInt16;
   Srv, Cli, Conn, Tries: Int;
 begin
-  Srv := TcpListenLocal(PORT, 8);
+  Srv := TcpListenEphemeral(INADDR_LOOPBACK, 8, PORT);
   AssertTrue('listen', Srv >= 0);
   MakeNonBlocking(Srv);
   AssertTrue('listener non-blocking', IsNonBlocking(Srv));
@@ -179,14 +178,14 @@ end;
   means "try again", not failure.  The socket's own mode is left as found. }
 procedure TSocketsTests.TestSendAll_NonBlockingFullBuffer;
 const
-  PORT = 28767;
   SIZE = 4 * 1024 * 1024;
 var
+  PORT: UInt16;
   Srv, Cli, Conn: Int;
   Payload: string;
   Drain: TDrainThread;
 begin
-  Srv := TcpListenLocal(PORT, 8);
+  Srv := TcpListenEphemeral(INADDR_LOOPBACK, 8, PORT);
   AssertTrue('listen', Srv >= 0);
   Cli := TcpConnectLocal(PORT);
   AssertTrue('connect', Cli >= 0);
@@ -218,14 +217,13 @@ end;
   option the first write after the peer's RST raises SIGPIPE and the test
   runner dies (exit 141). }
 procedure TSocketsTests.TestSendAll_PeerClosed_NoSigPipe;
-const
-  PORT = 28768;
 var
+  PORT: UInt16;
   Srv, Cli, Conn, I: Int;
   Ok: Boolean;
   Chunk: string;
 begin
-  Srv := TcpListenLocal(PORT, 8);
+  Srv := TcpListenEphemeral(INADDR_LOOPBACK, 8, PORT);
   AssertTrue('listen', Srv >= 0);
   Cli := TcpConnectLocal(PORT);
   AssertTrue('connect', Cli >= 0);
