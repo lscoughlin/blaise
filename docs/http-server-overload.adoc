@@ -1,0 +1,95 @@
+= HTTP server overload: admission, limits and the 503 answer
+:toc:
+
+This document describes how `THttpFiberServer` (unit `Net.Http.Server`) admits
+connections, what it does when it cannot take one, and the limits that decide
+that.  The contract for the pool it uses is in `concurrency-api.adoc`
+(`TFiberPool`, `TrySubmit`).
+
+== Admission path
+
+The accept loop is `TTcpServer.ServeAdmitted` in `Net.Tcp`.  For each accepted
+socket it calls an `IConnAdmitter`:
+
+. `Admit` checks the active-connection limit.  At the limit it returns the
+  reason `OVERLOAD_CONNECTION_LIMIT` without touching the pool.
+. Otherwise the count of active connections goes up and the server calls
+  `TrySubmit` on its own `TFiberPool`, with a task that captures only the
+  socket, the application's handler and the connection registry.
+. If `TrySubmit` returns False (the queue is full, or the pool is shutting
+  down) the count goes back down and `Admit` returns `OVERLOAD_POOL_REFUSED`.
+. Admitted: the task runs as a fibre of the pool.  It serves the connection
+  with the keep-alive handler, and when the connection ends it closes the
+  socket and lowers the count.
+
+A refused socket never gets a fibre.  The accept loop writes the answer itself
+(`Refuse`).
+
+== The 503 answer
+
+The default answer is:
+
+* status `503 Service Unavailable`;
+* `Retry-After: 1`;
+* `Connection: close`;
+* a short `text/plain` body.
+
+After the response is written the accept loop half-closes the socket
+(`shutdown` with `SHUT_WR`) and reads what the client still sends for a short
+while (at most 8 reads, each waiting at most 20 ms), then closes.  The drain is
+there because closing a socket that still has unread request bytes can send a
+reset, and the client may discard the response.  The write waits at most
+500 ms.
+
+== The OnOverload hook
+
+`OnOverload` (type `TOverloadHook`) is called on the accept fibre with the
+reason (`OVERLOAD_POOL_REFUSED` or `OVERLOAD_CONNECTION_LIMIT`) and the default
+answer, which the hook may change: status, content type, body, and extra
+headers through `AddHeader`.  The server still writes `Connection: close` and
+closes the socket after the hook returns.  The hook must not block.
+
+== The limits and their defaults
+
+[cols="1,1,3",options="header"]
+|===
+|Property |Default |Meaning
+
+|`Workers`
+|CPU count
+|OS threads of the server's `TFiberPool`.
+
+|`QueueCapacity`
+|4 x `Workers`
+|Admitted connections that may wait for a worker before the pool refuses.
+
+|`MaxActiveConnections`
+|1024
+|Admitted connections not yet finished.  A connection parked on a slow client
+counts; a keep-alive connection counts once for its lifetime.
+|===
+
+The defaults are starting values.  They have not been tuned: the benchmark
+harness that would tune them is a later card.  Changing `Workers` or
+`QueueCapacity` takes effect at `Start`; `MaxActiveConnections` and
+`OnOverload` are read at `Serve`.
+
+`ActiveConnections` reports the current count.
+
+== Shutdown
+
+`Stop` stops accepting.  Connections already admitted run until their client
+closes them.
+
+`Destroy` stops accepting, cancels every connection fibre, and waits up to
+3 seconds for them to end.  A fibre that is parked waiting for data (an idle
+keep-alive connection, for example) is cancelled at that wait and closes its
+socket.  After the wait the server releases its pool; the pool's destructor
+waits for anything left.
+
+== Open questions
+
+The active-connection cap is reachable only if the process's open-file limit
+allows it (the listener and other descriptors also count).  The check at
+`Start` that clamps the cap to that limit is a separate card and is not in
+this version.
