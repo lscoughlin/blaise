@@ -27,6 +27,11 @@ unit async.sync;
 //   * TFiberEvent      — a one-to-many signal (manual- or auto-reset).
 //   * TFiberWaitGroup  — join on a dynamic set of callers (Add/Done/Wait).
 //   * TChannel<T>      — a Go-style bounded/unbounded hand-off channel.
+//   * TTaskGroup       — a nursery: children are cancelled on the first
+//                        failure, and a deadline or a Wait timeout cancels the
+//                        stragglers again at each expiry (card B7).  A group
+//                        with neither a deadline nor a timeout still waits
+//                        forever: Wait returns only when every child finishes.
 //
 // Wakeups are issued while the object's own lock is held, so a broadcast is
 // atomic with the state it publishes.  A wakeup is only a hint to re-check
@@ -160,7 +165,7 @@ type
     FDeadlineTask: TFiberTask;    { the deadline watchdog fiber, or nil }
     FFailed: Boolean;
     FFailMessage: string;
-    FCancelling: Boolean;
+    FWatchMs: Int64;              { watchdog interval: the deadline, else the Wait timeout; 0 = none }
     procedure ChildFinished(AFailed: Boolean; const AMsg: string);
     procedure CancelAll;
   public
@@ -175,8 +180,13 @@ type
     { Park until every child has finished, or cancel all children on the first
       failure or when the deadline elapses, then return.  Returns True if all
       children completed successfully, False if any failed or the deadline
-      fired. }
-    function Wait: Boolean;
+      fired.  A group with no deadline waits without limit. }
+    function Wait: Boolean; overload;
+    { As Wait, with a timeout for a group with no deadline.  ATimeoutMs <= 0
+      means no limit.  When the timeout expires with children still running,
+      the group cancels them again (a second delivery) and keeps waiting; it
+      does not fail the group.  A deadline, when set, takes precedence. }
+    function Wait(ATimeoutMs: Int64): Boolean; overload;
     { True once a child failed (message in FailMessage) or the deadline fired. }
     property Failed: Boolean read FFailed;
     property FailMessage: string read FFailMessage;
@@ -450,9 +460,11 @@ type
 { Forward: the group marks a deadline internally. }
 procedure TaskGroupTripDeadline(AGroup: TTaskGroup); forward;
 
-{ The deadline watchdog fiber: sleep the deadline, and if the group has not
-  already finished, trip a deadline failure that cancels the remaining
-  children.  Cancelled (by the group completing first) it just unwinds. }
+{ The deadline watchdog fiber: sleep the interval, then trip (see
+  TaskGroupTripDeadline), and repeat for as long as children remain.  The
+  first trip is the first delivery; each later trip is a second delivery to
+  any straggler that swallowed the previous one.  Cancelled (by the group
+  completing first) it just unwinds. }
 procedure TaskGroupDeadlineEntry(AArg: Pointer);
 var
   G: TTaskGroup;
@@ -460,8 +472,11 @@ begin
   G := TTaskGroup(AArg);
   { blaise-guard: ignore BL-2005 - a cancelled fiber ends here by design. }
   try
-    FiberSleep(G.FDeadlineMs);
-    TaskGroupTripDeadline(G);
+    while True do
+    begin
+      FiberSleep(G.FWatchMs);
+      TaskGroupTripDeadline(G);
+    end;
   except
     on E: EFiberCancelled do
       ;   { the group finished first and cancelled us }
@@ -542,7 +557,7 @@ begin
   Self.FDeadlineMs := ADeadlineMs;
   Self.FDeadlineTask := nil;
   Self.FFailed := False;
-  Self.FCancelling := False;
+  Self.FWatchMs := 0;
 end;
 
 destructor TTaskGroup.Destroy;
@@ -595,46 +610,47 @@ begin
   Result := T;
 end;
 
+{ Every call cancels every child.  FiberCancel is the first delivery (a no-op
+  for a child already cancelled); FiberCancelAgain is the second delivery to a
+  child that already took the first and is still running (a no-op for a child
+  that has not yet been delivered, or is inside NonCancellable). }
 procedure TTaskGroup.CancelAll;
 var
   I: Int;
   Snapshot: TList<TFiberTask>;
 begin
   pthread_mutex_lock(@Self.FMtx[0]);
-  if Self.FCancelling then
-  begin
-    pthread_mutex_unlock(@Self.FMtx[0]);
-    Exit;
-  end;
-  Self.FCancelling := True;
   Snapshot := TList<TFiberTask>.Create();
   try
     for I := 0 to Self.FChildren.Count - 1 do
       Snapshot.Add(Self.FChildren[I]);
     pthread_mutex_unlock(@Self.FMtx[0]);
     for I := 0 to Snapshot.Count - 1 do
+    begin
       FiberCancel(Snapshot[I]);
+      FiberCancelAgain(Snapshot[I]);
+    end;
   finally
     Snapshot.Free();
   end;
 end;
 
-{ Called by the deadline watchdog when the deadline elapses before all children
-  finished: mark the failure and cancel every remaining child. }
+{ Called by the watchdog when the interval elapses with children still
+  running.  For a group with a deadline the first trip marks the failure.
+  Every trip cancels the remaining children again. }
 procedure TaskGroupTripDeadline(AGroup: TTaskGroup);
 var
-  DoCancel: Boolean;
+  Active: Boolean;
 begin
   pthread_mutex_lock(@AGroup.FMtx[0]);
-  DoCancel := False;
-  if (AGroup.FRemaining > 0) and (not AGroup.FFailed) then
+  Active := AGroup.FRemaining > 0;
+  if Active and (AGroup.FDeadlineMs > 0) and (not AGroup.FFailed) then
   begin
     AGroup.FFailed := True;
     AGroup.FFailMessage := 'task group deadline elapsed';
-    DoCancel := True;
   end;
   pthread_mutex_unlock(@AGroup.FMtx[0]);
-  if DoCancel then
+  if Active then
     AGroup.CancelAll();
 end;
 
@@ -674,16 +690,31 @@ begin
 end;
 
 function TTaskGroup.Wait: Boolean;
+begin
+  Result := Self.Wait(0);
+end;
+
+function TTaskGroup.Wait(ATimeoutMs: Int64): Boolean;
 var
   T: TFiberTask;
+  Interval: Int64;
 begin
-  { A deadline is enforced by a watchdog fiber (not a counted child) so a
-    prompt success is not held back by the watchdog's sleep. }
-  if (Self.FDeadlineMs > 0) and (Self.FDeadlineTask = nil) then
+  { A deadline (or, without one, the timeout) is enforced by a watchdog fiber
+    (not a counted child) so a prompt success is not held back by the
+    watchdog's sleep. }
+  Interval := 0;
+  if Self.FDeadlineMs > 0 then
+    Interval := Self.FDeadlineMs
+  else if ATimeoutMs > 0 then
+    Interval := ATimeoutMs;
+  if (Interval > 0) and (Self.FDeadlineTask = nil) then
   begin
     pthread_mutex_lock(@Self.FMtx[0]);
     if Self.FRemaining > 0 then
+    begin
+      Self.FWatchMs := Interval;
       Self.FDeadlineTask := SpawnFiber(@TaskGroupDeadlineEntry, Pointer(Self));
+    end;
     pthread_mutex_unlock(@Self.FMtx[0]);
   end;
 
