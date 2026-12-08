@@ -344,7 +344,7 @@ A `threadvar` that is not `[NativeTLS]` is one slot per fibre
 (`runtime-abi.adoc`).  The variable is an ordinary `.tdata`/`.tbss` symbol
 with the same `R_X86_64_TPOFF32` relocation as a native one; the linker adds
 no symbol, section or size for it.  Only the base differs.
-`TElfLocalExecTls.FibreLocalOperand` hands out a marker operand, and
+`TX86TlsModel.FibreLocalOperand` hands out a marker operand, and
 `RewriteLine` (the backend's line hook) expands every line holding one to
 
 [source,asm]

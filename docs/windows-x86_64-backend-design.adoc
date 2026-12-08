@@ -1886,9 +1886,12 @@ discovered later.
   addresses link-time values).  On PE the offset is the `TPOFF32` value the
   linker already resolves (`S - FTlsRva`), so no new PE relocation exists; the
   one piece the ABI asks the PE linker for, a symbol at the template start
-  (`__tls_template_start`), is not defined yet and belongs to the debugging
-  card (A7).  The compiler emits no OPDF record for the kind-6 location yet.
-  Unverified on Windows.
+  (`__tls_template_start`), is not defined yet.  What the compiler emits today
+  is the old global record for every threadvar on PE (the address of its
+  `.tbss`/`.tdata` symbol, unrelated to which context is active); there is no
+  kind-6 record.  A debugger that resolves a fibre-local variable through the
+  thread's TEB block would therefore read the thread's unused native copy, not
+  the slot.  Unverified on Windows.
 * *Frames.*  Routines use an `RBP` frame, so a frame-pointer walk works
   without `.pdata`.  Foreign-entry routines save extra registers below the
   frame pointer; parameter locations in OPDF must reflect the homes the body
