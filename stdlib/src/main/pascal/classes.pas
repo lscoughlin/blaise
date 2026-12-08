@@ -174,7 +174,7 @@ type
     procedure Execute; virtual;
     { What the thread's own OS thread runs: records the thread for Destroy and
       WaitFor, then calls Execute. }
-    procedure RunWorkload; override;
+    procedure ThrdRunWorkload; override;
   public
     { Pass False to start the thread once the instance is constructed, or
       True to defer execution until Start is called.  With False the thread
@@ -1445,7 +1445,7 @@ end;
 
 constructor TThread.Create(ACreateSuspended: Boolean);
 begin
-  inherited CreateHandle(tkFacade);
+  inherited ThrdCreateHandle(tkFacade);
   Self.FStartWhenConstructed := not ACreateSuspended;
   JoinParkedThreads()
 end;
@@ -1464,7 +1464,7 @@ destructor TThread.Destroy;
 var
   H: Int64;
 begin
-  if Self.Started() then
+  if Self.ThrdStarted() then
   begin
     { As Delphi's TThread: ask a still-running worker to stop before joining
       it.  Without the Terminate, releasing the last reference to a thread
@@ -1475,7 +1475,7 @@ begin
     begin
       { destroyed on its own thread (FreeOnTerminate, or a reference Execute
         held when the owner let go): it cannot join itself }
-      H := Self.TakeOsThread();
+      H := Self.ThrdTakeOsThread();
       if H <> 0 then
         ParkThread(H)
     end
@@ -1490,7 +1490,7 @@ procedure TThread.Execute;
 begin
 end;
 
-procedure TThread.RunWorkload;
+procedure TThread.ThrdRunWorkload;
 begin
   CurrentThreadObj := Pointer(Self);
   Self.Execute()
