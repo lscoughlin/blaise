@@ -76,7 +76,9 @@ unit runtime.fibretable;
   existing entry for the main thread, so nothing is registered twice).
   Teardown (thread exit, or DetachCurrentThread) releases the root's entry and
   the thread's entry before the context is freed; a later attach on the same
-  thread claims fresh ones.
+  thread claims fresh ones.  A context that is not the thread's root (an
+  executor submission's fresh context, with a scheduler created inside it)
+  shares the root's entry and never replaces it.
 
   NOT HERE.  This unit writes neither the Bound flag nor BoundOsThread: FiberBind
   and FiberUnbind in async.fibers write them.  The Name field stays 0. }
