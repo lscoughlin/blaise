@@ -633,7 +633,8 @@ type
   `leaq %fs:sym@tpoff, %reg`, which would yield the bare offset, into thread
   pointer plus offset — today's behaviour.
 * `TPeTlsModel` returns a marker operand.  Its hook expands every line that
-  carries one into the block load and the line itself:
+  carries one into the block load and the line itself (this is the `[NativeTLS]`
+  form; the fibre-local form follows):
 +
 [source,asm]
 ----
@@ -643,6 +644,32 @@ type
 ----
 +
 `EmitAddress` loads the block into the destination register itself.
+
+A threadvar that is not `[NativeTLS]` is fibre-local (card A5;
+`runtime-abi.adoc`, "Addressing a fibre-local threadvar"; the mechanism common
+to the x86-64 targets is in `native-target-architecture.adoc`).  `TPeTlsModel`
+reports `FibreLocalSupported`, and `EmitActiveCtx` reads `g_active_ctx`, a
+`[NativeTLS]` threadvar, through the same two loads plus its own offset.  A
+marker line expands to
+
+[source,asm]
+----
+    movq  %gs:88, %r11
+    movq  (%r11), %r11
+    movq  g_active_ctx@tpoff(%r11), %r11   # the active context
+    testq %r11, %r11
+    jnz   .Lflv<N>
+    callq _CtxAttachRoot                   # nil: attach a root, context in %r11
+.Lflv<N>:
+    movq  (%r11), %r11                     # SlotPointer = the block start on PE
+    <the line, with  sym@tpoff(%r11)  in place of the marker>
+----
+
+The scratch register is `%r11`, as the ABI says and the backend already
+reserves.  A managed fibre-local node has `Registered = 2`.  Status: the
+assembly is asserted by `cp.test.fibrelocal` and the linked offsets by
+`TWin64FixtureTests.TestLink_FibreLocalTpoff`; *unverified on Windows*, where
+the first run must also confirm the Fiber Local Storage exit hook.
 
 The register question the original design left open was settled as follows.
 The backend splices operands into arbitrary instructions and reuses an
@@ -1849,10 +1876,22 @@ discovered later.
   for PIE executables.  The linker must not mark `.opdf` discardable if pdr
   is to read it from the running process; it may if pdr reads the file.  The
   first version keeps it loadable.
-* *Thread-local variables.*  A threadvar's OPDF location is an offset from
-  the start of the image's TLS block.  The debugger finds the block through
-  the thread environment block and `_tls_index`; the map file and the symbol
-  give `_tls_index`'s address.
+* *Thread-local variables.*  Two kinds exist (`runtime-abi.adoc`).  A
+  `[NativeTLS]` threadvar lives in the loader's per-thread block, reached
+  through the thread environment block and `_tls_index`; its OPDF location is
+  an offset from the start of that block.  Every other threadvar is
+  fibre-local: its slot is `SlotBlock` of the active context plus the variable's
+  offset from the start of the TLS template (location kind 6 in the ABI:
+  `SlotBlock(active context) + (LocationData - TlsTemplateAddr)`, with both
+  addresses link-time values).  On PE the offset is the `TPOFF32` value the
+  linker already resolves (`S - FTlsRva`), so no new PE relocation exists; the
+  one piece the ABI asks the PE linker for, a symbol at the template start
+  (`__tls_template_start`), is not defined yet.  What the compiler emits today
+  is the old global record for every threadvar on PE (the address of its
+  `.tbss`/`.tdata` symbol, unrelated to which context is active); there is no
+  kind-6 record.  A debugger that resolves a fibre-local variable through the
+  thread's TEB block would therefore read the thread's unused native copy, not
+  the slot.  Unverified on Windows.
 * *Frames.*  Routines use an `RBP` frame, so a frame-pointer walk works
   without `.pdata`.  Foreign-entry routines save extra registers below the
   frame pointer; parameter locations in OPDF must reflect the homes the body

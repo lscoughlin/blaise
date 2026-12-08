@@ -18,8 +18,8 @@ unit cp.test.nativetls;
     * semantic analysis sets TVarDecl.IsNativeTLS and TSymbol.IsNativeTLS;
     * the flag survives write/read of the unit interface (.bif) and import;
     * [NativeTLS] on anything other than a threadvar is a semantic error;
-    * the assembly for a marked threadvar equals the unmarked one on arm64;
-      on x86-64 it differs since card A3 (the unmarked one is fibre-local). }
+    * the assembly for a marked threadvar differs from the unmarked one since
+      card A3 (x86-64) and card A4 (arm64): the unmarked one is fibre-local. }
 
 interface
 
@@ -42,7 +42,7 @@ type
     procedure TestError_OnPlainUnitVar;
     procedure TestError_OnClassField;
     procedure TestCodegen_MarkedDiffersFromUnmarked_X86;
-    procedure TestCodegen_MarkedEqualsUnmarked_Arm64;
+    procedure TestCodegen_MarkedDiffersFromUnmarked_Arm64;
   end;
 
 implementation
@@ -282,7 +282,7 @@ var
 begin
   { x86-64 reads the attribute since card A3: an unmarked threadvar is
     fibre-local (through the active context), a marked one keeps the
-    thread-pointer access.  arm64 still ignores it (card A4). }
+    thread-pointer access.  arm64 does the same since card A4. }
   Plain := GenAsm(PROG_PLAIN, TargetX86_64);
   Marked := GenAsm(PROG_MARKED, TargetX86_64);
   AssertTrue('unmarked: through the active context',
@@ -291,10 +291,18 @@ begin
   AssertTrue('marked: no active context', Pos('g_active_ctx', Marked) < 0);
 end;
 
-procedure TNativeTlsTests.TestCodegen_MarkedEqualsUnmarked_Arm64;
+procedure TNativeTlsTests.TestCodegen_MarkedDiffersFromUnmarked_Arm64;
+var
+  Plain, Marked: string;
 begin
-  AssertEquals('same assembly', GenAsm(PROG_PLAIN, TargetArm64),
-    GenAsm(PROG_MARKED, TargetArm64));
+  Plain := GenAsm(PROG_PLAIN, TargetArm64);
+  Marked := GenAsm(PROG_MARKED, TargetArm64);
+  AssertTrue('unmarked: through the active context',
+    Pos('_tv_g_active_ctx', Plain) >= 0);
+  AssertTrue('marked: the TLV descriptor call, no context',
+    Pos('_tv_g_active_ctx', Marked) < 0);
+  AssertTrue('marked: the variable''s own descriptor is called',
+    Pos(#9'adrp x0, _tv_G@PAGE', Marked) >= 0);
 end;
 
 initialization

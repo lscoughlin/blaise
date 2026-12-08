@@ -22,7 +22,7 @@ unit Scheduler.Tests;
 interface
 
 uses
-  blaise.testing, SysUtils, Classes, async.fibers;
+  blaise.testing, SysUtils, Classes, async.fibers, async.wait;
 
 type
   TTimerHeapTests = class(TTestCase)
@@ -78,7 +78,23 @@ type
     procedure TestRun_CancelBeforeSleep_RaisesImmediately;
   end;
 
+  { FiberParkCurrentTimed (card B2b): a park in the scheduler's own timer heap,
+    ended by a FiberResume or by the deadline, exactly once. }
+  TTimedParkTests = class(TTestCase)
+  private
+    procedure CheckRace;
+  published
+    procedure TestTimedPark_DeadlineReturnsFalse;
+    procedure TestTimedPark_ResumeReturnsTrue;
+    procedure TestTimedPark_ResumeRacesDeadline_RunScheduler;
+    procedure TestTimedPark_ResumeRacesDeadline_RunSchedulerMC;
+    procedure TestTimedPark_WaitQueueFibreNotStalled;
+  end;
+
 implementation
+
+uses
+  runtime.atomic;
 
 function MakeTask(ADeadline: Int64): TFiberTask;
 var
@@ -573,7 +589,182 @@ begin
   ResetScheduler();
 end;
 
+{ --- FiberParkCurrentTimed ------------------------------------------------- }
+
+const
+  TP_N = 64;
+
+var
+  TPTasks: array[0..TP_N - 1] of TFiberTask;
+  TPResult: array[0..TP_N - 1] of Int32;     { 1 resumed, 2 deadline }
+  TPDone: Int32;                             { atomic: continuations run }
+  TPElapsedMs: Int64;
+  TPQ: TWaitQueue;
+  TPWait: Int32;
+
+procedure TPReset;
+var
+  I: Int;
+begin
+  for I := 0 to TP_N - 1 do
+  begin
+    TPTasks[I] := nil;
+    TPResult[I] := 0;
+  end;
+  TPDone := 0;
+  TPElapsedMs := -1;
+  TPWait := -1;
+end;
+
+procedure TPDeadlineFibre(Arg: Pointer);
+var
+  T0: Int64;
+begin
+  T0 := MonotonicNowNs();
+  if FiberParkCurrentTimed(30) then
+    TPResult[0] := 1
+  else
+    TPResult[0] := 2;
+  TPElapsedMs := (MonotonicNowNs() - T0) div Int64(1000000);
+end;
+
+procedure TTimedParkTests.TestTimedPark_DeadlineReturnsFalse;
+begin
+  TPReset();
+  SpawnFiber(@TPDeadlineFibre, nil);
+  RunScheduler();          { a stall (no timer seen) would raise here }
+  ResetScheduler();
+  AssertEquals('the deadline ended the park', 2, TPResult[0]);
+  AssertTrue('after about the deadline', TPElapsedMs >= 25);
+end;
+
+procedure TPParker(Arg: Pointer);
+var
+  T0: Int64;
+begin
+  TPTasks[0] := CurrentFiberTask();
+  T0 := MonotonicNowNs();
+  if FiberParkCurrentTimed(20000) then
+    TPResult[0] := 1
+  else
+    TPResult[0] := 2;
+  TPElapsedMs := (MonotonicNowNs() - T0) div Int64(1000000);
+end;
+
+procedure TPResumer(Arg: Pointer);
+var
+  Deadline: Int64;
+begin
+  Deadline := MonotonicNowNs() + Int64(10000000000);
+  while (TPTasks[0] = nil) and (MonotonicNowNs() < Deadline) do
+    FiberSleep(1);
+  FiberSleep(5);                { the parker is parked by now }
+  if TPTasks[0] <> nil then
+    FiberResume(TPTasks[0]);
+end;
+
+procedure TTimedParkTests.TestTimedPark_ResumeReturnsTrue;
+begin
+  TPReset();
+  SpawnFiber(@TPParker, nil);
+  SpawnFiber(@TPResumer, nil);
+  RunScheduler();
+  ResetScheduler();
+  AssertEquals('FiberResume ended the park', 1, TPResult[0]);
+  AssertTrue('long before the 20 s deadline', TPElapsedMs < 15000);
+end;
+
+{ Fibre I parks for 2 ms; its resumer fires after 1, 2 or 3 ms, straddling
+  the deadline.  Each continuation must run exactly once: a double enqueue
+  would run it twice (TPDone too high) or corrupt the stack. }
+procedure TPRaceParker(Arg: Pointer);
+var
+  I: Int32;
+begin
+  I := Int32(Arg);
+  TPTasks[I] := CurrentFiberTask();
+  if FiberParkCurrentTimed(2) then
+    TPResult[I] := 1
+  else
+    TPResult[I] := 2;
+  _AtomicAddInt32(@TPDone, 1);
+  FiberSleep(20);               { stay alive while the resumer may still fire }
+end;
+
+procedure TPRaceResumer(Arg: Pointer);
+var
+  I: Int32;
+  Deadline: Int64;
+begin
+  I := Int32(Arg);
+  Deadline := MonotonicNowNs() + Int64(10000000000);
+  while (TPTasks[I] = nil) and (MonotonicNowNs() < Deadline) do
+    FiberYield();
+  FiberSleep(1 + (I mod 3));
+  if TPTasks[I] <> nil then
+    FiberResume(TPTasks[I]);
+end;
+
+procedure TTimedParkTests.CheckRace;
+var
+  I: Int;
+begin
+  AssertEquals('every continuation ran exactly once', TP_N, Int(TPDone));
+  for I := 0 to TP_N - 1 do
+    AssertTrue('park ended by a resume or the deadline', TPResult[I] <> 0);
+end;
+
+procedure TTimedParkTests.TestTimedPark_ResumeRacesDeadline_RunScheduler;
+var
+  I: Int;
+begin
+  TPReset();
+  for I := 0 to TP_N - 1 do
+  begin
+    SpawnFiber(@TPRaceParker, Pointer(I));
+    SpawnFiber(@TPRaceResumer, Pointer(I));
+  end;
+  RunScheduler();
+  ResetScheduler();
+  Self.CheckRace();
+end;
+
+procedure TTimedParkTests.TestTimedPark_ResumeRacesDeadline_RunSchedulerMC;
+var
+  I: Int;
+begin
+  TPReset();
+  for I := 0 to TP_N - 1 do
+  begin
+    SpawnFiber(@TPRaceParker, Pointer(I));
+    SpawnFiber(@TPRaceResumer, Pointer(I));
+  end;
+  RunSchedulerMC(4);
+  Self.CheckRace();
+end;
+
+procedure TPQueueFibre(Arg: Pointer);
+begin
+  TPWait := Ord(TPQ.Wait(40));
+end;
+
+{ C1 found that a fibre in a timed TWaitQueue wait made the single-worker
+  RunScheduler report 'stalled' (the wait queue's own timer thread was an
+  external waker it could not see).  The wait now parks in the timer heap. }
+procedure TTimedParkTests.TestTimedPark_WaitQueueFibreNotStalled;
+begin
+  TPReset();
+  TPQ := TWaitQueue.Create();
+  SpawnFiber(@TPQueueFibre, nil);
+  RunScheduler();
+  ResetScheduler();
+  AssertEquals('the timed wait ran to its deadline', Ord(wrTimedOut), TPWait);
+  AssertEquals('queue empty', 0, TPQ.Count());
+  TPQ.Free();
+end;
+
 initialization
+  RegisterTest(TTimedParkTests);
   RegisterTest(TTimerHeapTests);
   RegisterTest(TRunQueueTests);
   RegisterTest(TMonotonicClockTests);

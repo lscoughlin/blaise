@@ -321,6 +321,24 @@ flows through cleanly.
 whether the class was just compiled from source or pulled from a
 prebuilt `.o`.
 
+=== Threadvar symbols
+
+A `threadvar` is named exactly as an ordinary module variable is: the
+owning unit's `MangleUnitPrefix` followed by the variable name
+(`CntA_Cnt`), whether it is fibre-local or `[NativeTLS]`.  The prefix is
+what keeps two units that each declare `threadvar Cnt` in separate
+storage.  A reference that names the declaring unit (`CntA.Cnt`), or a
+bare reference to a name two used units both export, is rewritten by the
+semantic pass to the prefixed name through the same alias symbol an
+ordinary contested variable gets; the alias carries the threadvar and
+`[NativeTLS]` flags, so the backend addresses it through the same
+thread-local model as the declaration.  An unmangled RTL unit keeps the
+bare name (as its plain globals do), so the runtime names that the C
+runtime and assembly refer to (`g_active_ctx`, `g_fibre_table`,
+`g_thread_table`) are unchanged.  Nothing about a threadvar's name is
+stored in a `.bif`; the alias is rebuilt from the imported symbol, so the
+interface version did not change.
+
 === Property accessors
 
 Properties don't have their own symbols — they expand at call sites to

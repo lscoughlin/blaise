@@ -11,6 +11,11 @@ unit blaise.codegen.native.arm64;
 { AArch64 (Apple Silicon macOS) native backend — the second Template-Method
   leaf of TNativeBackend.
 
+  Threadvars: a `[NativeTLS]` threadvar is a Mach-O TLV reached through its
+  descriptor call (EmitTlvAddr); every other threadvar is fibre-local: the
+  address comes from the active context's slot block (EmitFibreLocalAddr,
+  docs/runtime-abi.adoc, docs/native-target-architecture.adoc).
+
   Emits AArch64 GNU-syntax assembly text into the inherited FAsm buffer;
   blaise.assembler.arm64 encodes that text into a Mach-O MH_OBJECT.  All
   target-independent walks (the ARC field-kind walk, ClassifyRecordReturn)
@@ -27,7 +32,8 @@ unit blaise.codegen.native.arm64;
     x0-x7 / d0-d7   argument + result registers
     x8               sret pointer (indirect record result)
     x9-x15           scratch
-    x16/x17          IP0/IP1 (linker veneers) — not used by codegen
+    x16/x17          IP0/IP1 (linker veneers) — used by codegen only inside the
+                     fibre-local threadvar sequence (EmitFibreLocalAddr)
     x18              RESERVED by Apple — never touched
     x19-x28          callee-saved (x19 = ARC base anchor, x20/x21 = the
                      ARC walk scratch pair — the %rbx/%r14/%r15 analogues)
@@ -176,6 +182,12 @@ type
     FObjGlobals:  TStringList;   { class-typed globals — released at program exit }
     FTlvGlobals:  TStringList;   { threadvar globals — Mach-O TLV descriptors }
     FTlvSize:     TDictionary<string, Int>;  { per-thread storage bytes }
+    { the threadvars declared [NativeTLS] in this object (their symbols);
+      every other threadvar is fibre-local (docs/runtime-abi.adoc) }
+    FNativeTlsGlobals: TStringList;
+    { _tvn_ nodes of fibre-local managed threadvars: routine entry attaches
+      the thread's context before arming them }
+    FFibreLocalNodes: TStringList;
     FGlobalWeak:  TStringList;   { globals bound weak: RTL-unit-owned copies
                                    collapse across per-unit objects (GH #174) }
     FIntfDecls:   TObjectList;   { not owned — program-level interface TTypeDecls }
@@ -885,6 +897,14 @@ type
     procedure EmitClassCleanupFns;
     procedure EmitClassMetaSections;
     procedure EmitTlvAddr(const ASym: string);
+    { ASym, a threadvar this object defines or a used unit does, is
+      [NativeTLS] (per OS thread); any other threadvar is fibre-local }
+    function  IsNativeTlsSlot(const AName, ASym: string): Boolean;
+    { x0 := the address of fibre-local threadvar ASym's slot in the active
+      context.  AAttach: attach a root context when none is active; False
+      branches to ASkipLbl instead and leaves x0 = 0 }
+    procedure EmitFibreLocalAddr(const ASym: string; AAttach: Boolean;
+      const ASkipLbl: string);
     { register a threadvar as a TLV, sized like the plain global of its type }
     procedure RegisterTlvGlobal(const ASym: string; AVD: TVarDecl);
     { ASym, the GlobalSym of AName, is threadvar storage (own or imported) }
@@ -1231,6 +1251,8 @@ begin
   FObjGlobals  := TStringList.Create();
   FTlvGlobals  := TStringList.Create();
   FTlvSize     := TDictionary<string, Int>.Create();
+  FNativeTlsGlobals := TStringList.Create();
+  FFibreLocalNodes  := TStringList.Create();
   FGlobalWeak  := TStringList.Create();
   FIntfDecls   := TObjectList.Create(False);
   FGenericIntfInstances := TObjectList.Create(False);
@@ -1298,6 +1320,8 @@ begin
   FObjGlobals.Free();
   FTlvGlobals.Free();
   FTlvSize.Free();
+  FNativeTlsGlobals.Free();
+  FFibreLocalNodes.Free();
   FGlobalWeak.Free();
   FIntfDecls.Free();
   FGenericIntfInstances.Free();
@@ -2137,6 +2161,62 @@ begin
   Self.Emit(Format(#9'add x0, x0, _tv_%s@PAGEOFF', [ASym]));
   Self.Emit(#9'ldr x9, [x0]');
   Self.Emit(#9'blr x9');
+end;
+
+function TArm64Backend.IsNativeTlsSlot(const AName, ASym: string): Boolean;
+var
+  Base: string;
+  Sym: TSymbol;
+begin
+  Base := ItabBaseName(ASym);
+  if FNativeTlsGlobals.IndexOf(Base) >= 0 then Exit(True);
+  Result := False;
+  { declared here and not marked: fibre-local, and it shadows a used unit's }
+  if FTlvGlobals.IndexOf(Base) >= 0 then Exit;
+  if FSymTable = nil then Exit;
+  if FOwnModuleVars.IndexOf(FCurrentUnitName + '|' + ItabBaseName(AName)) >= 0 then
+    Exit;
+  { a threadvar of a USED unit carries [NativeTLS] only in the symbol table
+    (the flag travels through the .bif) }
+  Sym := FSymTable.Lookup(ItabBaseName(AName));
+  Result := (Sym <> nil) and (Sym.Kind = skVariable) and Sym.IsThreadVar and
+            Sym.IsNativeTLS;
+end;
+
+procedure TArm64Backend.EmitFibreLocalAddr(const ASym: string; AAttach: Boolean;
+  const ASkipLbl: string);
+var
+  HaveLbl: string;
+begin
+  { The ABI's arm64 Mach-O sequence.  The active-context pointer g_active_ctx
+    is itself [NativeTLS], so it is reached through its TLV descriptor call
+    (EmitTlvAddr); its value is the context, whose first word is SlotPointer
+    (on Mach-O the block start minus the template's start address).  The
+    slot is that plus the run-time address of the variable's storage label
+    _ts_V, formed with a plain adrp+add: no relocation addend.  The
+    descriptor's offset word is NOT read: dyld repacks TLV descriptors on
+    current macOS (the offset moves into the key word's high half), so the
+    word cannot be relied on.  Every use reloads the context, so a call that switches
+    fibres cannot leave a stale base.
+
+    Clobbers x0, x9, x16, x17, x30 and what the descriptor thunk does -- no
+    more than the plain call EmitTlvAddr already is.  The attach stub
+    (_CtxAttachRoot) preserves everything but x0. }
+  EmitTlvAddr('g_active_ctx');
+  Self.Emit(#9'ldr x0, [x0]');
+  if AAttach then
+  begin
+    HaveLbl := NewLabel('flh');
+    Self.Emit(#9'cbnz x0, ' + HaveLbl);
+    EmitCallSym('_CtxAttachRoot');
+    Self.Emit(HaveLbl + ':');
+  end
+  else
+    Self.Emit(#9'cbz x0, ' + ASkipLbl);
+  Self.Emit(#9'ldr x17, [x0]');
+  Self.Emit(Format(#9'adrp x16, _ts_%s@PAGE', [ASym]));
+  Self.Emit(Format(#9'add x16, x16, _ts_%s@PAGEOFF', [ASym]));
+  Self.Emit(#9'add x0, x17, x16');
 end;
 
 function TArm64Backend.EmitCapturedBase(const AReg, AName: string;
@@ -14339,6 +14419,8 @@ begin
     through its node and finaliser (EmitThreadVarFini). }
   Ty := AVD.ResolvedType;
   FTlvGlobals.AddObject(ASym, AVD);
+  if AVD.IsNativeTLS and (FNativeTlsGlobals.IndexOf(ASym) < 0) then
+    FNativeTlsGlobals.Add(ASym);
   if (Ty.Kind = tyInterface) or IsMethodPtrType(Ty) then
     FTlvSize.Items[ASym] := 16
   else if (Ty.Kind in [tyRecord, tyStaticArray]) or
@@ -14379,7 +14461,10 @@ begin
   if not Result then Exit;
   Base := ItabBaseName(ASym);
   NoteTlvTouch(AName, Base);
-  EmitTlvAddr(Base);
+  if IsNativeTlsSlot(AName, Base) then
+    EmitTlvAddr(Base)
+  else
+    EmitFibreLocalAddr(Base, True, '');
   if Base <> ASym then
     Self.Emit(#9'add x0, x0, #8');
 end;
@@ -14406,12 +14491,38 @@ begin
       Ty := Sym.TypeDesc;
   end;
   if ArcScopeExitReleaseKind(Ty) <> arkNone then
+  begin
     NoteTvArm('_tvn_' + ABase);
+    if (not IsNativeTlsSlot(AName, ABase)) and
+       (FFibreLocalNodes.IndexOf('_tvn_' + ABase) < 0) then
+      FFibreLocalNodes.Add('_tvn_' + ABase);
+  end;
 end;
 
 function TArm64Backend.TvArmCallText(const ANode: string): string;
+var
+  Lbl: string;
 begin
-  Result := #9'adrp x0, ' + ANode + '@PAGE' + #10 +
+  Result := '';
+  if FFibreLocalNodes.IndexOf(ANode) >= 0 then
+  begin
+    { Arming a fibre-local node sets ManagedArmed on the active context
+      through a hook runtime.context installs when it first allocates a
+      context.  A thread's first routine would arm before any context exists
+      and miss it, so the context is attached first.  The routine's
+      arguments are already spilled at this point, so the calls here may
+      clobber the argument registers as _ThreadVarArm does. }
+    Lbl := NewLabel('tva');
+    Result := #9'adrp x0, _tv_g_active_ctx@PAGE' + #10 +
+              #9'add x0, x0, _tv_g_active_ctx@PAGEOFF' + #10 +
+              #9'ldr x9, [x0]' + #10 +
+              #9'blr x9' + #10 +
+              #9'ldr x0, [x0]' + #10 +
+              #9'cbnz x0, ' + Lbl + #10 +
+              #9'bl ' + DarwinSym('_CtxAttachRoot') + #10 +
+              Lbl + ':' + #10;
+  end;
+  Result := Result + #9'adrp x0, ' + ANode + '@PAGE' + #10 +
             #9'add x0, x0, ' + ANode + '@PAGEOFF' + #10 +
             #9'bl ' + DarwinSym('_ThreadVarArm') + #10;
 end;
@@ -21371,19 +21482,40 @@ end;
   _tvn_<Sym> -- Next, Fini, Registered: runtime.mem's TThreadVarNode --
   that every routine touching the variable arms on entry.  [Weak] slots are
   cleared through the weak table; an [Unretained] one owns nothing and is
-  only nilled. }
+  only nilled.
+
+  A fibre-local threadvar (not [NativeTLS]) has the same node and finaliser.
+  The finaliser reaches the slot through the active context's SlotPointer and
+  returns without attaching when no context is active.  The node's Registered
+  word is 2 (TVN_FIBRE_LOCAL, runtime.mem) so the runtime tells the two kinds
+  apart; a native node's is 0. }
 procedure TArm64Backend.EmitThreadVarFini(const ASym: string; AVD: TVarDecl);
 var
   Ty: TTypeDesc;
+  Fibre: Boolean;
+  SkipLbl: string;
 begin
   Ty := AVD.ResolvedType;
+  Fibre := FNativeTlsGlobals.IndexOf(ASym) < 0;
+  SkipLbl := '';
   Self.Emit('.text');
   Self.Emit('.p2align 2');
   Self.Emit(Format('_tvf_%s:', [ASym]));
   Self.Emit(#9'stp x29, x30, [sp, #-16]!');
   Self.Emit(#9'mov x29, sp');
   Self.Emit(#9'str x19, [sp, #-16]!');
-  EmitTlvAddr(ASym);
+  if Fibre then
+  begin
+    { the finaliser runs with the context whose slot it releases active
+      (docs/runtime-abi.adoc, "Managed slots and their finalisers"); with no
+      active context there is no slot, so it returns without attaching a
+      root: a thread-exit hook that runs after the root was torn down must
+      not create a new one }
+    SkipLbl := NewLabel('tvfskip');
+    EmitFibreLocalAddr(ASym, False, SkipLbl);
+  end
+  else
+    EmitTlvAddr(ASym);
   Self.Emit(#9'mov x19, x0');
   case ArcScopeExitReleaseKind(Ty) of
     arkString, arkDynArray, arkClass:
@@ -21433,6 +21565,8 @@ begin
   else
     { arkNone: an unmanaged threadvar needs no release }
   end;
+  if Fibre then
+    Self.Emit(SkipLbl + ':');
   Self.Emit(#9'ldr x19, [sp], #16');
   Self.Emit(#9'ldp x29, x30, [sp], #16');
   Self.Emit(#9'ret');
@@ -21445,7 +21579,12 @@ begin
   Self.Emit(Format('_tvn_%s:', [ASym]));
   Self.Emit(#9'.quad 0');
   Self.Emit(Format(#9'.quad _tvf_%s', [ASym]));
-  Self.Emit(#9'.quad 0');
+  { Registered: bit 0 is the runtime's own; bit 1 (TVN_FIBRE_LOCAL) marks a
+    node whose variable lives in the slot context }
+  if Fibre then
+    Self.Emit(#9'.quad 2')
+  else
+    Self.Emit(#9'.quad 0');
 end;
 
 procedure TArm64Backend.EmitUnit(AUnit: TUnit);

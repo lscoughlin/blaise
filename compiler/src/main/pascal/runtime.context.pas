@@ -24,9 +24,11 @@ unit runtime.context;
   SLOTPOINTER.  The header's first field is the base the generated access
   sequence adds to.  ELF (Linux, FreeBSD) is TLS variant II: the linker's
   offsets are zero or negative from the thread pointer, so SlotPointer is the
-  aligned END of the block (SlotBlock + SlotSize).  PE (Windows) and Mach-O
-  (macOS) use offsets from the start of the TLS region, so SlotPointer is
-  SlotBlock.  SlotSize is the template size rounded up to its alignment; the
+  aligned END of the block (SlotBlock + SlotSize).  PE (Windows) uses offsets
+  from the start of the TLS region, so SlotPointer is SlotBlock.  Mach-O
+  (macOS) reads no offset (dyld repacks the TLV descriptors): the generated
+  code adds the run-time address of the variable's storage label, so
+  SlotPointer is SlotBlock minus the template's start address.  SlotSize is the template size rounded up to its alignment; the
   block start is aligned to at least max(template alignment, 16), by
   over-allocating and rounding, not by trusting the allocator.  The template's
   address, initialised size, total size and alignment come from the platform
@@ -75,9 +77,16 @@ unit runtime.context;
   ManagedArmed yet: the managed-slot finalisers are wired by the compiler and
   runtime.mem work that follows this unit.
 
-  NOT HERE.  The fibre table and the per-thread table of the ABI (and the
-  header's Entry field, which stays nil) are published by a later change.
-  The Foreign flag is never set: nothing here can tell a thread Blaise created
+  THE FIBRE TABLE.  This unit does not publish the fibre table or the
+  per-thread table of the ABI and does not depend on the unit that does
+  (runtime.fibretable, linked only by programs that use fibres).  It offers
+  two call-outs instead, set by CtxSetRootHooks: the attach hook runs after a
+  root context is attached (the context is already active) and the detach hook
+  runs at root teardown, after the finalisers and BEFORE the context is freed.
+  Both are nil, and cost one test, in a program that never links the table's
+  unit; that unit installs them from its initialization section.  The
+  context's Entry field is the table's business, not this unit's.
+  NOT HERE.  The Foreign flag is never set: nothing here can tell a thread Blaise created
   from one it did not.  The main thread's root is torn down by the thread-exit
   list on a libc build; a static build ends the main thread with exit_group and
   never runs its list, so the program's _main reaches it through
@@ -151,6 +160,10 @@ procedure CtxInstall(ACtx: PSlotContext);
 
 { The calling thread's root context, or nil; never attaches. }
 function CtxRoot: PSlotContext;
+
+{ Call-outs for the fibre table (see THE FIBRE TABLE above).  Each hook is a
+  procedure taking the root context.  Install with nil to remove. }
+procedure CtxSetRootHooks(AAttach, ADetach: Pointer);
 
 { The attach routine behind the stub: attach (or return) this thread's root and
   make it active. }
@@ -264,6 +277,19 @@ end;
 procedure CtxArmHook; forward;
 procedure CtxDetachHook; forward;
 
+type
+  TCtxRootHook = procedure(ACtx: PSlotContext);
+
+var
+  GRootAttachHook: Pointer;   { runtime.fibretable: publish a new root }
+  GRootDetachHook: Pointer;   { runtime.fibretable: unpublish a root }
+
+procedure CtxSetRootHooks(AAttach, ADetach: Pointer);
+begin
+  GRootAttachHook := AAttach;
+  GRootDetachHook := ADetach;
+end;
+
 function CtxAlloc(AFlags: UInt32): PSlotContext;
 var
   SlotSize, A, Total, I: Int64;
@@ -318,7 +344,11 @@ begin
   C^.SlotPointer := Blk;
 {$ELSE}
 {$IFDEF DARWIN}
-  C^.SlotPointer := Blk;
+  { Mach-O: the block start minus the run-time address of the template start,
+    so SlotPointer + (the run-time address of a variable's storage label
+    _ts_V) is the variable's slot.  dyld repacks TLV descriptors, so their
+    offset word cannot be read. }
+  C^.SlotPointer := Pointer(Int64(UInt(Blk)) - Int64(UInt(GTemplImage)));
 {$ELSE}
   { ELF, TLS variant II: the aligned END of the block. }
   C^.SlotPointer := Pointer(Blk + SlotSize);
@@ -408,9 +438,17 @@ end;
 { Root teardown, shared by the exit hook, the FLS callback and detach.  The
   context's own thread runs it, so its threadvars are readable. }
 procedure RootTeardown(C: PSlotContext);
+var
+  H: TCtxRootHook;
 begin
   g_active_ctx := C;
   _ContextFinalise(C);
+  { Unpublish before the context is freed (the entry points at it). }
+  if GRootDetachHook <> nil then
+  begin
+    H := TCtxRootHook(GRootDetachHook);
+    H(C);
+  end;
   g_root_ctx := nil;
   CtxRelease(C);
   g_active_ctx := nil;
@@ -466,11 +504,14 @@ end;
 function _CtxAttachRootImpl: PSlotContext;
 var
   C: PSlotContext;
+  H: TCtxRootHook;
+  Fresh: Boolean;
 begin
   C := g_active_ctx;
   if C <> nil then Exit(C);
   C := g_root_ctx;
-  if C = nil then
+  Fresh := C = nil;
+  if Fresh then
   begin
     C := CtxAlloc(CTX_FLAG_ROOT);
     g_root_ctx := C;
@@ -486,6 +527,11 @@ begin
 {$ENDIF}
   end;
   g_active_ctx := C;
+  if Fresh and (GRootAttachHook <> nil) then
+  begin
+    H := TCtxRootHook(GRootAttachHook);
+    H(C);
+  end;
   Result := C;
 end;
 
