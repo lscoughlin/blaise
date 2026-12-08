@@ -488,7 +488,18 @@ begin
   pthread_detach(Tid);
   Cancelled := False;
   try
-    ParkForIo(Fds[0], [ioRead], 0);
+    { A park can return without the pipe being written: a readiness event for
+      an earlier registration of this fibre (edge-triggered, delivered by a
+      reactor poller on another thread while the fibre ran) leaves a pending
+      notification that makes the next park a no-op.  Park until the helper has
+      finished, or the pipe is closed under the helper's write and Addrs is read
+      before it exists. }
+    while _AtomicAddInt32(@Job.Done, 0) = 0 do
+    begin
+      ParkForIo(Fds[0], [ioRead], 0);
+      if _AtomicAddInt32(@Job.Done, 0) = 0 then
+        FiberYield();
+    end;
   except
     Cancelled := True;
   end;
