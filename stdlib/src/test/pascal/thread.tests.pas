@@ -12,14 +12,18 @@
   end-to-end runs, including the destroy-on-the-worker path, are in the
   compiler's cp.test.e2e.threading.  Self-registers via the initialization
   section.  TEvent: auto and manual reset, timeouts, and a wait woken from
-  another thread. }
+  another thread.  CancelOnTerminate: the default (Terminate only sets the
+  flag) and the cancel mode (a wait the thread is in raises EFiberCancelled
+  once), for TEvent waits, wait-queue waits and FreeOnTerminate threads.
+  Every wait is bounded: a result is read before a release, so a failed
+  expectation fails instead of hanging. }
 
 unit Thread.Tests;
 
 interface
 
 uses
-  blaise.testing, async.wait, Classes, SysUtils, async.thread;
+  blaise.testing, async.wait, Classes, SysUtils, async.thread, async.fibers;
 
 type
   TThreadTests = class(TTestCase)
@@ -34,6 +38,16 @@ type
     procedure TestFacade_SameOsThreadAcrossAWait;
     procedure TestFacade_FreeOnTerminate_DestroysOnItsOwn;
     procedure TestFacade_Terminate_OnlySetsTheFlag;
+    procedure TestCancelOnTerminate_DefaultsToFalse;
+    procedure TestCancelOnTerminate_SetAfterStart_Raises;
+    procedure TestCancelOnTerminate_DefaultMode_EventWaitSeesOnlyTheFlag;
+    procedure TestCancelOnTerminate_EventWait_RaisesOnce;
+    procedure TestCancelOnTerminate_TerminateBeforeFirstWait_Delivers;
+    procedure TestCancelOnTerminate_UncaughtCancel_EndsTheThread;
+    procedure TestCancelOnTerminate_WaitQueueWait_RaisesOnce;
+    procedure TestCancelOnTerminate_FreeOnTerminate_DefaultMode;
+    procedure TestCancelOnTerminate_FreeOnTerminate_CancelMode;
+    procedure TestCancelOnTerminate_PollingOnlyForTheFacade;
   end;
 
   TEventTests = class(TTestCase)
@@ -117,6 +131,41 @@ type
     procedure Execute; override;
   end;
 
+  { Waits on GCancelEvent inside while not Terminated (the default-mode case). }
+  TFlagEventThread = class(TThread)
+  protected
+    procedure Execute; override;
+  end;
+
+  { Waits once on GCancelEvent, catches the cancellation, then makes a second
+    bounded wait while unwinding. }
+  TCancelEventThread = class(TThread)
+  protected
+    procedure Execute; override;
+  end;
+
+  { Waits once on GCancelEvent with no handler: an unhandled cancellation
+    ends the thread. }
+  TUncaughtEventThread = class(TThread)
+  protected
+    procedure Execute; override;
+  end;
+
+  { Records whether its thread's TEvent waits poll the cancel token. }
+  TProbeThread = class(TThread)
+  protected
+    procedure Execute; override;
+  end;
+
+  { FreeOnTerminate: waits on GCancelEvent inside while not Terminated;
+    counts its destruction. }
+  TFreeEventThread = class(TThread)
+  protected
+    procedure Execute; override;
+  public
+    destructor Destroy; override;
+  end;
+
 var
   GSeen: IThread;
   GTid1, GTid2: Int64;
@@ -129,6 +178,14 @@ var
   SelfFreeingDone: Boolean;
   LoopStarted: Boolean;
   LoopSawTerminated: Boolean;
+  GCancelEvent: TEvent;
+  GFlagWaits: Int;
+  GFlagRaised: Int;
+  GCancelRaised: Int;
+  GCancelSecondDone: Boolean;
+  GCancelSecondTimedOut: Boolean;
+  GFreeDestroyed: Boolean;
+  GProbeWatched: Boolean;
 
 function pthread_self: Int64; external name 'pthread_self';
 
@@ -209,6 +266,59 @@ begin
       break
   end;
   LoopSawTerminated := Self.Terminated
+end;
+
+procedure TFlagEventThread.Execute;
+begin
+  try
+    while not Self.Terminated do
+    begin
+      GCancelEvent.WaitFor(INFINITE);
+      GFlagWaits := GFlagWaits + 1
+    end
+  except
+    on E: EFiberCancelled do
+      GFlagRaised := GFlagRaised + 1
+  end
+end;
+
+procedure TCancelEventThread.Execute;
+begin
+  try
+    GCancelEvent.WaitFor(INFINITE)
+  except
+    on E: EFiberCancelled do
+      GCancelRaised := GCancelRaised + 1
+  end;
+  GCancelSecondTimedOut := GCancelEvent.WaitFor(20) = wrTimeout;
+  GCancelSecondDone := True
+end;
+
+procedure TUncaughtEventThread.Execute;
+begin
+  GCancelEvent.WaitFor(INFINITE)
+end;
+
+destructor TFreeEventThread.Destroy;
+begin
+  GFreeDestroyed := True;
+  inherited Destroy()
+end;
+
+procedure TFreeEventThread.Execute;
+begin
+  try
+    while not Self.Terminated do
+      GCancelEvent.WaitFor(INFINITE)
+  except
+    on E: EFiberCancelled do
+      GCancelRaised := GCancelRaised + 1
+  end
+end;
+
+procedure TProbeThread.Execute;
+begin
+  GProbeWatched := OsCancelWatched()
 end;
 
 procedure TSetterThread.Execute;
@@ -381,6 +491,255 @@ begin
   AssertTrue('finished', T.Finished);
   T := nil;
   GQ.Free()
+end;
+
+{ Waits up to AMs milliseconds for T to finish, without releasing anything;
+  returns whether it finished. }
+function PollFinished(T: TThread; AMs: Int): Boolean;
+var
+  I: Int;
+begin
+  I := 0;
+  while (not T.Finished) and (I < AMs) do
+  begin
+    Sleep(1);
+    I := I + 1
+  end;
+  Result := T.Finished
+end;
+
+{ Releases GCancelEvent (bounded) until T finishes, then joins it.  Tests call
+  this after they have read the outcome they expect, so a failed expectation
+  never leaves a thread blocked for the join in Destroy. }
+procedure SettleThread(T: TThread);
+var
+  I: Int;
+begin
+  I := 0;
+  while (not T.Finished) and (I < 2000) do
+  begin
+    GCancelEvent.SetEvent();
+    Sleep(1);
+    I := I + 1
+  end;
+  if T.Finished then
+    T.WaitFor()
+end;
+
+{ Starts a FreeOnTerminate thread, terminates it and drops the owner's
+  reference, then reports whether it had freed itself before any release. }
+function RunFreeOnTerminateOnce(ACancelMode: Boolean): Boolean;
+var
+  T: TFreeEventThread;
+  I: Int;
+begin
+  GFreeDestroyed := False;
+  T := TFreeEventThread.Create(True);
+  T.FreeOnTerminate := True;
+  T.CancelOnTerminate := ACancelMode;
+  T.Start();
+  Sleep(50);
+  T.Terminate();
+  T := nil;
+  Sleep(100);
+  Result := GFreeDestroyed;
+  I := 0;
+  while (not GFreeDestroyed) and (I < 2000) do
+  begin
+    GCancelEvent.SetEvent();
+    Sleep(1);
+    I := I + 1
+  end
+end;
+
+procedure TThreadTests.TestCancelOnTerminate_DefaultsToFalse;
+var
+  T: TIdleThread;
+begin
+  T := TIdleThread.Create(True);
+  AssertFalse('default', T.CancelOnTerminate)
+end;
+
+procedure TThreadTests.TestCancelOnTerminate_SetAfterStart_Raises;
+var
+  T: TIdleThread;
+  Raised: Boolean;
+begin
+  T := TIdleThread.Create(False);
+  Raised := False;
+  try
+    T.CancelOnTerminate := True
+  except
+    on E: Exception do
+      Raised := True
+  end;
+  AssertTrue('raised', Raised);
+  AssertFalse('unchanged', T.CancelOnTerminate)
+end;
+
+procedure TThreadTests.TestCancelOnTerminate_DefaultMode_EventWaitSeesOnlyTheFlag;
+var
+  T: TFlagEventThread;
+  Blocked: Boolean;
+begin
+  GCancelEvent := TEvent.Create(False, False);
+  GFlagWaits := 0;
+  GFlagRaised := 0;
+  T := TFlagEventThread.Create(False);
+  Sleep(50);
+  T.Terminate();
+  Sleep(100);
+  { read the outcome before releasing the wait }
+  Blocked := not T.Finished;
+  SettleThread(T);
+  AssertTrue('flag set', T.Terminated);
+  AssertTrue('the event wait was not interrupted', Blocked);
+  AssertTrue('the wait returned normally, once', GFlagWaits = 1);
+  AssertTrue('no cancellation raised', GFlagRaised = 0);
+  AssertTrue('finished', T.Finished);
+  T := nil
+end;
+
+procedure TThreadTests.TestCancelOnTerminate_EventWait_RaisesOnce;
+var
+  T: TCancelEventThread;
+  EndedBeforeRelease: Boolean;
+begin
+  GCancelEvent := TEvent.Create(False, False);
+  GCancelRaised := 0;
+  GCancelSecondDone := False;
+  GCancelSecondTimedOut := False;
+  T := TCancelEventThread.Create(True);
+  T.CancelOnTerminate := True;
+  T.Start();
+  Sleep(50);
+  T.Terminate();
+  EndedBeforeRelease := PollFinished(T, 1000);
+  SettleThread(T);
+  AssertTrue('the cancelled wait ended the thread, no release needed', EndedBeforeRelease);
+  AssertTrue('terminated stays set', T.Terminated);
+  AssertTrue('raised exactly once', GCancelRaised = 1);
+  AssertTrue('a later wait completed', GCancelSecondDone);
+  AssertTrue('a later wait blocks normally (times out)', GCancelSecondTimedOut);
+  T := nil
+end;
+
+procedure TThreadTests.TestCancelOnTerminate_TerminateBeforeFirstWait_Delivers;
+var
+  T: TCancelEventThread;
+  EndedBeforeRelease: Boolean;
+begin
+  GCancelEvent := TEvent.Create(False, False);
+  GCancelRaised := 0;
+  GCancelSecondDone := False;
+  GCancelSecondTimedOut := False;
+  T := TCancelEventThread.Create(True);
+  T.CancelOnTerminate := True;
+  T.Terminate();
+  T.Start();
+  EndedBeforeRelease := PollFinished(T, 1000);
+  SettleThread(T);
+  AssertTrue('delivered at the first wait, no release needed', EndedBeforeRelease);
+  AssertTrue('raised exactly once', GCancelRaised = 1);
+  AssertTrue('a later wait blocks normally (times out)', GCancelSecondTimedOut);
+  T := nil
+end;
+
+procedure TThreadTests.TestCancelOnTerminate_UncaughtCancel_EndsTheThread;
+var
+  T: TUncaughtEventThread;
+  EndedBeforeRelease: Boolean;
+begin
+  GCancelEvent := TEvent.Create(False, False);
+  T := TUncaughtEventThread.Create(True);
+  T.CancelOnTerminate := True;
+  T.Start();
+  Sleep(50);
+  T.Terminate();
+  EndedBeforeRelease := PollFinished(T, 1000);
+  SettleThread(T);
+  AssertTrue('an unhandled cancellation ends the thread', EndedBeforeRelease);
+  AssertTrue('finished', T.Finished);
+  T := nil
+end;
+
+procedure TThreadTests.TestCancelOnTerminate_WaitQueueWait_RaisesOnce;
+var
+  T: TQueueWaitThread;
+  EndedBeforeRelease: Boolean;
+  I: Int;
+begin
+  GQ := TWaitQueue.Create();
+  GWaitEnded := False;
+  GWaitRaised := False;
+  T := TQueueWaitThread.Create(True);
+  T.CancelOnTerminate := True;
+  T.Start();
+  Sleep(50);
+  T.Terminate();
+  EndedBeforeRelease := PollFinished(T, 1000);
+  I := 0;
+  while (not T.Finished) and (I < 2000) do
+  begin
+    GQ.WakeAll();
+    Sleep(1);
+    I := I + 1
+  end;
+  if T.Finished then
+    T.WaitFor();
+  AssertTrue('the queue wait ended without a release', EndedBeforeRelease);
+  AssertTrue('the wait ended', GWaitEnded);
+  AssertTrue('the wait raised the cancellation', GWaitRaised);
+  T := nil;
+  GQ.Free()
+end;
+
+procedure TThreadTests.TestCancelOnTerminate_PollingOnlyForTheFacade;
+var
+  Facade: TProbeThread;
+  Plain: TProbeThread;
+begin
+  { a root context has a token, but its TEvent waits keep the unchanged park }
+  CurrentThread();
+  AssertFalse('root context does not poll', OsCancelWatched());
+  { a facade without CancelOnTerminate has no token, so it does not poll }
+  GProbeWatched := True;
+  Plain := TProbeThread.Create(True);
+  Plain.Start();
+  Plain.WaitFor();
+  AssertFalse('default facade does not poll', GProbeWatched);
+  { a facade with CancelOnTerminate polls }
+  GProbeWatched := False;
+  Facade := TProbeThread.Create(True);
+  Facade.CancelOnTerminate := True;
+  Facade.Start();
+  Facade.WaitFor();
+  AssertTrue('CancelOnTerminate facade polls', GProbeWatched);
+  Plain := nil;
+  Facade := nil
+end;
+
+procedure TThreadTests.TestCancelOnTerminate_FreeOnTerminate_DefaultMode;
+var
+  Early: Boolean;
+begin
+  GCancelEvent := TEvent.Create(False, False);
+  GCancelRaised := 0;
+  Early := RunFreeOnTerminateOnce(False);
+  AssertFalse('the wait was not interrupted by Terminate', Early);
+  AssertTrue('freed itself once released', GFreeDestroyed);
+  AssertTrue('no cancellation raised', GCancelRaised = 0)
+end;
+
+procedure TThreadTests.TestCancelOnTerminate_FreeOnTerminate_CancelMode;
+var
+  Early: Boolean;
+begin
+  GCancelEvent := TEvent.Create(False, False);
+  GCancelRaised := 0;
+  Early := RunFreeOnTerminateOnce(True);
+  AssertTrue('freed itself after the cancellation, no release needed', Early);
+  AssertTrue('raised exactly once', GCancelRaised = 1)
 end;
 
 procedure TEventTests.TestAutoReset_InitiallySet_SignalsOnce;

@@ -39,8 +39,13 @@ unit async.fibers;
 // drives the default pool and keeps its rules.  Still process-wide: the
 // per-thread current worker and single-runner flag ([NativeTLS], they describe
 // the OS thread), the reactor and its single-poller flag, the leak-tracker
-// suspension count (shared by every active pool) and, in later cards, the
-// fibre table.
+// suspension count (shared by every active pool) and the fibre table and
+// per-thread table (runtime.fibretable; docs/runtime-abi.adoc): one of each for
+// all pools.  This unit feeds them: SchedFiberEntry, FiberSleep and
+// FiberParkCurrent set TFiber.ParkAs (the state the next switch publishes),
+// SpawnFiber records the task's entry, FiberCancel mirrors Cancelled into the
+// entry's cancel-pending flag (cleared when CancelDelivered is set), and a
+// multicore worker marks its thread as a pool worker.
 //
 // NATIVE BACKEND ONLY: this unit uses async.fibers.context, whose
 // context-switch leaf is inline asm; the QBE backend rejects it with a clear
@@ -55,7 +60,7 @@ interface
 
 uses
   SysUtils, generics.collections, async.fibers.context,
-  async.deque;
+  async.deque, runtime.fibretable;
 
 type
   TSchedPool = class;     { forward: workers and tasks point back to their pool }
@@ -98,7 +103,7 @@ type
     Deadline: Int64;         { absolute CLOCK_MONOTONIC ns, when fsSleeping }
     HeapIndex: Int32;      { slot in the timer heap; -1 when not queued }
     Cancelled: Boolean;      { FiberCancel was called; stays True (for polling) }
-    CancelDelivered: Boolean; { EFiberCancelled was already raised once }
+    FCancelDelivered: Boolean; { backs CancelDelivered }
     NoCancelDepth: Int32;    { > 0 inside NonCancellable (nested blocks count) }
     FailMessage: string;     { set by the root frame on fsFailed/fsCancelled }
     { Park handshake word (async.sync park/resume): PK_RUNNING/PK_PARKING/
@@ -112,7 +117,20 @@ type
       retaining back-pointer would form a cycle.  A handle must not be resumed
       or cancelled after its pool has been freed. }
     [Unretained] Pool: TSchedPool;
+    { The task's entry in the published fibre table (runtime.fibretable) and
+      the id it had when it was spawned; nil / 0 when the table was full.  The
+      entry array is never freed and an id is never reused, so these stay safe
+      to use from any thread after the fibre is gone (FiberEntryFlag checks the
+      id).  FiberCancel sets the entry's cancel-pending flag through them. }
+    TabEntry: PFibreEntry;
+    TabId: UInt64;
     constructor Create;
+    procedure SetCancelDelivered(AValue: Boolean);
+    { EFiberCancelled was already raised once.  Setting it also clears the
+      entry's cancel-pending flag (cancellation was requested and is now
+      delivered); every writer, including async.wait's, goes through here. }
+    property CancelDelivered: Boolean read FCancelDelivered
+      write SetCancelDelivered;
   end;
 
   { Intrusive FIFO run queue: the single worker pushes woken/spawned tasks at
@@ -505,8 +523,17 @@ begin
   Self.State := fsReady;
   Self.ParkState := 0;
   Self.Cancelled := False;
-  Self.CancelDelivered := False;
+  Self.FCancelDelivered := False;
   Self.NoCancelDepth := 0;
+  Self.TabEntry := nil;
+  Self.TabId := 0;
+end;
+
+procedure TFiberTask.SetCancelDelivered(AValue: Boolean);
+begin
+  Self.FCancelDelivered := AValue;
+  if AValue then
+    FiberEntryFlag(Self.TabEntry, Self.TabId, FFLAG_CANCEL_PENDING, False);
 end;
 
 { ---------------------------------------------------------------------------
@@ -859,6 +886,13 @@ begin
   except
   end;
   T.NoCancelDepth := T.NoCancelDepth - 1;
+  { The outcome the fibre table shows once this fibre's final switch happens. }
+  case Outcome of
+    fsFailed:    T.Fib^.ParkAs := FST_FAILED;
+    fsCancelled: T.Fib^.ParkAs := FST_CANCELLED;
+  else
+    T.Fib^.ParkAs := FST_DONE;
+  end;
   T.State := Outcome;
 end;
 
@@ -883,6 +917,9 @@ begin
   T.Fib := FiberSpawn(@SchedFiberEntry, nil, AStackSize);
   if T.Fib = nil then
     raise Exception.Create('SpawnFiber: cannot map a fiber stack');
+  T.TabEntry := T.Fib^.TabEntry;
+  if T.TabEntry <> nil then
+    T.TabId := T.TabEntry^.Id;
 
   if Self.Multicore then
   begin
@@ -1122,6 +1159,7 @@ begin
   end;
 
   T.State := fsBlocked;
+  T.Fib^.ParkAs := FST_BLOCKED;
   FiberSwitch(T.Fib, W.SchedFib);
   { Resumed on some worker: reset for the next park. }
   T.ParkState := PK_RUNNING;
@@ -1231,6 +1269,7 @@ begin
   T.Deadline := MonotonicNowNs() + AMillis * Int64(1000000);
   T.State := fsSleeping;
   W.Timers.Push(T);
+  T.Fib^.ParkAs := FST_SLEEPING;
   FiberSwitch(T.Fib, W.SchedFib);
   ObserveCancel(T);
 end;
@@ -1248,6 +1287,9 @@ begin
   if ATask.Cancelled then
     Exit;
   ATask.Cancelled := True;
+  { Mirror into the fibre table: cancellation requested, not yet delivered
+    (cleared by CancelDelivered's setter). }
+  FiberEntryFlag(ATask.TabEntry, ATask.TabId, FFLAG_CANCEL_PENDING, True);
 
   { Inside NonCancellable the request stays pending: do not wake the fiber (it
     is parked in an uninterruptible wait); the first wait after the block
@@ -1604,7 +1646,11 @@ begin
     a persistent peer re-enters this loop for every batch and must keep the same
     SchedFib (recreating it each batch would leak main-fiber contexts). }
   if AW.SchedFib = nil then
+  begin
     AW.SchedFib := FiberCreateMain();
+    { The thread table shows this thread as a shared-pool worker. }
+    FibreThreadMarkPoolWorker();
+  end;
   LastCancelGen := 0;
   while _AtomicAddInt32(@P.StopFlag, 0) = 0 do
   begin
