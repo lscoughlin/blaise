@@ -36,7 +36,16 @@
 # the image's default `freebsd` user (passwordless doas/sudo is not set up;
 # nothing here needs root).
 #
-# Environment: FREEBSD_RELEASE (default 14.3), BLAISE_FREEBSD_VM_DIR,
+# Docker backend (BLAISE_FREEBSD_BACKEND=docker, for a Linux host with Docker
+# and /dev/kvm, e.g. liam-rzbox): QEMU runs inside the container `blaise-freebsd`
+# (image blaise-qemu, built from scripts/docker-guests/freebsd/Dockerfile), with
+# KVM and the guest's ssh port published on 127.0.0.1:$PORT.  Nothing is
+# installed on the host and no QEMU runs outside a container.  The commands
+# are the same; run the script on that host.  The default backend (host QEMU,
+# TCG) is unchanged.
+#
+# Environment: BLAISE_FREEBSD_BACKEND (qemu, the default, or docker),
+#              FREEBSD_RELEASE (default 14.3), BLAISE_FREEBSD_VM_DIR,
 #              BLAISE_FREEBSD_SSH_PORT (host port forwarded to guest 22,
 #              default 2223), BLAISE_FREEBSD_CPUS (default 4),
 #              BLAISE_FREEBSD_MEM (MiB, default 4096).
@@ -47,6 +56,9 @@ cd "$ROOT"
 REL=${FREEBSD_RELEASE:-14.3}
 DIR=${BLAISE_FREEBSD_VM_DIR:-$HOME/.cache/blaise-freebsd-vm}
 PORT=${BLAISE_FREEBSD_SSH_PORT:-2223}
+BACKEND=${BLAISE_FREEBSD_BACKEND:-qemu}
+CNAME=${BLAISE_FREEBSD_CONTAINER:-blaise-freebsd}
+QIMAGE=${BLAISE_FREEBSD_QEMU_IMAGE:-blaise-qemu}
 CPUS=${BLAISE_FREEBSD_CPUS:-4}
 MEM=${BLAISE_FREEBSD_MEM:-4096}
 SRC=compiler/src/main/pascal
@@ -70,14 +82,25 @@ MIRRORS=(
 )
 
 die() { echo "$*" >&2; exit 1; }
-command -v qemu-system-x86_64 >/dev/null || die "qemu-system-x86_64 not found: brew install qemu"
+if [ "$BACKEND" = docker ]; then
+  command -v docker >/dev/null || die "docker not found"
+else
+  command -v qemu-system-x86_64 >/dev/null || die "qemu-system-x86_64 not found: brew install qemu"
+fi
 
 SSH_OPTS=(-i "$KEY" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
           -o LogLevel=ERROR -o ConnectTimeout=10 -o ServerAliveInterval=30)
 vm_ssh() { ssh "${SSH_OPTS[@]}" -p "$PORT" "$GUEST_USER@localhost" "$@"; }
 vm_scp() { scp -q "${SSH_OPTS[@]}" -P "$PORT" "$@"; }
 
-running() { [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; }
+if [ "$BACKEND" = docker ]; then
+  running() { [ "$(docker inspect -f '{{.State.Running}}' "$CNAME" 2>/dev/null)" = true ]; }
+  # qemu tools run in a throwaway container with $DIR mounted at the same path
+  qemu_img() { docker run --rm -v "$DIR:$DIR" "$QIMAGE" qemu-img "$@"; }
+else
+  running() { [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; }
+  qemu_img() { qemu-img "$@"; }
+fi
 ssh_up() { vm_ssh -o ConnectTimeout=5 -o BatchMode=yes true >/dev/null 2>&1; }
 
 # wait_ssh <timeout-seconds>: poll until ssh answers; report the boot time
@@ -111,23 +134,48 @@ make_seed() {
 }
 
 start_vm() {
-  if running; then echo "already running (pid $(cat "$PIDFILE"))"; return; fi
+  if running; then echo "already running"; return; fi
   [ -f "$DISK" ] || die "no VM disk: run scripts/freebsd-vm.sh setup"
   rm -f "$MONITOR"
   : > "$CONSOLE"
-  echo ">> booting FreeBSD $REL ($CPUS cpus, ${MEM}M, TCG) -- ssh localhost:$PORT"
-  qemu-system-x86_64 \
-    -machine q35 -accel tcg,thread=multi -cpu max -smp "$CPUS" -m "$MEM" \
-    -drive file="$DISK",if=virtio,format=qcow2 \
-    -drive file="$SEED",media=cdrom,readonly=on \
-    -netdev user,id=net0,hostfwd=tcp:127.0.0.1:"$PORT"-:22 \
-    -device virtio-net-pci,netdev=net0 \
-    -display none -serial file:"$CONSOLE" \
-    -monitor unix:"$MONITOR",server,nowait \
-    -pidfile "$PIDFILE" -daemonize
+  local accel=tcg,thread=multi cpu=max
+  if [ "$BACKEND" = docker ]; then
+    [ -e /dev/kvm ] && { accel=kvm; cpu=host; }
+  elif [ "$(uname -s)" = Linux ] && [ -w /dev/kvm ]; then
+    accel=kvm; cpu=host
+  fi
+  echo ">> booting FreeBSD $REL ($CPUS cpus, ${MEM}M, $accel) -- ssh localhost:$PORT"
+  local qargs=(
+    -machine q35 -accel "$accel" -cpu "$cpu" -smp "$CPUS" -m "$MEM"
+    -drive file="$DISK",if=virtio,format=qcow2
+    -drive file="$SEED",media=cdrom,readonly=on
+    -device virtio-net-pci,netdev=net0
+    -display none -serial file:"$CONSOLE"
+    -monitor unix:"$MONITOR",server,nowait)
+  if [ "$BACKEND" = docker ]; then
+    docker rm -f "$CNAME" >/dev/null 2>&1 || true
+    local dev=(); [ -e /dev/kvm ] && dev=(--device /dev/kvm)
+    docker run -d --name "$CNAME" "${dev[@]}" -v "$DIR:$DIR" \
+      -p 127.0.0.1:"$PORT":"$PORT" "$QIMAGE" qemu-system-x86_64 "${qargs[@]}" \
+      -netdev user,id=net0,hostfwd=tcp::"$PORT"-:22 >/dev/null
+  else
+    qemu-system-x86_64 "${qargs[@]}" \
+      -netdev user,id=net0,hostfwd=tcp:127.0.0.1:"$PORT"-:22 \
+      -pidfile "$PIDFILE" -daemonize
+  fi
 }
 
 stop_vm() {
+  if [ "$BACKEND" = docker ]; then
+    running || { echo "not running"; return; }
+    echo ">> powering off"
+    docker exec "$CNAME" sh -c "printf 'system_powerdown\\n' | nc -U '$MONITOR' -N" >/dev/null 2>&1 || true
+    for _ in $(seq 1 60); do running || break; sleep 2; done
+    if running; then echo ">> still up after 120s, killing"; fi
+    docker rm -f "$CNAME" >/dev/null 2>&1 || true
+    rm -f "$MONITOR"
+    return
+  fi
   running || { echo "not running"; rm -f "$PIDFILE"; return; }
   local pid; pid=$(cat "$PIDFILE")
   echo ">> powering off"
@@ -172,7 +220,7 @@ xbuild() {
 cmd=${1:-}; shift || true
 case "$cmd" in
   setup)
-    command -v qemu-img >/dev/null || die "qemu-img not found: brew install qemu"
+    [ "$BACKEND" = docker ] || command -v qemu-img >/dev/null || die "qemu-img not found: brew install qemu"
     mkdir -p "$DIR"
     if [ ! -f "$BASE" ]; then
       for m in "${MIRRORS[@]}"; do
@@ -193,7 +241,7 @@ case "$cmd" in
     make_seed
     if [ ! -f "$DISK" ]; then
       echo ">> creating overlay disk (20G; growfs expands the root fs on first boot)"
-      qemu-img create -q -f qcow2 -F qcow2 -b "$BASE" "$DISK" 20G
+      qemu_img create -q -f qcow2 -F qcow2 -b "$BASE" "$DISK" 20G
     fi
     t0=$SECONDS
     start_vm
@@ -213,7 +261,7 @@ case "$cmd" in
     ;;
   status)
     if running; then
-      echo "running (pid $(cat "$PIDFILE"))"
+      echo "running"
       if ssh_up; then vm_ssh "uname -sr; uptime"; else echo "ssh not answering (yet) on localhost:$PORT"; fi
     else
       echo "not running"; exit 1
