@@ -236,8 +236,10 @@ begin
     'begin' + #10 +
     '  Q := @TV' + #10 +
     'end.');
-  AssertTrue('@threadvar computes the thread pointer base (%fs:0)',
-    Pos('movq %fs:0', Asm_) >= 0);
+  { an application threadvar is fibre-local: the base is the active context's
+    SlotPointer; the [NativeTLS] form (%fs:0) is pinned in cp.test.fibrelocal }
+  AssertTrue('@threadvar computes the slot base from the active context',
+    Pos('movq %fs:g_active_ctx@tpoff, %r11', Asm_) >= 0);
   AssertTrue('@threadvar offsets via TV@tpoff',
     Pos('TV@tpoff(', Asm_) >= 0);
   AssertTrue('@threadvar must NOT take the static address',
@@ -276,7 +278,7 @@ const
 begin
   AssertEquals('the field store goes through the thread-local address', '',
     AsmMissing(Src,
-      #9'leaq TVR@tpoff(%rcx), %rcx'#10#9'popq %rax'#10#9'movl %eax, 0(%rcx)',
+      #9'leaq TVR@tpoff(%r11), %rcx'#10#9'popq %rax'#10#9'movl %eax, 0(%rcx)',
       #9'mov x9, x0'#10#9'ldr x0, [sp], #16'#10#9'str w0, [x9, #0]'));
 end;
 
@@ -320,9 +322,9 @@ begin
   AssertTrue('Free nils a class threadvar', Pos(' C(%rip)', Asm_) < 0);
   AssertTrue('an sret result into a record threadvar',
     Pos(' R(%rip)', Asm_) < 0);
-  AssertTrue('the dyn array is stored back through TLS',
-    Pos(#9'movq %rax, %fs:A@tpoff', Asm_) >= 0);
-  AssertTrue('Free clears the TLS slot', Pos(#9'movq $0, %fs:C@tpoff', Asm_) >= 0);
+  AssertTrue('the dyn array is stored back through the slot',
+    Pos(#9'movq %rax, A@tpoff(%r11)', Asm_) >= 0);
+  AssertTrue('Free clears the slot', Pos(#9'movq $0, C@tpoff(%r11)', Asm_) >= 0);
 end;
 
 procedure TThreadVarTests.TestCodegenX86_ThreadVarAddress_NeverLeaqThroughSegment;
@@ -423,7 +425,8 @@ const
 begin
   AssertEquals('Put arms S right after spilling its arguments', '',
     AsmMissing(Src,
-      #9'movl %esi, -16(%rbp)'#10#9'leaq _tvn_S(%rip), %rdi'#10#9'callq _ThreadVarArm',
+      { x86-64: the fibre-local node attaches the thread's context first }
+      #9'movl %esi, -16(%rbp)'#10#9'movq %fs:g_active_ctx@tpoff, %r11',
       #9'stur x1, [x29, #-16]'#10#9'adrp x0, _tvn_S@PAGE'#10 +
         #9'add x0, x0, _tvn_S@PAGEOFF'#10#9'bl __ThreadVarArm'));
 end;
@@ -453,8 +456,10 @@ const
     end.
     ''';
   Node = '_tvn_S:'#10#9'.quad 0'#10#9'.quad _tvf_S'#10#9'.quad 0';
+  { x86-64: the node of a fibre-local threadvar has Registered = 2 }
+  NodeX86 = '_tvn_S:'#10#9'.quad 0'#10#9'.quad _tvf_S'#10#9'.quad 2';
 begin
-  AssertEquals('node: Next, Fini, Registered', '', AsmMissing(Src, Node, Node));
+  AssertEquals('node: Next, Fini, Registered', '', AsmMissing(Src, NodeX86, Node));
   AssertEquals('finaliser nils the slot, then releases the old value', '',
     AsmMissing(Src,
       #9'movq (%rbx), %rdi'#10#9'movq $0, (%rbx)'#10#9'callq _StringRelease',

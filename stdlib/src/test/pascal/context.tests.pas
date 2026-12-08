@@ -267,7 +267,10 @@ end;
 {$IFDEF LINUX}
 {$IFNDEF CPUARM64}
 threadvar
-  GTvProbe: Int64 = 424242;
+  { [NativeTLS]: the test reads the variable's linker offset from the thread
+    pointer, which only a native threadvar's address gives (a fibre-local one
+    addresses through the active context since card A3). }
+  [NativeTLS] GTvProbe: Int64 = 424242;
 
 function ThreadPointer: Pointer; assembler; nostackframe;
 asm

@@ -19,7 +19,7 @@ unit Thread.Tests;
 interface
 
 uses
-  blaise.testing, Classes, SysUtils;
+  blaise.testing, async.wait, Classes, SysUtils, async.thread;
 
 type
   TThreadTests = class(TTestCase)
@@ -30,6 +30,10 @@ type
     procedure TestFreeOnTerminate_SetInSubclassConstructor_Accepted;
     procedure TestWaitFor_FromTheThreadItself_Raises;
     procedure TestRelease_AfterExecuteBegan_TerminatesAndJoins;
+    procedure TestFacade_ReportsItselfThroughCurrentThread;
+    procedure TestFacade_SameOsThreadAcrossAWait;
+    procedure TestFacade_FreeOnTerminate_DestroysOnItsOwn;
+    procedure TestFacade_Terminate_OnlySetsTheFlag;
   end;
 
   TEventTests = class(TTestCase)
@@ -89,12 +93,77 @@ type
     Outcome: TWaitResult;
   end;
 
+  { Records CurrentThread() as seen inside Execute. }
+  TSelfIdThread = class(TThread)
+  protected
+    procedure Execute; override;
+  end;
+
+  { Records the OS thread id before and after a timed wait. }
+  TOsIdThread = class(TThread)
+  protected
+    procedure Execute; override;
+  end;
+
+  { Counts its destruction. }
+  TCountedThread = class(TThread)
+  public
+    destructor Destroy; override;
+  end;
+
+  { Waits on GQ without a limit and records how the wait ended. }
+  TQueueWaitThread = class(TThread)
+  protected
+    procedure Execute; override;
+  end;
+
 var
+  GSeen: IThread;
+  GTid1, GTid2: Int64;
+  GDestroyed: Boolean;
+  GQ: TWaitQueue;
+  GWaitEnded: Boolean;
+  GWaitRaised: Boolean;
   GEvent: TEvent;
   SetterRan: Boolean;
   SelfFreeingDone: Boolean;
   LoopStarted: Boolean;
   LoopSawTerminated: Boolean;
+
+function pthread_self: Int64; external name 'pthread_self';
+
+procedure TSelfIdThread.Execute;
+begin
+  GSeen := CurrentThread()
+end;
+
+procedure TOsIdThread.Execute;
+var
+  Q: TWaitQueue;
+begin
+  GTid1 := pthread_self();
+  Q := TWaitQueue.Create();
+  Q.Wait(30);
+  Q.Free();
+  GTid2 := pthread_self()
+end;
+
+destructor TCountedThread.Destroy;
+begin
+  GDestroyed := True;
+  inherited Destroy()
+end;
+
+procedure TQueueWaitThread.Execute;
+begin
+  try
+    GQ.Wait(-1)
+  except
+    on E: Exception do
+      GWaitRaised := True
+  end;
+  GWaitEnded := True
+end;
 
 procedure TIdleThread.Execute;
 begin
@@ -229,6 +298,89 @@ begin
     so its result is visible once the assignment returns }
   T := nil;
   AssertTrue('terminated and joined', LoopSawTerminated)
+end;
+
+procedure TThreadTests.TestFacade_ReportsItselfThroughCurrentThread;
+var
+  T: TSelfIdThread;
+  AsHandle: IThread;
+begin
+  GSeen := nil;
+  T := TSelfIdThread.Create(True);
+  AsHandle := T;
+  AssertFalse('not started', AsHandle.Finished);
+  AsHandle.Start();
+  AsHandle.WaitFor();
+  AssertTrue('finished through the handle', AsHandle.Finished);
+  AssertTrue('Execute saw a handle', GSeen <> nil);
+  AssertTrue('CurrentThread() is the TThread''s IThread', GSeen = AsHandle);
+  AssertFalse('not the calling thread''s handle', CurrentThread() = AsHandle);
+  GSeen := nil;
+  AsHandle := nil
+end;
+
+procedure TThreadTests.TestFacade_SameOsThreadAcrossAWait;
+var
+  T: TOsIdThread;
+begin
+  GTid1 := 0;
+  GTid2 := 0;
+  T := TOsIdThread.Create(False);
+  T.WaitFor();
+  AssertTrue('Execute ran', GTid1 <> 0);
+  AssertTrue('same OS thread at the end', GTid1 = GTid2);
+  AssertTrue('its own OS thread', GTid1 <> pthread_self())
+end;
+
+procedure TThreadTests.TestFacade_FreeOnTerminate_DestroysOnItsOwn;
+var
+  T: TCountedThread;
+  I: Int;
+begin
+  GDestroyed := False;
+  T := TCountedThread.Create(True);
+  T.FreeOnTerminate := True;
+  T.Start();
+  T := nil;
+  I := 0;
+  while (not GDestroyed) and (I < 200) do
+  begin
+    Sleep(10);
+    I := I + 1
+  end;
+  AssertTrue('destroyed by the thread itself', GDestroyed)
+end;
+
+procedure TThreadTests.TestFacade_Terminate_OnlySetsTheFlag;
+var
+  T: TQueueWaitThread;
+  I: Int;
+begin
+  GQ := TWaitQueue.Create();
+  GWaitEnded := False;
+  GWaitRaised := False;
+  T := TQueueWaitThread.Create(False);
+  { let the thread reach its wait, then terminate it }
+  Sleep(50);
+  T.Terminate();
+  AssertTrue('flag set', T.Terminated);
+  Sleep(100);
+  AssertFalse('the wait was not interrupted', GWaitEnded);
+  AssertFalse('not finished', T.Finished);
+  { release the wait by hand; the thread then ends without an exception }
+  I := 0;
+  while (not GWaitEnded) and (I < 2000) do
+  begin
+    GQ.WakeAll();
+    Sleep(1);
+    I := I + 1
+  end;
+  T.WaitFor();
+  AssertTrue('wait ended normally', GWaitEnded);
+  AssertFalse('no cancellation raised', GWaitRaised);
+  AssertTrue('finished', T.Finished);
+  T := nil;
+  GQ.Free()
 end;
 
 procedure TEventTests.TestAutoReset_InitiallySet_SignalsOnce;

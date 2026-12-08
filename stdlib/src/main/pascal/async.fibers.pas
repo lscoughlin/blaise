@@ -309,6 +309,16 @@ procedure FiberSleep(AMillis: Int64);
   suspends again simply runs to completion.  Cancelling a finished fiber is a no-op. }
 procedure FiberCancel(ATask: TFiberTask);
 
+{ Request a SECOND delivery of an already-cancelled fibre's EFiberCancelled.
+  For TTaskGroup's follow-up cancel: a child that swallowed the first
+  EFiberCancelled and waits again is stopped only if the group asks again.
+  Clears CancelDelivered so the next suspension point raises once more, then
+  wakes the fibre the way FiberCancel does.  Does nothing unless the fibre is
+  Cancelled, not yet finished, its delivery has already happened, and it is
+  not inside NonCancellable (a pending cancellation there is delivered at the
+  first wait after the block, as usual). }
+procedure FiberCancelAgain(ATask: TFiberTask);
+
 type
   TNonCancellableProc = reference to procedure;
 
@@ -1320,6 +1330,53 @@ begin
     Exit;
   { Wake a parked fiber immediately: pull it out of the timer heap and
     requeue it; its FiberSleep raises EFiberCancelled on resume. }
+  if ATask.State = fsSleeping then
+  begin
+    W.Timers.Remove(ATask);
+    ATask.State := fsReady;
+    W.RunQ.Push(ATask);
+  end;
+end;
+
+procedure FiberCancelAgain(ATask: TFiberTask);
+var
+  W: TWorker;
+  P: TSchedPool;
+begin
+  if ATask = nil then
+    Exit;
+  if (ATask.State = fsDone) or (ATask.State = fsFailed) or
+     (ATask.State = fsCancelled) then
+    Exit;
+  if not ATask.Cancelled then
+    Exit;                     { never cancelled: FiberCancel is the first delivery }
+  if ATask.NoCancelDepth > 0 then
+    Exit;                     { stays pending; delivered at the first wait after the block }
+  if not ATask.CancelDelivered then
+    Exit;                     { not delivered yet: the pending one is still to come }
+
+  { Publish the re-arm before any wake, as FiberCancel publishes Cancelled. }
+  ATask.CancelDelivered := False;
+
+  { Same wake routes as FiberCancel: a fibre parked on a sync primitive is
+    resumed; a sleeper is pulled from its owning worker's timer heap. }
+  if ATask.State = fsBlocked then
+  begin
+    FiberResume(ATask);
+    if not ATask.Pool.Multicore then
+      Exit;
+  end;
+
+  P := ATask.Pool;
+  if P.Multicore then
+  begin
+    McRequestCancelWake(P);
+    Exit;
+  end;
+
+  W := P.SingleWorker;
+  if W = nil then
+    Exit;
   if ATask.State = fsSleeping then
   begin
     W.Timers.Remove(ATask);

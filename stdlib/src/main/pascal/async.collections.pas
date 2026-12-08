@@ -9,23 +9,42 @@
 { IBlockingQueue<T> (with TBlockingQueue<T>) and IConcurrentDictionary<K,V>
   (with TConcurrentDictionary<K,V>).
 
-  OWNERS: card C8 fills the queue, card C9 the dictionary (C9 starts after C8
-  merges: one file).  FROZEN by card P0-3 (docs/concurrency-api.adoc).  Until
-  then every method raises ENotImplemented.
+  OWNERS: card C8 fills the queue (implemented here), card C9 the dictionary
+  (C9 starts after C8 merges: one file).  The declarations are FROZEN by card
+  P0-3 (docs/concurrency-api.adoc).  Until C9 merges every dictionary method
+  still raises ENotImplemented.
+
+  TBlockingQueue<T> is lock-based on one TMutex (the state lock, held only for
+  O(1) sections that never wait) and waits through two TWaitQueues, one of
+  takers and one of putters (async.wait).  A waiter registers under the state
+  lock, releases it, and then waits, so a state change that happens after the
+  check cannot be lost.  Each state change wakes one waiter of the side it
+  helps (Put wakes a taker, Take wakes a putter) and Close wakes both sides;
+  every woken waiter re-checks the state under the lock, so a wakeup that a
+  barging caller has already used is harmless.  A cancelled waiter leaves its
+  queue; a wakeup it had consumed is passed on.
+
+  Visibility: a taker sees a producer's writes made before Put, because the
+  producer releases the TMutex after enqueueing and the taker acquires it
+  before dequeueing.
+
+  Timed forms: PutWithin and TakeWithin take a millisecond budget; a negative
+  budget is treated as zero (poll once).  TryPut and TryTake never wait for
+  room or an item; they take the state lock, which is only ever held briefly.
 
   The timed forms have their own names (PutWithin, TakeWithin): the compiler
   picked the wrong overload for same-named methods of a generic interface
   that differ in return type (observed with the P0-3 compiler).
 
-  Both are lock-based on the shared TMutex.  See the API document for the
-  full contract of each operation. }
+  See the API document for the full contract of each operation. }
 
 unit async.collections;
 
 interface
 
 uses
-  SysUtils, async.errors, generics.collections, generics.defaults;
+  SysUtils, async.errors, generics.collections, generics.defaults,
+  async.mutex, async.wait;
 
 type
   IBlockingQueue<T> = interface
@@ -51,8 +70,22 @@ type
   end;
 
   TBlockingQueue<T> = class(IBlockingQueue<T>)
+  private
+    FLock: TMutex;          { guards FItems and FClosed; never held across a wait }
+    FItems: TQueue<T>;
+    FCap: Int;
+    FClosed: Boolean;
+    FNotEmpty: TWaitQueue;  { takers parked for an item }
+    FNotFull: TWaitQueue;   { putters parked for room }
+  protected
+    { Add AItem, waiting up to ATimeoutMs (-1: no limit, 0: poll).  Returns
+      1 added, 0 no room in time, 2 closed. }
+    function Offer(const AItem: T; ATimeoutMs: Int64): Int;
+    { Remove an item into AItem, waiting up to ATimeoutMs (as Offer).
+      Returns 1 taken, 0 nothing in time, 2 closed and drained. }
+    function Poll(out AItem: T; ATimeoutMs: Int64): Int;
   public
-    { ACapacity > 0 is the bound. }
+    { ACapacity > 0 is the bound; zero or less raises EConcurrencyError. }
     constructor Create(ACapacity: Int32);
     destructor Destroy; override;
     procedure Put(const AItem: T);
@@ -102,65 +135,244 @@ type
 
 implementation
 
+uses
+  async.fibers;
+
 constructor TBlockingQueue<T>.Create(ACapacity: Int32);
 begin
+  if ACapacity <= 0 then
+    raise EConcurrencyError.Create(
+      'TBlockingQueue.Create: the capacity must be greater than zero');
   inherited Create();
+  Self.FLock := TMutex.Create();
+  Self.FItems := TQueue<T>.Create();
+  Self.FCap := ACapacity;
+  Self.FClosed := False;
+  Self.FNotEmpty := TWaitQueue.Create();
+  Self.FNotFull := TWaitQueue.Create();
 end;
 
 destructor TBlockingQueue<T>.Destroy;
 begin
+  Self.FNotFull.Free();
+  Self.FNotEmpty.Free();
+  Self.FItems.Free();
+  Self.FLock.Free();
   inherited Destroy();
+end;
+
+{ The loop: check the state under the lock; when there is no room, register
+  as a putter while still holding the lock, release it, then wait.  Registering
+  before releasing is what makes a take that follows the check unable to pass
+  unseen. }
+function TBlockingQueue<T>.Offer(const AItem: T; ATimeoutMs: Int64): Int;
+var
+  W: TWaiter;
+  Deadline, Rem: Int64;
+  Outcome: Int;
+begin
+  Result := 0;
+  Deadline := 0;
+  if ATimeoutMs > 0 then
+    Deadline := MonotonicNowNs() + ATimeoutMs * Int64(1000000);
+  while True do
+  begin
+    W := nil;
+    Outcome := 0;
+    Rem := 0;
+    try
+      Self.FLock.Lock();
+    except
+      on E: EFiberCancelled do
+      begin
+        { A wakeup this waiter may have consumed goes on to the next putter. }
+        Self.FNotFull.WakeOne();
+        raise;
+      end;
+    end;
+    try
+      if Self.FClosed then
+        Outcome := 2
+      else if Self.FItems.Count < Self.FCap then
+      begin
+        Self.FItems.Enqueue(AItem);
+        Self.FNotEmpty.WakeOne();
+        Outcome := 1;
+      end
+      else if ATimeoutMs = 0 then
+        Outcome := 0
+      else if ATimeoutMs < 0 then
+        W := Self.FNotFull.Enqueue()
+      else
+      begin
+        Rem := Deadline - MonotonicNowNs();
+        if Rem <= 0 then
+          Outcome := 0
+        else
+          W := Self.FNotFull.Enqueue();
+      end;
+    finally
+      Self.FLock.Unlock();
+    end;
+    if W = nil then
+      Exit(Outcome);
+    if ATimeoutMs < 0 then
+      W.Wait(-1)
+    else
+      W.Wait((Rem + Int64(999999)) div Int64(1000000));
+  end;
+end;
+
+{ As Offer, for takers.  Closed and drained is reported only when nothing is
+  left, so consumers drain the items accepted before Close. }
+function TBlockingQueue<T>.Poll(out AItem: T; ATimeoutMs: Int64): Int;
+var
+  W: TWaiter;
+  Deadline, Rem: Int64;
+  Outcome: Int;
+begin
+  Result := 0;
+  Deadline := 0;
+  if ATimeoutMs > 0 then
+    Deadline := MonotonicNowNs() + ATimeoutMs * Int64(1000000);
+  while True do
+  begin
+    W := nil;
+    Outcome := 0;
+    Rem := 0;
+    try
+      Self.FLock.Lock();
+    except
+      on E: EFiberCancelled do
+      begin
+        { A wakeup this waiter may have consumed goes on to the next taker. }
+        Self.FNotEmpty.WakeOne();
+        raise;
+      end;
+    end;
+    try
+      if Self.FItems.Count > 0 then
+      begin
+        AItem := Self.FItems.Dequeue();
+        Self.FNotFull.WakeOne();
+        Outcome := 1;
+      end
+      else if Self.FClosed then
+        Outcome := 2
+      else if ATimeoutMs = 0 then
+        Outcome := 0
+      else if ATimeoutMs < 0 then
+        W := Self.FNotEmpty.Enqueue()
+      else
+      begin
+        Rem := Deadline - MonotonicNowNs();
+        if Rem <= 0 then
+          Outcome := 0
+        else
+          W := Self.FNotEmpty.Enqueue();
+      end;
+    finally
+      Self.FLock.Unlock();
+    end;
+    if W = nil then
+      Exit(Outcome);
+    if ATimeoutMs < 0 then
+      W.Wait(-1)
+    else
+      W.Wait((Rem + Int64(999999)) div Int64(1000000));
+  end;
 end;
 
 procedure TBlockingQueue<T>.Put(const AItem: T);
 begin
-  raise ENotImplemented.Create('TBlockingQueue.Put: owner card C8');
+  if Self.Offer(AItem, -1) = 2 then
+    raise EQueueClosed.Create('TBlockingQueue.Put: the queue is closed');
 end;
 
 function TBlockingQueue<T>.PutWithin(const AItem: T; ATimeoutMs: Int32): Boolean;
+var
+  Budget: Int64;
+  R: Int;
 begin
-  Result := False;
-  raise ENotImplemented.Create('TBlockingQueue.PutWithin: owner card C8');
+  Budget := ATimeoutMs;
+  if Budget < 0 then
+    Budget := 0;
+  R := Self.Offer(AItem, Budget);
+  if R = 2 then
+    raise EQueueClosed.Create('TBlockingQueue.PutWithin: the queue is closed');
+  Result := (R = 1);
 end;
 
 function TBlockingQueue<T>.TryPut(const AItem: T): Boolean;
 begin
-  Result := False;
-  raise ENotImplemented.Create('TBlockingQueue.TryPut: owner card C8');
+  Result := (Self.Offer(AItem, 0) = 1);
 end;
 
 function TBlockingQueue<T>.Take: T;
+var
+  V: T;
+  R: Int;
 begin
-  raise ENotImplemented.Create('TBlockingQueue.Take: owner card C8');
+  R := Self.Poll(V, -1);
+  if R = 2 then
+    raise EQueueClosed.Create('TBlockingQueue.Take: the queue is closed and drained');
+  Result := V;
 end;
 
 function TBlockingQueue<T>.TakeWithin(ATimeoutMs: Int32; out AItem: T): Boolean;
+var
+  Budget: Int64;
 begin
-  Result := False;
-  raise ENotImplemented.Create('TBlockingQueue.TakeWithin: owner card C8');
+  Budget := ATimeoutMs;
+  if Budget < 0 then
+    Budget := 0;
+  Result := (Self.Poll(AItem, Budget) = 1);
 end;
 
 function TBlockingQueue<T>.TryTake(out AItem: T): Boolean;
 begin
-  Result := False;
-  raise ENotImplemented.Create('TBlockingQueue.TryTake: owner card C8');
+  Result := (Self.Poll(AItem, 0) = 1);
 end;
 
 procedure TBlockingQueue<T>.Close;
+var
+  M: TMutex;
 begin
-  raise ENotImplemented.Create('TBlockingQueue.Close: owner card C8');
+  { Close is not a cancellation point: a pending cancellation must not stop
+    the state change, so the lock is taken inside NonCancellable. }
+  M := Self.FLock;
+  NonCancellable(
+    procedure
+    begin
+      M.Lock();
+    end);
+  try
+    Self.FClosed := True;
+    Self.FNotEmpty.WakeAll();
+    Self.FNotFull.WakeAll();
+  finally
+    Self.FLock.Unlock();
+  end;
 end;
 
 function TBlockingQueue<T>.GetClosed: Boolean;
 begin
-  Result := False;
-  raise ENotImplemented.Create('TBlockingQueue.GetClosed: owner card C8');
+  Self.FLock.Lock();
+  try
+    Result := Self.FClosed;
+  finally
+    Self.FLock.Unlock();
+  end;
 end;
 
 function TBlockingQueue<T>.GetCount: Int32;
 begin
-  Result := 0;
-  raise ENotImplemented.Create('TBlockingQueue.GetCount: owner card C8');
+  Self.FLock.Lock();
+  try
+    Result := Int32(Self.FItems.Count);
+  finally
+    Self.FLock.Unlock();
+  end;
 end;
 
 constructor TConcurrentDictionary<K, V>.Create(

@@ -11,6 +11,12 @@
   TFiberWaitGroup and TChannel<T>.  Each test drives real fibers under the
   multicore scheduler and asserts on atomic counters / channel ordering.
 
+  Card B6 adds the OS-thread caller cases: a plain pthread (not a scheduled
+  fibre) waits on an event, joins a wait group, or sends and receives on a
+  channel, with a fibre on the other side; a cancelled waiter leaves its queue
+  and the object stays usable; Close wakes OS-thread and fibre waiters alike.
+  OS-thread callers are checked by their final counts, never by timing.
+
   NATIVE BACKEND ONLY.  Self-registers via the initialization section. }
 
 unit AsyncSync.Tests;
@@ -18,7 +24,7 @@ unit AsyncSync.Tests;
 interface
 
 uses
-  blaise.testing, SysUtils, async.fibers, async.sync;
+  blaise.testing, SysUtils, async.fibers, async.sync, async.wait;
 
 type
   TFiberSyncTests = class(TTestCase)
@@ -30,12 +36,22 @@ type
     procedure TestChannel_SendRecvOrdering;
     procedure TestChannel_BoundedBackpressure;
     procedure TestChannel_CloseWakesReceivers;
+    procedure TestEvent_OsThreadWaitsForFibreSignal;
+    procedure TestEvent_FibreWaitsForOsThreadSignal;
+    procedure TestWaitGroup_OsThreadJoinsFibres;
+    procedure TestChannel_OsReceiverFibreSender;
+    procedure TestChannel_FibreReceiverOsSender;
+    procedure TestEvent_CancelledAutoWaiterLeavesQueue;
+    procedure TestEvent_CancelledOsWaiterLeavesQueue;
+    procedure TestWaitGroup_CancelledWaiterLeavesQueue;
+    procedure TestChannel_CancelledReceiverLeavesQueue;
+    procedure TestChannel_CloseWakesOsAndFibreWaiters;
   end;
 
 implementation
 
 uses
-  runtime.atomic;
+  runtime.atomic, runtime.thread;
 
 { --- mutex ---------------------------------------------------------------- }
 
@@ -327,6 +343,416 @@ begin
   RunSchedulerMC(4);
   AssertEquals('close woke every parked receiver', NR, GCloseWoken);
   GCloseCh.Free();
+end;
+
+{ --- OS-thread callers (card B6) ------------------------------------------- }
+
+var
+  GXEvt: TFiberEvent;
+  GXWg: TFiberWaitGroup;
+  GXCh: TChannel<Int>;
+  GXCh2: TChannel<Int>;
+  GXRes: Int32;
+  GXRes2: Int32;
+  GXSum: Int;
+  GXFlag: Int32;
+  GXTok: TOsCancelToken;
+  GXVictim: TFiberTask;
+
+procedure XOsEventWaiter(Arg: Pointer);
+begin
+  GXEvt.Wait();                  { no fibre here: this OS thread blocks }
+  _AtomicAddInt32(@GXRes, 1);
+end;
+
+procedure XFibreEventSignaller(Arg: Pointer);
+begin
+  FiberSleep(20);                { the OS thread is parked by now, most likely }
+  GXEvt.Signal();
+end;
+
+procedure TFiberSyncTests.TestEvent_OsThreadWaitsForFibreSignal;
+var
+  T: Int64;
+begin
+  GXEvt := TFiberEvent.Create(False);
+  GXRes := 0;
+  T := 0;
+  pthread_create(@T, nil, Pointer(@XOsEventWaiter), nil);
+  SpawnFiber(@XFibreEventSignaller, nil);
+  RunSchedulerMC(2);
+  pthread_join(T, nil);
+  AssertEquals('OS-thread waiter released by a fibre Signal', 1, GXRes);
+  GXEvt.Free();
+end;
+
+{ The OS thread raises the flag only after it has started; the fibre sets its
+  flag before it waits, so the signal comes from the OS thread either before or
+  after the fibre has parked.  Both orders must release the fibre. }
+procedure XOsEventSignaller(Arg: Pointer);
+var
+  N: Int;
+  Deadline: Int64;
+begin
+  N := 0;
+  { Bounded (10 s): if the fibre never started, the signal goes out anyway and
+    the test's 'released' assertion fails instead of the run hanging. }
+  Deadline := MonotonicNowNs() + Int64(10000000000);
+  while (_AtomicAddInt32(@GXFlag, 0) = 0) and (MonotonicNowNs() < Deadline) do
+    N := N + 1;
+  GXEvt.Signal();
+end;
+
+procedure XFibreEventWaiter(Arg: Pointer);
+begin
+  _AtomicAddInt32(@GXFlag, 1);
+  GXEvt.Wait();
+  _AtomicAddInt32(@GXRes, 1);
+end;
+
+procedure TFiberSyncTests.TestEvent_FibreWaitsForOsThreadSignal;
+var
+  T: Int64;
+begin
+  GXEvt := TFiberEvent.Create(True);      { auto reset }
+  GXRes := 0;
+  GXFlag := 0;
+  T := 0;
+  pthread_create(@T, nil, Pointer(@XOsEventSignaller), nil);
+  SpawnFiber(@XFibreEventWaiter, nil);
+  RunSchedulerMC(2);
+  pthread_join(T, nil);
+  AssertEquals('fibre waiter released by an OS-thread Signal', 1, GXRes);
+  GXEvt.Free();
+end;
+
+procedure XWgChild(Arg: Pointer);
+begin
+  FiberSleep(Int32(Arg));
+  _AtomicAddInt32(@GXSum, 1);
+  GXWg.Done();
+end;
+
+procedure XOsWgJoiner(Arg: Pointer);
+begin
+  GXWg.Wait();                   { blocks this OS thread until the count is zero }
+  GXRes := Int32(GXSum);         { the group's lock orders every child's add }
+end;
+
+procedure TFiberSyncTests.TestWaitGroup_OsThreadJoinsFibres;
+const
+  NC = 3;
+var
+  I: Int;
+  T: Int64;
+begin
+  GXWg := TFiberWaitGroup.Create();
+  GXSum := 0;
+  GXRes := -1;
+  GXWg.Add(NC);
+  T := 0;
+  pthread_create(@T, nil, Pointer(@XOsWgJoiner), nil);
+  for I := 0 to NC - 1 do
+    SpawnFiber(@XWgChild, Pointer(5 + I));
+  RunSchedulerMC(4);
+  pthread_join(T, nil);
+  AssertEquals('OS-thread Wait returned only after every Done',
+    NC, GXRes);
+  GXWg.Free();
+end;
+
+procedure XOsRecvLoop(Arg: Pointer);
+var
+  V: Int;
+begin
+  while GXCh.Recv(V) do
+    _AtomicAddInt32(@GXSum, V);
+end;
+
+procedure XFibreSendLoop(Arg: Pointer);
+var
+  I: Int;
+begin
+  for I := 1 to 20 do
+    GXCh.Send(I);
+  GXCh.Close();
+end;
+
+procedure TFiberSyncTests.TestChannel_OsReceiverFibreSender;
+var
+  T: Int64;
+begin
+  GXCh := TChannel<Int>.Create(2);
+  GXSum := 0;
+  T := 0;
+  pthread_create(@T, nil, Pointer(@XOsRecvLoop), nil);
+  SpawnFiber(@XFibreSendLoop, nil);
+  RunSchedulerMC(2);
+  pthread_join(T, nil);
+  AssertEquals('OS-thread receiver got every value (1..20 sum)', 210, GXSum);
+  GXCh.Free();
+end;
+
+procedure XFibreRecvLoop(Arg: Pointer);
+var
+  V: Int;
+begin
+  while GXCh.Recv(V) do
+    _AtomicAddInt32(@GXSum, V);
+end;
+
+procedure XOsSendLoop(Arg: Pointer);
+var
+  I: Int;
+begin
+  for I := 1 to 20 do
+    GXCh.Send(I);
+  GXCh.Close();
+end;
+
+procedure TFiberSyncTests.TestChannel_FibreReceiverOsSender;
+var
+  T: Int64;
+begin
+  GXCh := TChannel<Int>.Create(2);
+  GXSum := 0;
+  T := 0;
+  pthread_create(@T, nil, Pointer(@XOsSendLoop), nil);
+  SpawnFiber(@XFibreRecvLoop, nil);
+  RunSchedulerMC(2);
+  pthread_join(T, nil);
+  AssertEquals('fibre receiver got every value (1..20 sum)', 210, GXSum);
+  GXCh.Free();
+end;
+
+{ --- cancelled waiters leave their queue -------------------------------------- }
+
+procedure XCancelledEvtVictim(Arg: Pointer);
+begin
+  try
+    GXEvt.Wait();
+  except
+    on E: EFiberCancelled do
+      _AtomicAddInt32(@GXRes, 1);
+  end;
+end;
+
+{ The signal hands a wakeup to the victim, and the victim is cancelled before
+  it runs.  The victim raises, and the signal must not be lost: the next Wait
+  returns at once. }
+procedure XCancelledEvtDriver(Arg: Pointer);
+begin
+  FiberSleep(10);
+  GXEvt.Signal();
+  FiberCancel(GXVictim);
+  FiberSleep(10);
+  GXEvt.Wait();
+  _AtomicAddInt32(@GXRes2, 1);
+end;
+
+procedure TFiberSyncTests.TestEvent_CancelledAutoWaiterLeavesQueue;
+begin
+  GXEvt := TFiberEvent.Create(True);      { auto reset }
+  GXRes := 0;
+  GXRes2 := 0;
+  GXVictim := SpawnFiber(@XCancelledEvtVictim, nil);
+  SpawnFiber(@XCancelledEvtDriver, nil);
+  RunSchedulerMC(2);
+  AssertEquals('victim raised EFiberCancelled once', 1, GXRes);
+  AssertEquals('the signal survived the cancelled waiter', 1, GXRes2);
+  GXEvt.Free();
+end;
+
+procedure XOsCancelVictim(Arg: Pointer);
+begin
+  SetOsCancelToken(GXTok);
+  try
+    GXEvt.Wait();
+  except
+    on E: EFiberCancelled do
+      _AtomicAddInt32(@GXRes, 1);
+  end;
+  SetOsCancelToken(nil);
+end;
+
+procedure XOsCancelDriver(Arg: Pointer);
+begin
+  FiberSleep(20);
+  GXTok.RequestCancel();         { the OS waiter leaves the queue }
+  FiberSleep(20);
+  GXEvt.Signal();                { must reach the fibre waiter, not the departed one }
+end;
+
+procedure XFibreManualWaiter(Arg: Pointer);
+begin
+  GXEvt.Wait();
+  _AtomicAddInt32(@GXRes2, 1);
+end;
+
+procedure TFiberSyncTests.TestEvent_CancelledOsWaiterLeavesQueue;
+var
+  T: Int64;
+begin
+  GXEvt := TFiberEvent.Create(False);    { manual reset }
+  GXTok := TOsCancelToken.Create();
+  GXRes := 0;
+  GXRes2 := 0;
+  T := 0;
+  pthread_create(@T, nil, Pointer(@XOsCancelVictim), nil);
+  SpawnFiber(@XFibreManualWaiter, nil);
+  SpawnFiber(@XOsCancelDriver, nil);
+  RunSchedulerMC(4);
+  pthread_join(T, nil);
+  AssertEquals('OS waiter raised EFiberCancelled once', 1, GXRes);
+  AssertEquals('fibre waiter released by the later Signal', 1, GXRes2);
+  GXTok.Free();
+  GXEvt.Free();
+end;
+
+procedure XWgVictim(Arg: Pointer);
+begin
+  try
+    GXWg.Wait();
+  except
+    on E: EFiberCancelled do
+      _AtomicAddInt32(@GXRes, 1);
+  end;
+end;
+
+procedure XWgJoiner(Arg: Pointer);
+begin
+  GXWg.Wait();
+  _AtomicAddInt32(@GXRes2, 1);
+end;
+
+procedure XWgDriver(Arg: Pointer);
+begin
+  FiberSleep(10);
+  FiberCancel(GXVictim);         { the victim leaves the group's queue }
+  FiberSleep(10);
+  GXWg.Done();                   { the zero crossing must reach the joiner }
+end;
+
+procedure TFiberSyncTests.TestWaitGroup_CancelledWaiterLeavesQueue;
+begin
+  GXWg := TFiberWaitGroup.Create();
+  GXRes := 0;
+  GXRes2 := 0;
+  GXWg.Add(1);
+  GXVictim := SpawnFiber(@XWgVictim, nil);
+  SpawnFiber(@XWgJoiner, nil);
+  SpawnFiber(@XWgDriver, nil);
+  RunSchedulerMC(4);
+  AssertEquals('victim raised EFiberCancelled once', 1, GXRes);
+  AssertEquals('joiner released by the zero crossing', 1, GXRes2);
+  GXWg.Free();
+end;
+
+procedure XChVictim(Arg: Pointer);
+var
+  V: Int;
+begin
+  try
+    GXCh.Recv(V);
+  except
+    on E: EFiberCancelled do
+      _AtomicAddInt32(@GXRes, 1);
+  end;
+end;
+
+procedure XChLiveReceiver(Arg: Pointer);
+var
+  V: Int;
+begin
+  if GXCh.Recv(V) then
+    GXSum := V;
+  _AtomicAddInt32(@GXRes2, 1);
+end;
+
+procedure XChDriver(Arg: Pointer);
+begin
+  FiberSleep(10);
+  FiberCancel(GXVictim);         { the victim leaves the receivers' queue }
+  FiberSleep(10);
+  GXCh.Send(7);                  { must reach the live receiver }
+end;
+
+procedure TFiberSyncTests.TestChannel_CancelledReceiverLeavesQueue;
+begin
+  GXCh := TChannel<Int>.Create(0);
+  GXRes := 0;
+  GXRes2 := 0;
+  GXSum := 0;
+  GXVictim := SpawnFiber(@XChVictim, nil);
+  SpawnFiber(@XChLiveReceiver, nil);
+  SpawnFiber(@XChDriver, nil);
+  RunSchedulerMC(4);
+  AssertEquals('victim raised EFiberCancelled once', 1, GXRes);
+  AssertEquals('live receiver got the value', 7, GXSum);
+  AssertEquals('live receiver returned', 1, GXRes2);
+  GXCh.Free();
+end;
+
+{ --- Close wakes OS-thread and fibre waiters ----------------------------------- }
+
+procedure XCloseOsRecv(Arg: Pointer);
+var
+  V: Int;
+begin
+  if not GXCh.Recv(V) then
+    _AtomicAddInt32(@GXRes, 1);
+end;
+
+procedure XCloseFibreRecv(Arg: Pointer);
+var
+  V: Int;
+begin
+  if not GXCh.Recv(V) then
+    _AtomicAddInt32(@GXRes, 1);
+end;
+
+procedure XCloseOsSend(Arg: Pointer);
+begin
+  if not GXCh2.Send(1) then
+    _AtomicAddInt32(@GXRes2, 1);
+end;
+
+procedure XCloseFibreSend(Arg: Pointer);
+begin
+  if not GXCh2.Send(1) then
+    _AtomicAddInt32(@GXRes2, 1);
+end;
+
+procedure XCloseDriver(Arg: Pointer);
+begin
+  FiberSleep(20);
+  GXCh.Close();
+  GXCh2.Close();
+end;
+
+procedure TFiberSyncTests.TestChannel_CloseWakesOsAndFibreWaiters;
+var
+  T1, T2: Int64;
+begin
+  { GXCh: receivers only.  GXCh2: senders only, unbuffered, so a sender blocks. }
+  GXCh := TChannel<Int>.Create(0);
+  GXCh2 := TChannel<Int>.Create(0);
+  GXRes := 0;
+  GXRes2 := 0;
+  T1 := 0;
+  T2 := 0;
+  pthread_create(@T1, nil, Pointer(@XCloseOsRecv), nil);
+  pthread_create(@T2, nil, Pointer(@XCloseOsSend), nil);
+  SpawnFiber(@XCloseFibreRecv, nil);
+  SpawnFiber(@XCloseFibreSend, nil);
+  SpawnFiber(@XCloseDriver, nil);
+  RunSchedulerMC(4);
+  pthread_join(T1, nil);
+  pthread_join(T2, nil);
+  AssertEquals('Close woke the OS and fibre receivers', 2, GXRes);
+  AssertEquals('Close woke the OS and fibre senders', 2, GXRes2);
+  GXCh.Free();
+  GXCh2.Free();
 end;
 
 initialization
