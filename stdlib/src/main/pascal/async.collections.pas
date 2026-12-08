@@ -11,8 +11,16 @@
 
   OWNERS: card C8 fills the queue (implemented here), card C9 the dictionary
   (C9 starts after C8 merges: one file).  The declarations are FROZEN by card
-  P0-3 (docs/concurrency-api.adoc).  Until C9 merges every dictionary method
-  still raises ENotImplemented.
+  P0-3 (docs/concurrency-api.adoc).
+
+  TConcurrentDictionary<K,V> is lock-based on one TMutex (FLock), held only
+  for O(1) sections that never wait; Snapshot copies the contents under the
+  lock (O(n), no wait) and the caller iterates the copy outside it, so the
+  caller never sees a torn state.  The map is a TDictionary<K,V> (keys are
+  compared with '=' and hashed by GCHashOf); the value comparer given to the
+  constructor decides equality for TryReplace and TryRemove.  Locks are taken
+  with a plain Lock, so a fibre waiting on FLock is a cancellation point; a
+  cancelled waiter has changed nothing.
 
   TBlockingQueue<T> is lock-based on one TMutex (the state lock, held only for
   O(1) sections that never wait) and waits through two TWaitQueues, one of
@@ -120,6 +128,10 @@ type
 
   { AValueComparer decides "equals" for TryReplace and TryRemove. }
   TConcurrentDictionary<K, V> = class(IConcurrentDictionary<K, V>)
+  private
+    FLock: TMutex;               { guards FMap; never held across a wait }
+    FMap: TDictionary<K, V>;
+    FComparer: IEqualityComparer<V>;
   public
     constructor Create(AValueComparer: IEqualityComparer<V>);
     destructor Destroy; override;
@@ -375,55 +387,130 @@ begin
   end;
 end;
 
+{ Every operation takes FLock for an O(1) (or, for Snapshot, O(n) copy)
+  section that never waits while holding it.  The value comparer is called
+  under FLock by TryReplace and TryRemove, so a comparer must not call back
+  into the dictionary (that would be a self-deadlock: TMutex is not
+  recursive). }
+
 constructor TConcurrentDictionary<K, V>.Create(
   AValueComparer: IEqualityComparer<V>);
 begin
   inherited Create();
+  if AValueComparer = nil then
+    raise EConcurrencyError.Create(
+      'TConcurrentDictionary.Create: the value comparer is nil');
+  Self.FComparer := AValueComparer;
+  Self.FLock := TMutex.Create();
+  Self.FMap := TDictionary<K, V>.Create();
 end;
 
 destructor TConcurrentDictionary<K, V>.Destroy;
 begin
+  Self.FMap.Free();
+  Self.FLock.Free();
   inherited Destroy();
 end;
 
 function TConcurrentDictionary<K, V>.PutIfAbsent(const AKey: K;
   const AValue: V): Boolean;
 begin
-  Result := False;
-  raise ENotImplemented.Create('TConcurrentDictionary.PutIfAbsent: owner card C9');
+  Self.FLock.Lock();
+  try
+    if Self.FMap.ContainsKey(AKey) then
+      Result := False
+    else
+    begin
+      Self.FMap.Add(AKey, AValue);
+      Result := True;
+    end;
+  finally
+    Self.FLock.Unlock();
+  end;
 end;
 
 function TConcurrentDictionary<K, V>.TryReplace(const AKey: K;
   const AExpected: V; const ANewValue: V): Boolean;
+var
+  Cur: V;
 begin
-  Result := False;
-  raise ENotImplemented.Create('TConcurrentDictionary.TryReplace: owner card C9');
+  Self.FLock.Lock();
+  try
+    Result := False;
+    if Self.FMap.TryGetValue(AKey, Cur) then
+      if Self.FComparer.Equals(Cur, AExpected) then
+      begin
+        Self.FMap.Add(AKey, ANewValue);
+        Result := True;
+      end;
+  finally
+    Self.FLock.Unlock();
+  end;
 end;
 
 function TConcurrentDictionary<K, V>.TryRemove(const AKey: K;
   const AExpected: V): Boolean;
+var
+  Cur: V;
 begin
-  Result := False;
-  raise ENotImplemented.Create('TConcurrentDictionary.TryRemove: owner card C9');
+  Self.FLock.Lock();
+  try
+    Result := False;
+    if Self.FMap.TryGetValue(AKey, Cur) then
+      if Self.FComparer.Equals(Cur, AExpected) then
+      begin
+        Self.FMap.Remove(AKey);
+        Result := True;
+      end;
+  finally
+    Self.FLock.Unlock();
+  end;
 end;
 
 function TConcurrentDictionary<K, V>.TryGet(const AKey: K;
   out AValue: V): Boolean;
 begin
-  Result := False;
-  raise ENotImplemented.Create('TConcurrentDictionary.TryGet: owner card C9');
+  Self.FLock.Lock();
+  try
+    Result := Self.FMap.TryGetValue(AKey, AValue);
+  finally
+    Self.FLock.Unlock();
+  end;
 end;
 
+{ The copy is built under FLock so it is one instant's contents.  The lock is
+  taken before the new map is allocated, so a cancelled wait leaks nothing. }
 function TConcurrentDictionary<K, V>.Snapshot: TDictionary<K, V>;
+var
+  KL: TList<K>;
+  VL: TList<V>;
+  I: Int;
 begin
-  Result := nil;
-  raise ENotImplemented.Create('TConcurrentDictionary.Snapshot: owner card C9');
+  Self.FLock.Lock();
+  try
+    Result := TDictionary<K, V>.Create();
+    KL := Self.FMap.Keys();
+    VL := Self.FMap.Values();
+    try
+      for I := 0 to KL.Count - 1 do
+        Result.Add(KL[I], VL[I]);
+    finally
+      KL.Free();
+      VL.Free();
+    end;
+  finally
+    Self.FLock.Unlock();
+  end;
 end;
 
 function TConcurrentDictionary<K, V>.GetCount: Int32;
 begin
-  Result := 0;
-  raise ENotImplemented.Create('TConcurrentDictionary.GetCount: owner card C9');
+  Self.FLock.Lock();
+  try
+    Result := Int32(Self.FMap.Count);
+  finally
+    Self.FLock.Unlock();
+  end;
 end;
 
 end.
