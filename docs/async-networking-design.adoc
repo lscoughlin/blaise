@@ -492,6 +492,43 @@ The loop: take next ready fiber (LIFO slot → local deque → steal from a rand
 peer → global queue → poll the reactor); `FiberSwitch` into it; when it parks,
 yields, or exits, repeat.
 
+[#scheduler-pools]
+=== Pools: the scheduler is instance state
+
+The scheduler's state is not process-wide.  It belongs to a pool object
+(`TSchedPool` in `async.fibers`), and several pools coexist in one process.
+Each pool owns its workers, its global injector queue, its stop and shutdown
+flags, its task registry and live count, its cancel generation and its
+multicore flag.  A worker points back to its pool and a task to the pool that
+owns it.
+
+* A *default pool* (`DefaultPool`) always exists.  The legacy API
+  (`RunScheduler`, `RunSchedulerMC`, `FiberPoolStart`, `FiberPoolRun`,
+  `FiberPoolShutdown`, `FiberPoolIsActive`, `SchedulerLiveCount`,
+  `SchedulerIsMulticore`, `ResetScheduler`) drives the default pool and keeps
+  its rules: the calling thread is worker 0 of a multicore run, and a second
+  `FiberPoolStart` while the default pool is active raises.
+* An application can create further pools with `TSchedPool.Create` and start
+  them with `Start(N, True)`.  Such an *own-threads* pool runs all N workers on
+  threads of its own and keeps running fibers as they are spawned until
+  `Shutdown`; no caller drives it.  The default pool's batch model (`Run`
+  returns when the batch is finished) is unchanged.
+* `FiberResume` and `FiberCancel` route to the pool that owns the task, so a
+  resume from a fiber of one pool wakes a fiber parked in another on the other
+  pool's workers.  `SpawnFiber` spawns on the pool of the worker the caller
+  runs on, and on the default pool from a thread that is not a worker;
+  `TSchedPool.Spawn` targets a pool explicitly.  Work stealing stays inside a
+  pool.
+* Process-wide and not per pool: the per-thread current worker and
+  single-runner flag (native thread-local, they describe the OS thread), the
+  reactor and its single-poller flag (the poller resumes each ready fiber
+  through its own pool), and the suspension of the leak tracker, which stays
+  suspended while any pool is active.
+
+A pool must not be freed while a handle of one of its tasks is still resumed or
+cancelled.  `TFiberPool` and `TThreadPool` are built on this object by later
+work; this section describes only the scheduler object.
+
 === Parking and wake-up
 
 A fiber that issues a fiber-aware I/O call that would block is *parked*: removed
