@@ -2729,6 +2729,13 @@ begin
 
   pthread_mutex_destroy(@Self.TaskMtx[0]);
   pthread_mutex_destroy(@Self.InjectorMtx[0]);
+  { The pool object outlives its run: the default pool goes back to single-worker
+    mode, where other threads hand resumed tasks over through this injector
+    (SingleWorkerEnqueue).  A destroyed mutex excludes nothing (glibc: lock
+    fails with EINVAL; the injector races and loses tasks), so make both valid
+    again. }
+  pthread_mutex_init(@Self.TaskMtx[0], nil);
+  pthread_mutex_init(@Self.InjectorMtx[0], nil);
 
   Self.Multicore := False;
   Self.Active := False;
