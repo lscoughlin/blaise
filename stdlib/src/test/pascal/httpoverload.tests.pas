@@ -51,6 +51,9 @@ type
   published
     procedure TestForeignResumeWakesIdleScheduler;
     procedure TestForeignResumeWakesSchedulerInReactor;
+    { a timed read whose park is skipped (the fibre was already resumed) must
+      not leave its deadline helper holding a freed context }
+    procedure TestTimedReadWithSkippedParkKeepsHelperContext;
   end;
 
   { Answers every request with its path. }
@@ -607,6 +610,70 @@ begin
   Ms := RunCrossThreadWake(True);
   AssertTrue('the resumed fibre ran', Ms >= 0);
   AssertTrue('the foreign resume was prompt (' + IntToStr(Ms) + ' ms)', Ms < 1000);
+end;
+
+const
+  SKIP_N = 24;
+
+var
+  GSkCli: array[0..SKIP_N - 1] of Int;
+  GSkSrv: array[0..SKIP_N - 1] of Int;
+  GSkGot: array[0..SKIP_N - 1] of Int64;
+
+procedure SkipReaderFiber(AArg: Pointer);
+var
+  I: Int;
+  B: Byte;
+begin
+  I := Int(AArg);
+  { a wake that lands while the fibre is running makes its next park a no-op }
+  FiberResume(CurrentFiberTask());
+  GSkGot[I] := FiberRecvT(GSkCli[I], @B, 1, 5000);
+end;
+
+procedure SkipWriterFiber(AArg: Pointer);
+var
+  I: Int;
+  B: Byte;
+begin
+  I := Int(AArg);
+  FiberSleep(20);
+  B := 65;
+  FiberSend(GSkSrv[I], @B, 1);
+end;
+
+procedure TCrossThreadWakeTests.TestTimedReadWithSkippedParkKeepsHelperContext;
+var
+  Lfd, I, Pending: Int;
+  Port: UInt16;
+begin
+  Lfd := TcpListenEphemeral(INADDR_LOOPBACK, SKIP_N, Port);
+  AssertTrue('listen', Lfd >= 0);
+  for I := 0 to SKIP_N - 1 do
+  begin
+    GSkCli[I] := TcpConnectLocal(Port);
+    GSkSrv[I] := AcceptConn(Lfd);
+    SetNonBlocking(GSkCli[I]);
+    SetNonBlocking(GSkSrv[I]);
+    GSkGot[I] := -99;
+  end;
+  for I := 0 to SKIP_N - 1 do
+  begin
+    SpawnFiber(@SkipReaderFiber, Pointer(I));
+    SpawnFiber(@SkipWriterFiber, Pointer(I));
+  end;
+  RunScheduler();
+  ResetScheduler();
+  Pending := 0;
+  for I := 0 to SKIP_N - 1 do
+  begin
+    if GSkGot[I] <> 1 then
+      Pending := Pending + 1;
+    CloseSocket(GSkCli[I]);
+    CloseSocket(GSkSrv[I]);
+  end;
+  CloseSocket(Lfd);
+  AssertEquals('every timed read got its byte', 0, Pending);
 end;
 
 initialization
