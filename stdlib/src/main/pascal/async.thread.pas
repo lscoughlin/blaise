@@ -9,10 +9,8 @@
 { IThread: the one handle for a fibre or an OS thread, plus the free
   functions CurrentThread and DetachCurrentThread.
 
-  OWNER: card C1 (card C2 added the facade kind below; card B5 wired Bind
-  and Unbind, in this file).  FROZEN by
-  card P0-3: IThread, CurrentThread and DetachCurrentThread are the contract
-  in docs/concurrency-api.adoc; no card changes a signature.
+  The contract for IThread, CurrentThread and DetachCurrentThread is
+  docs/concurrency-api.adoc.
 
   EXIT: the unit's finalization finishes the main thread's own root handle
   and empties the registry.  The thread-exit hook that would otherwise do it
@@ -48,9 +46,10 @@
       creates the handle on first use, installs a TOsCancelToken on the thread
       unless one is already installed, and finishes the handle when the thread
       calls DetachCurrentThread or exits.
-  NewFiberThread and NewDedicatedThread are the smallest internal
-  constructors the other kinds need while the executors (C5, C6) do not
-  exist.  They are not part of the frozen contract; later cards replace them.
+  NewFiberThread and NewDedicatedThread are the internal constructors the
+  other kinds need (async.executors starts its thread pool's workers with
+  NewDedicatedThread).  They are not part of the contract in
+  docs/concurrency-api.adoc.
 
   IDENTITY.  Handles for the same context compare equal: a registry keyed by
   the fibre's task (fibre kinds) or by the context's Id (dedicated and root
