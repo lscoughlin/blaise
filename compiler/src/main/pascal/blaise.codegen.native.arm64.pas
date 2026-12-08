@@ -21885,7 +21885,12 @@ begin
   { An RTL (unmangled) unit's final is WEAK, like its globals: every object
     that inlines the RTL unit carries a copy, and the copies must collapse
     rather than multiply-define (x86-64 <Unit>_fini, GH #191). }
-  if (AReleaseUnit <> nil) and IsUnmangledUnit(AReleaseUnit.Name) then
+  { The same holds for an RTL unit's <Unit>_init: a unit in the driver's RTL
+    list (runtime.context) that a stdlib unit also `uses` is compiled into the
+    whole-program object AND linked from its precompiled RTL object, and two
+    strong _init definitions die on the Mach-O link with 'duplicate symbol'. }
+  if ((AReleaseUnit <> nil) and IsUnmangledUnit(AReleaseUnit.Name)) or
+     ((ARegistry = FUnitInits) and IsUnmangledUnit(AUnit.Name)) then
     EmitWeakDef(ASym)
   else
     EmitGloblDef(ASym);
