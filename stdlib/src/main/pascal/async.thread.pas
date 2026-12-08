@@ -9,7 +9,7 @@
 { IThread: the one handle for a fibre or an OS thread, plus the free
   functions CurrentThread and DetachCurrentThread.
 
-  OWNER: card C1 (card C2 added the facade kind below; B5 later wires Bind
+  OWNER: card C1 (card C2 added the facade kind below; card B5 wired Bind
   and Unbind, in this file).  FROZEN by
   card P0-3: IThread, CurrentThread and DetachCurrentThread are the contract
   in docs/concurrency-api.adoc; no card changes a signature.
@@ -83,7 +83,18 @@
   main thread, which gets no thread-exit handler, is finished by this unit's
   finalization.
 
-  Bind and Unbind raise ENotImplemented on every kind; card B5 wires them. }
+  BIND AND UNBIND (card B5).  Each context binds and unbinds its own handle:
+  a call on a handle that is not the caller's own raises EThreadError.  On a
+  scheduled fibre (tkFiber, tkFiberWrap) Bind is FiberBind: the fibre then
+  resumes only on the worker thread that ran it, after yield, sleep, socket,
+  lock and event waits and after a cancellation wake (where EFiberCancelled is
+  raised on that thread), until the outermost Unbind; see async.fibers for the
+  pinned queue, the starvation case (a bound fibre waits for a worker that is
+  running a non-yielding fibre; counted by BoundDelayedCount; a deadlock if
+  that fibre waits on the bound one) and the fibre-table fields.  A dedicated
+  context, a facade and a root context already own their OS thread, so Bind
+  and Unbind only count and enforce the pairing.  Bindings nest on every kind;
+  an Unbind without a Bind raises EThreadError. }
 
 unit async.thread;
 
@@ -143,6 +154,8 @@ type
     FFreeOnTerm: Int32;
     FJoinClaim: Int32;     { atomic: the facade's OS-thread join, once }
     FOsThread: Int64;      { the facade's pthread, joined not detached }
+    FBindCount: Int32;     { Bind depth of the own-thread kinds; only the
+                             owning thread touches it }
     ThrdKeyTask: Pointer;      { the fibre's task, fibre kinds }
     ThrdKeyCtx: UInt64;        { the context's Id, dedicated, facade and root kinds }
     ThrdTask: TFiberTask;      { keeps the task alive }
@@ -354,6 +367,7 @@ begin
   Self.ThrdOwnsToken := False;
   Self.FJoinClaim := 0;
   Self.FOsThread := 0;
+  Self.FBindCount := 0;
 end;
 
 destructor TThreadHandle.Destroy;
@@ -403,12 +417,31 @@ end;
 
 procedure TThreadHandle.Bind;
 begin
-  raise ENotImplemented.Create('IThread.Bind: owner card B5');
+  if not Self.ThrdIsSelf() then
+    raise EThreadError.Create(
+      'Bind: a context binds only its own handle');
+  if (Self.ThrdKind = tkFiber) or (Self.ThrdKind = tkFiberWrap) then
+    FiberBind()
+  else
+    Self.FBindCount := Self.FBindCount + 1;
 end;
 
 procedure TThreadHandle.Unbind;
 begin
-  raise ENotImplemented.Create('IThread.Unbind: owner card B5');
+  if not Self.ThrdIsSelf() then
+    raise EThreadError.Create(
+      'Unbind: a context unbinds only its own handle');
+  if (Self.ThrdKind = tkFiber) or (Self.ThrdKind = tkFiberWrap) then
+  begin
+    if not FiberUnbind() then
+      raise EThreadError.Create('Unbind without a matching Bind');
+  end
+  else
+  begin
+    if Self.FBindCount <= 0 then
+      raise EThreadError.Create('Unbind without a matching Bind');
+    Self.FBindCount := Self.FBindCount - 1;
+  end;
 end;
 
 function TThreadHandle.ThrdIsSelf: Boolean;

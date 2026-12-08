@@ -47,6 +47,19 @@ unit async.fibers;
 // entry's cancel-pending flag (cleared when CancelDelivered is set), and a
 // multicore worker marks its thread as a pool worker.
 //
+// BIND (card B5): FiberBind ties the calling fibre to the OS thread (worker)
+// running it; FiberUnbind releases it.  A bound task is never put on a
+// stealable queue.  Every route that makes it ready again goes to its bound
+// worker's PINNED queue (a mutex-guarded FIFO only that worker drains, ahead
+// of or alternating with its deque): the worker's own re-enqueues after a
+// yield, a park settled during the switch, a timer or a swept cancel, and
+// ScheduleRunnable (FiberResume, FiberCancel, reactor wakes), which also wakes
+// that worker.  Work stealing therefore never sees a bound task.  A bound
+// fibre that becomes ready while its worker is running another fibre waits in
+// the pinned queue until that fibre switches out; BoundDelayedCount counts
+// those occasions.  If that fibre never yields and waits on the bound one, it
+// is a true deadlock the scheduler cannot break (it compensates nothing).
+//
 // NATIVE BACKEND ONLY: this unit uses async.fibers.context, whose
 // context-switch leaf is inline asm; the QBE backend rejects it with a clear
 // diagnostic (the design's compile-time guard).
@@ -64,6 +77,7 @@ uses
 
 type
   TSchedPool = class;     { forward: workers and tasks point back to their pool }
+  TWorker = class;        { forward: a bound task points to its worker }
 
   { Raised at a suspension point inside a fiber that has been cancelled via
     FiberCancel, so cleanup runs through normal try/finally on the fiber's
@@ -130,6 +144,11 @@ type
       a FiberResume, ended the park. }
     TimedPark: Int32;
     TimedOut: Boolean;
+    { Bind nesting depth (card B5), written only by the fibre itself while it
+      runs.  BoundWorker is the worker the outermost FiberBind ran on, nil
+      while unbound.  NON-OWNING: the pool owns its workers. }
+    BindCount: Int32;
+    [Unretained] BoundWorker: TWorker;
     constructor Create;
     procedure SetCancelDelivered(AValue: Boolean);
     { EFiberCancelled was already raised once.  Setting it also clears the
@@ -198,6 +217,14 @@ type
     Deque: TWorkStealDeque;   { per-worker Chase-Lev run queue (owner = this) }
     Handoff: TFiberTask;      { LIFO hand-off slot for a just-woken fiber }
     ParkWord: Int32;        { futex word: 0 = may sleep, 1 = wake pending }
+    { Pinned queue (card B5): ready tasks bound to THIS worker.  A raw,
+      non-owning intrusive FIFO (NextReady) guarded by PinnedMtx; only this
+      worker pops it, any thread may push.  PickTick alternates the preference
+      between it and the deque. }
+    PinnedHead: Pointer;
+    PinnedTail: Pointer;
+    PinnedMtx: array[0..7] of Int64;
+    PickTick: Int32;
     { The pool this worker belongs to.  NON-OWNING (the pool owns its workers). }
     [Unretained] Pool: TSchedPool;
     constructor Create;
@@ -461,6 +488,29 @@ procedure FiberResume(ATask: TFiberTask);
 function FiberSharedWorker: Boolean;
 procedure SetFiberSharedWorker(AValue: Boolean);
 
+{ Bind the CALLING fibre to the OS thread (worker) that is running it, until
+  the matching FiberUnbind (card B5).  Bindings nest: only the outermost call
+  records the worker; only the outermost FiberUnbind makes the fibre eligible
+  to migrate again.  While bound, every resumption (after FiberYield,
+  FiberSleep, an I/O or lock wait, a timed park or a cancellation wake) runs on
+  that worker: a wake of a parked bound fibre goes to the worker's pinned
+  queue, which only that worker drains, and work stealing never sees it.  The
+  fibre table entry shows the Bound flag and BoundOsThread.  If the worker is
+  busy running another fibre when a bound fibre becomes ready, the fibre waits
+  in the pinned queue and BoundDelayedCount grows; a worker that never yields
+  while it waits on the bound fibre deadlocks (documented, not compensated).
+  Off a fibre (no current task) both calls do nothing. }
+procedure FiberBind;
+{ Undo one FiberBind of the calling fibre.  Returns False, changing nothing,
+  when the fibre is not bound (an unmatched Unbind).  Off a fibre it returns
+  True and does nothing. }
+function FiberUnbind: Boolean;
+{ The calling fibre's bind depth (0 when unbound or off a fibre). }
+function FiberBindDepth: Int;
+{ How many times a bound fibre became ready while its worker was running
+  another fibre and had to wait in the pinned queue (process-wide, atomic). }
+function BoundDelayedCount: Int64;
+
 { True (the default) makes a blocking OS-thread wait on a marked thread raise
   EBlockingWaitError.  A release build (no --debug leak tracker, detected when
   the first pool starts) sets it False: such a wait is counted and proceeds. }
@@ -573,6 +623,8 @@ begin
   Self.TabId := 0;
   Self.TimedPark := 0;
   Self.TimedOut := False;
+  Self.BindCount := 0;
+  Self.BoundWorker := nil;
 end;
 
 procedure TFiberTask.SetCancelDelivered(AValue: Boolean);
@@ -747,6 +799,9 @@ begin
   Self.Deque := nil;         { created lazily by the multicore path }
   Self.Handoff := nil;
   Self.ParkWord := 0;
+  Self.PinnedHead := nil;
+  Self.PinnedTail := nil;
+  Self.PickTick := 0;
 end;
 
 var
@@ -765,6 +820,10 @@ var
   { False once a release build is detected (card B4): a blocking OS-thread wait
     on a shared worker is then counted instead of raised.  Sticky. }
   GSharedWorkerRaises: Boolean;
+
+  { Bound fibres that became ready while their worker ran another fibre (card
+    B5).  Atomic. }
+  GBoundDelayed: Int64;
 
 var
   { Multicore reactor-poller flag (atomic, 0/1).  At most ONE worker (of any
@@ -882,6 +941,8 @@ procedure McRequestCancelWake(AP: TSchedPool); forward;
 procedure WakeWorker(AW: TWorker); forward;
 procedure WakeAllWorkers(AP: TSchedPool); forward;
 procedure InjectorPush(AP: TSchedPool; ATask: TFiberTask); forward;
+procedure McPushOwn(AW: TWorker; ATask: TFiberTask); forward;
+procedure PinnedPush(AW: TWorker; ATask: TFiberTask); forward;
 
 { Block in the reactor up to AMaxWaitNs (0/negative => poll) and resume the
   fiber parked on every ready fd.  Returns the number of fibers resumed.  Used
@@ -893,7 +954,7 @@ function ServiceReactor(AMaxWaitNs: Int64): Int; forward;
 procedure EnqueueOwn(AW: TWorker; ATask: TFiberTask);
 begin
   if AW.Pool.Multicore then
-    AW.Deque.PushBottom(Pointer(ATask))
+    McPushOwn(AW, ATask)
   else
     AW.RunQ.Push(ATask);
 end;
@@ -1250,6 +1311,16 @@ begin
   P := ATask.Pool;
   if P.Multicore then
   begin
+    { A bound fibre resumes only on its worker: its pinned queue, not the
+      injector, so no other worker can take it. }
+    if ATask.BoundWorker <> nil then
+    begin
+      PinnedPush(ATask.BoundWorker, ATask);
+      WakeWorker(ATask.BoundWorker);
+      if GReactor <> nil then
+        GReactor.Wake();
+      Exit;
+    end;
     { From any thread: the injector is the only run queue safe to push to from
       a non-owning thread.  Wake ONE worker to drain it; the finite park cap in
       the loop makes any missed wake self-heal within a cap, so a single wake
@@ -1393,7 +1464,7 @@ begin
     wake and enqueue on THIS worker's deque (context is saved; we are owner). }
   ATask.ParkState := PK_RUNNING;
   ATask.State := fsReady;
-  AW.Deque.PushBottom(Pointer(ATask));
+  McPushOwn(AW, ATask);
   Result := True;
 end;
 
@@ -1441,6 +1512,70 @@ begin
     { Otherwise the state changed under us (e.g. PARKING just became PARKED);
       loop and retry. }
   end;
+end;
+
+{ --- Bind / Unbind (card B5) ------------------------------------------------- }
+
+procedure FiberBind;
+var
+  W: TWorker;
+  T: TFiberTask;
+begin
+  W := FiberWorker();
+  if W = nil then
+    Exit;
+  T := W.Current;
+  if T = nil then
+    Exit;
+  if T.BindCount = 0 then
+  begin
+    { Outermost bind: pin to this worker.  Written while the fibre runs; a
+      waker reads it only after the fibre has parked (the park CAS orders it). }
+    T.BoundWorker := W;
+    if (T.TabEntry <> nil) and (T.TabEntry^.Id = T.TabId) then
+      T.TabEntry^.BoundOsThread := FibreOsThreadId();
+    FiberEntryFlag(T.TabEntry, T.TabId, FFLAG_BOUND, True);
+  end;
+  T.BindCount := T.BindCount + 1;
+end;
+
+function FiberUnbind: Boolean;
+var
+  W: TWorker;
+  T: TFiberTask;
+begin
+  W := FiberWorker();
+  if W = nil then
+    Exit(True);
+  T := W.Current;
+  if T = nil then
+    Exit(True);
+  if T.BindCount <= 0 then
+    Exit(False);
+  T.BindCount := T.BindCount - 1;
+  if T.BindCount = 0 then
+  begin
+    FiberEntryFlag(T.TabEntry, T.TabId, FFLAG_BOUND, False);
+    if (T.TabEntry <> nil) and (T.TabEntry^.Id = T.TabId) then
+      T.TabEntry^.BoundOsThread := 0;
+    T.BoundWorker := nil;
+  end;
+  Result := True;
+end;
+
+function FiberBindDepth: Int;
+var
+  W: TWorker;
+begin
+  W := FiberWorker();
+  if (W = nil) or (W.Current = nil) then
+    Exit(0);
+  Result := W.Current.BindCount;
+end;
+
+function BoundDelayedCount: Int64;
+begin
+  Result := _AtomicAddInt64(@GBoundDelayed, 0);
 end;
 
 { Idle-park via the reactor.  Convert the ns budget to an epoll timeout in ms
@@ -1751,6 +1886,57 @@ end;
 
 { --- per-worker scheduling loop -------------------------------------------- }
 
+{ --- pinned queue (card B5) -------------------------------------------------- }
+
+{ Queue a ready BOUND task on its worker's pinned queue.  Any thread may push.
+  When the worker is running another fibre right now, the bound fibre has to
+  wait for it: that is counted. }
+procedure PinnedPush(AW: TWorker; ATask: TFiberTask);
+begin
+  if AW.Current <> nil then
+    _AtomicAddInt64(@GBoundDelayed, 1);
+  pthread_mutex_lock(@AW.PinnedMtx[0]);
+  ATask.NextReady := nil;
+  if AW.PinnedTail = nil then
+    AW.PinnedHead := Pointer(ATask)
+  else
+    TFiberTask(AW.PinnedTail).NextReady := ATask;
+  AW.PinnedTail := Pointer(ATask);
+  pthread_mutex_unlock(@AW.PinnedMtx[0]);
+end;
+
+{ Pop the oldest task of AW's pinned queue as a RAW pointer (see
+  InjectorPopRaw), or nil.  Owner-only. }
+function PinnedPop(AW: TWorker): Pointer;
+var
+  T: TFiberTask;
+begin
+  if AW.PinnedHead = nil then
+    Exit(nil);                 { unlocked peek: a missed push is woken for }
+  pthread_mutex_lock(@AW.PinnedMtx[0]);
+  T := TFiberTask(AW.PinnedHead);
+  if T <> nil then
+  begin
+    AW.PinnedHead := Pointer(T.NextReady);
+    if AW.PinnedHead = nil then
+      AW.PinnedTail := nil;
+    T.NextReady := nil;
+  end;
+  Result := Pointer(T);
+  pthread_mutex_unlock(@AW.PinnedMtx[0]);
+end;
+
+{ Make a task ready on its OWNING worker AW (the caller is that worker's
+  thread): a bound task goes to the pinned queue, any other to the stealable
+  deque. }
+procedure McPushOwn(AW: TWorker; ATask: TFiberTask);
+begin
+  if ATask.BoundWorker <> nil then
+    PinnedPush(ATask.BoundWorker, ATask)
+  else
+    AW.Deque.PushBottom(Pointer(ATask));
+end;
+
 { Move every timer whose deadline has passed onto the worker's own deque.
   Owner-only. }
 procedure McDrainDueTimers(AW: TWorker; ANowNs: Int64);
@@ -1790,7 +1976,7 @@ begin
       T := Victims[I];
       AW.Timers.Remove(T);
       T.State := fsReady;
-      AW.Deque.PushBottom(Pointer(T));
+      McPushOwn(AW, T);
     end;
   finally
     Victims.Free();
@@ -1837,8 +2023,19 @@ begin
     AW.Handoff := nil;
     Exit(P);
   end;
-  { 2. Local deque. }
+  { 2. Bound fibres pinned to this worker and the local deque, alternating
+       which is tried first so neither starves the other. }
+  AW.PickTick := AW.PickTick + 1;
+  if (AW.PickTick and 1) = 0 then
+  begin
+    P := PinnedPop(AW);
+    if P <> nil then
+      Exit(P);
+  end;
   P := AW.Deque.PopBottom();
+  if P <> nil then
+    Exit(P);
+  P := PinnedPop(AW);
   if P <> nil then
     Exit(P);
   { 3. Steal from a random peer (a few attempts). }
@@ -1977,7 +2174,7 @@ begin
         the fiber's stack, so it is safe to make it stealable: re-enqueue it on
         THIS worker's deque.  (fsSleeping is handled by the timer heap; the
         fiber parked itself there before switching.) }
-      AW.Deque.PushBottom(Pointer(T))
+      McPushOwn(AW, T)
     else if T.State = fsBlocked then
       { The fiber parked on a sync primitive (FiberParkCurrent).  Settle the
         park handshake now that the context is saved: either it stays off-queue
