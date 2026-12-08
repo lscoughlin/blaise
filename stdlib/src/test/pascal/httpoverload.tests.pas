@@ -16,6 +16,7 @@
     * TestHookReplacesRefusal              - the hook changes the refusal
     * TestKeepAliveCountsOnce              - one keep-alive connection = one count
     * TestPoolRefusalWhenQueueFull         - the queue is full; complete 503
+    * TestKeepAliveLatencyMedian           - 200 keep-alive requests, median < 20 ms
     * TestDestroyCancelsIdleKeepAlive      - Destroy (on a fibre) closes an idle connection
     * TestOpenFileLimitClampsCap           - a lowered soft NOFILE limit clamps the cap
                                              and calls OnFdLimit (POSIX; skipped on Windows)
@@ -46,6 +47,10 @@ type
     procedure TestDestroyCancelsIdleKeepAlive;
     procedure TestOpenFileLimitClampsCap;
     procedure TestOpenFileLimitAboveCapUnchanged;
+    { 200 sequential keep-alive requests on one connection: the median request
+      latency stays under 20 ms.  A keep-alive response written as several small
+      sends stalls for the delayed ACK (about 40 ms per request) under Nagle. }
+    procedure TestKeepAliveLatencyMedian;
   end;
 
   { A fibre of the default (single-worker) scheduler resumed by ANOTHER thread
@@ -70,6 +75,18 @@ type
     procedure Handle(ARequest: THttpRequest; AResponse: THttpResponse);
   end;
 
+  { Records whether TCP_NODELAY is set on the connection the server accepted. }
+  TNoDelayRecordHandler = class(IConnHandler)
+    procedure Handle(AConn: TTcpConn);
+  end;
+
+  { TCP_NODELAY on the sockets the fiber TCP server accepts and the fiber client
+    connects (the paths THttpFiberServer and TTcpClient use). }
+  TNoDelayFiberTests = class(TTestCase)
+  published
+    procedure TestAcceptedAndConnectedHaveNoDelay;
+  end;
+
 implementation
 
 const
@@ -89,6 +106,11 @@ var
   GHookReason: Int32;
   GFreed: Boolean;
   GKeep: TTcpConn;
+  GNdServer: TTcpServer;
+  GNdHandler: IConnHandler;
+  GNdAccepted: Boolean;
+  GNdConnected: Boolean;
+  GNdDone: Boolean;
 
 procedure TOvPathHandler.Handle(ARequest: THttpRequest; AResponse: THttpResponse);
 begin
@@ -875,7 +897,138 @@ begin
   AssertEquals('every timed read got its byte', 0, Pending);
 end;
 
+const
+  LAT_REQUESTS = 200;
+  LAT_MEDIAN_LIMIT_NS = 20000000;
+
+var
+  GLatNs: array of Int64;
+  GLatCount: Int;
+
+{ One keep-alive connection, LAT_REQUESTS sequential requests, each timed from
+  the write of the request to the last body byte.  Every wait is bounded by the
+  client read timeout of OvConnect. }
+procedure LatencyControllerFiber(AArg: Pointer);
+var
+  K: TTcpConn;
+  I: Int;
+  T0, T1: Int64;
+  Raw: string;
+begin
+  GLatCount := 0;
+  K := OvConnect(GPort);
+  if K = nil then
+  begin
+    GServer.Stop();
+    Exit;
+  end;
+  for I := 0 to LAT_REQUESTS - 1 do
+  begin
+    T0 := MonotonicNowNs();
+    K.Write(OvGet('/lat', True));
+    Raw := ReadOneResponse(K);
+    T1 := MonotonicNowNs();
+    if not EndsStr('path=/lat', Raw) then
+      Break;
+    GLatNs[GLatCount] := T1 - T0;
+    GLatCount := GLatCount + 1;
+  end;
+  K.Free();
+  GServer.Stop();
+end;
+
+procedure THttpOverloadTests.TestKeepAliveLatencyMedian;
+var
+  Sorted: array of Int64;
+  I, J: Int;
+  Key, Median: Int64;
+begin
+  SetLength(GLatNs, LAT_REQUESTS);
+  GPort := PickPort();
+  GServer := THttpFiberServer.Create(GPort);
+  AssertTrue('start', GServer.Start());
+  GApp := TOvPathHandler.Create();
+  SpawnFiber(@ServerFiber, nil);
+  SpawnFiber(@LatencyControllerFiber, nil);
+  RunScheduler();
+
+  AssertEquals('every keep-alive request answered', LAT_REQUESTS, GLatCount);
+  SetLength(Sorted, GLatCount);
+  for I := 0 to GLatCount - 1 do
+  begin
+    Key := GLatNs[I];
+    J := I - 1;
+    while J >= 0 do
+    begin
+      if Sorted[J] <= Key then
+        Break;
+      Sorted[J + 1] := Sorted[J];
+      J := J - 1;
+    end;
+    Sorted[J + 1] := Key;
+  end;
+  Median := Sorted[GLatCount div 2];
+  AssertTrue('median request latency under 20 ms (was ' +
+    IntToStr(Median div 1000) + ' us)', Median < LAT_MEDIAN_LIMIT_NS);
+  ResetScheduler();
+  GServer.Free();
+  GApp := nil;
+end;
+
+procedure TNoDelayRecordHandler.Handle(AConn: TTcpConn);
+begin
+  GNdAccepted := GetNoDelay(AConn.Fd);
+  GNdDone := True;
+end;
+
+procedure NdServerFiber(AArg: Pointer);
+begin
+  GNdServer.Serve(GNdHandler);
+end;
+
+procedure NdClientFiber(AArg: Pointer);
+var
+  K: TTcpConn;
+  Steps: Int;
+begin
+  K := OvConnect(GPort);
+  if K <> nil then
+  begin
+    GNdConnected := GetNoDelay(K.Fd);
+    K.Free();
+  end;
+  Steps := 0;
+  while (not GNdDone) and (Steps < WAIT_STEPS) do
+  begin
+    FiberSleep(1);
+    Steps := Steps + 1;
+  end;
+  GNdServer.Stop();
+end;
+
+procedure TNoDelayFiberTests.TestAcceptedAndConnectedHaveNoDelay;
+begin
+  GNdAccepted := False;
+  GNdConnected := False;
+  GNdDone := False;
+  GPort := PickPort();
+  GNdServer := TTcpServer.Create(GPort);
+  AssertTrue('start', GNdServer.Start());
+  GNdHandler := TNoDelayRecordHandler.Create();
+  SpawnFiber(@NdServerFiber, nil);
+  SpawnFiber(@NdClientFiber, nil);
+  RunScheduler();
+
+  AssertTrue('the server handled one connection', GNdDone);
+  AssertTrue('accepted socket has TCP_NODELAY', GNdAccepted);
+  AssertTrue('connected socket has TCP_NODELAY', GNdConnected);
+  ResetScheduler();
+  GNdServer.Free();
+  GNdHandler := nil;
+end;
+
 initialization
+  RegisterTest(TNoDelayFiberTests);
   RegisterTest(THttpOverloadTests);
   RegisterTest(TCrossThreadWakeTests);
 

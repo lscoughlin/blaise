@@ -106,6 +106,21 @@ output.  Then, for each mode run:
 * Counts are in one process; a 503 is counted when the client reads it, so a
   refusal the client never reads shows as an error.
 
+== Keep-alive latency and TCP_NODELAY
+
+A keep-alive response used to leave the server as two sends, the head and then
+the body.  With Nagle's algorithm on, the body waited for the ACK of the head,
+and the client's delayed ACK held that back for about 40 ms, so keep-alive
+requests showed a median latency near 41 ms over loopback while `Connection:
+close` requests showed about 1 ms.  The fix has two parts: every accepted and
+connected TCP socket has TCP_NODELAY set (`SetNoDelay` in `Net.Sockets`), and a
+keep-alive response of up to 64 KiB is sent in one write.
+
+On the Linux host, the run `--clients 4 --requests 50 --mode on` moved from a
+p50 of about 41 ms before the change to about 0.2 ms after it.  That is one
+host and one run, recorded here only as the reason for the change; it is not
+a benchmark result.
+
 == Smoke run
 
 A small run that checks the harness builds and reports.  It is not a benchmark:
