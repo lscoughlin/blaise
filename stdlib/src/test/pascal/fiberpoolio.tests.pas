@@ -314,6 +314,12 @@ var
   I: Int;
   Soft: UInt64;
 begin
+  {$IFDEF DARWIN}
+  { macOS caps the accept backlog at 128; a connection that overflows it is reset
+    after its connect has already succeeded, which is not what this test probes }
+  if AClients > 100 then
+    AClients := 100;
+  {$ENDIF}
   Soft := RaiseFdLimit(UInt64(2 * AClients + 200));
   if (Soft = 0) or (Soft < UInt64(2 * AClients + 100)) then
     AClients := Int((Soft - 100) div 2);
