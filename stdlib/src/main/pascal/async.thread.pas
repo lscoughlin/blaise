@@ -812,15 +812,14 @@ finalization
     WaitFor on a TThread) gets no thread-exit hook, so its handle and the
     cancel token it owns would be left to the process; release them here. }
   FinishRoot(GMainCtxId);
-
-finalization
   { The unit's globals are released with this unit, but the thread-exit hook
     RootExitHook still runs afterwards on the main thread (macOS: dyld's TLV
     finalisers run from exit(), after main_exit).  It would walk GReg, a block
     by then freed and possibly unmapped (a registry past 256 entries is a
     large mapping).  Finish this thread's own root handle now, while the
-    registry is valid, then empty the registry so a later hook finds nothing. }
-  if CtxRoot() <> nil then
+    registry is valid (when it is not the main context finished above), then
+    empty the registry so a later hook finds nothing. }
+  if (CtxRoot() <> nil) and (CtxRoot()^.Id <> GMainCtxId) then
     FinishRoot(CtxRoot()^.Id);
   pthread_mutex_lock(@GRegMtx[0]);
   GRegN := 0;
