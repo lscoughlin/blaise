@@ -9,25 +9,30 @@
 unit async.sync;
 
 // L1 of the fiber runtime (docs/async-networking-design.adoc, [#scheduler],
-// "Fiber-aware synchronisation"): primitives that PARK the fiber, not the OS
-// thread.  A raw pthread_mutex held across a fiber suspension would block the
-// whole worker (and every other fiber on it) — a deadlock-class bug.  These
-// objects instead suspend the fiber via the scheduler's park/resume seam
-// (async.fibers FiberParkCurrent / FiberResume) and never hold an OS lock
-// across a suspension.
+// "Fiber-aware synchronisation").  Each object keeps its state under a BRIEF
+// pthread_mutex that is never held across a suspension, and waits through the
+// shared caller-aware wait queue (async.wait, card B2).  The caller decides how
+// it waits:
 //
-//   * TFiberMutex      — mutual exclusion between fibers.
+//   * a scheduled fibre parks and frees its worker;
+//   * any other caller (a dedicated fibre, an attached root context: an OS
+//     thread that is not a scheduled fibre) blocks its OS thread.
+//
+// Every wait is a cancellation point: a pending cancellation raises
+// EFiberCancelled once, at the wait that observes it (card B1, and the token
+// of an OS context).  A waiter that is cancelled leaves the queue; the object's
+// state, not the wakeup, is the truth, so the object stays usable.
+//
+//   * TFiberMutex      — mutual exclusion (a wrapper over TMutex, card B3).
 //   * TFiberEvent      — a one-to-many signal (manual- or auto-reset).
-//   * TFiberWaitGroup  — join on a dynamic set of fibers (Add/Done/Wait).
+//   * TFiberWaitGroup  — join on a dynamic set of callers (Add/Done/Wait).
 //   * TChannel<T>      — a Go-style bounded/unbounded hand-off channel.
 //
-// Each object uses a BRIEF, non-suspending pthread_mutex to protect its own
-// state + waiter list; the design explicitly permits that ("brief,
-// non-suspending critical sections may still use a raw pthread mutex").  The
-// waiter list stores TFiberTask handles; parking a fiber records the current
-// task under the lock, then releases the lock, then parks — a waker pops a
-// waiter under the lock and resumes it.  The park/resume handshake in
-// async.fibers closes the lost-wakeup window.
+// Wakeups are issued while the object's own lock is held, so a broadcast is
+// atomic with the state it publishes.  A wakeup is only a hint to re-check
+// that state: a waiter that is woken but finds nothing to take re-registers,
+// and a wakeup handed on by a cancelled waiter is never lost, because the
+// state remains set for the next waiter.
 //
 // NATIVE BACKEND ONLY (async.fibers pulls in the inline-asm context leaf).
 
@@ -35,12 +40,12 @@ interface
 
 uses
   SysUtils, generics.collections, async.fibers, async.fibers.context,
-  async.mutex;
+  async.mutex, async.wait;
 
 type
-  { A FIFO of parked fibers, guarded by the owning object's lock.  Backed by
-    TQueue so Push/Pop are O(1) — a TList with Delete(0) is O(n) per pop and
-    turns a channel with thousands of parked senders into O(n^2). }
+  { Former private FIFO of parked fibres (park/resume handshake).  No object in
+    this unit uses it any more: every object waits through async.wait's
+    TWaitQueue (card B6).  Kept declared so that the interface is unchanged. }
   TWaiterQueue = class
   private
     FItems: TQueue<TFiberTask>;
@@ -66,16 +71,20 @@ type
     procedure Unlock;
   end;
 
-  { Fiber-aware event.  Wait parks until Signal.  With auto-reset, Signal wakes
-    exactly one waiter and the event stays unset; otherwise Signal wakes all
-    current waiters and latches set (Wait then returns immediately until
-    Reset). }
+  { Event.  Wait blocks (parks a fibre, blocks an OS-thread caller) until a
+    Signal.  With auto-reset, Signal releases exactly one waiter and the event
+    stays unset; a Signal with no waiter is latched for the next Wait.
+    Otherwise Signal releases all current waiters and latches set (Wait then
+    returns immediately until Reset).  Wait raises EFiberCancelled when the
+    caller is cancelled; the event stays usable. }
   TFiberEvent = class
   private
     FMtx: array[0..7] of Int64;
-    FSet: Boolean;
+    FSet: Boolean;          { manual: latched; auto: a signal no waiter took }
+    FHinted: Int;           { auto: wakeups handed to waiters, not yet taken }
+    FGen: Int;              { manual: bumped by every Signal }
     FAutoReset: Boolean;
-    FWaiters: TWaiterQueue;
+    FWaiters: TWaitQueue;
   public
     constructor Create(AAutoReset: Boolean = False);
     destructor Destroy; override;
@@ -84,13 +93,16 @@ type
     procedure Reset;
   end;
 
-  { Fiber-aware wait group (Go sync.WaitGroup / a latch).  Add raises the
-    counter, Done lowers it, Wait parks until it reaches zero. }
+  { Wait group (Go sync.WaitGroup / a latch).  Add raises the counter, Done
+    lowers it, Wait blocks until it reaches zero (parks a fibre, blocks an
+    OS-thread caller).  Wait raises EFiberCancelled when the caller is
+    cancelled. }
   TFiberWaitGroup = class
   private
     FMtx: array[0..7] of Int64;
     FCount: Int;
-    FWaiters: TWaiterQueue;
+    FGen: Int;                    { bumped each time the count reaches zero }
+    FWaiters: TWaitQueue;
   public
     constructor Create;
     destructor Destroy; override;
@@ -170,17 +182,19 @@ type
     property FailMessage: string read FFailMessage;
   end;
 
-  { Go-style channel of T.  Capacity 0 or more: Send parks when the buffer is
-    full (bounded backpressure), Recv parks when it is empty.  A capacity of
-    -1 means unbounded (Send never parks).  Fiber-to-fiber hand-off. }
+  { Go-style channel of T.  Capacity 0 or more: Send blocks when the buffer is
+    full (bounded backpressure), Recv blocks when it is empty.  A capacity of
+    -1 means unbounded (Send never blocks).  Either side may be a fibre or an
+    OS-thread caller; a blocked caller raises EFiberCancelled when cancelled.
+    Close wakes every blocked sender and receiver. }
   TChannel<T> = class
   private
     FMtx: array[0..7] of Int64;
     FBuf: TQueue<T>;
     FCap: Int;                { >= 0 bounded, < 0 unbounded }
     FClosed: Boolean;
-    FSenders: TWaiterQueue;       { parked because full }
-    FReceivers: TWaiterQueue;     { parked because empty }
+    FSenders: TWaitQueue;         { blocked because full }
+    FReceivers: TWaitQueue;       { blocked because empty }
   public
     constructor Create(ACapacity: Int = 0);
     destructor Destroy; override;
@@ -260,8 +274,10 @@ constructor TFiberEvent.Create(AAutoReset: Boolean);
 begin
   pthread_mutex_init(@Self.FMtx[0], nil);
   Self.FSet := False;
+  Self.FHinted := 0;
+  Self.FGen := 0;
   Self.FAutoReset := AAutoReset;
-  Self.FWaiters := TWaiterQueue.Create();
+  Self.FWaiters := TWaitQueue.Create();
 end;
 
 destructor TFiberEvent.Destroy;
@@ -271,64 +287,77 @@ begin
   inherited Destroy();
 end;
 
+{ Auto-reset: a waiter takes a latched signal (FSet) or a wakeup that was
+  handed to a waiter and not yet taken (FHinted).  A waiter woken by a hint
+  re-checks, so a hint taken by a barging caller sends it back to sleep.  A
+  hint whose waiter was cancelled stays counted, so the next Wait takes it.
+  Manual-reset: a waiter returns only when a Signal has bumped FGen since it
+  registered; a wakeup that carries no Signal (handed on by a cancelled
+  waiter) makes it register again. }
 procedure TFiberEvent.Wait;
 var
-  T: TFiberTask;
+  W: TWaiter;
+  Gen: Int;
 begin
-  pthread_mutex_lock(@Self.FMtx[0]);
-  if Self.FSet then
+  while True do
   begin
-    { Auto-reset consumes the signal; manual-reset stays latched. }
+    pthread_mutex_lock(@Self.FMtx[0]);
     if Self.FAutoReset then
-      Self.FSet := False;
+    begin
+      if Self.FSet then
+      begin
+        Self.FSet := False;
+        pthread_mutex_unlock(@Self.FMtx[0]);
+        Exit;
+      end;
+      if Self.FHinted > 0 then
+      begin
+        Self.FHinted := Self.FHinted - 1;
+        pthread_mutex_unlock(@Self.FMtx[0]);
+        Exit;
+      end;
+    end
+    else if Self.FSet then
+    begin
+      pthread_mutex_unlock(@Self.FMtx[0]);
+      Exit;
+    end;
+    Gen := Self.FGen;
+    W := Self.FWaiters.Enqueue();
     pthread_mutex_unlock(@Self.FMtx[0]);
-    Exit;
+    W.Wait(-1);
+    if not Self.FAutoReset then
+    begin
+      pthread_mutex_lock(@Self.FMtx[0]);
+      if Self.FGen <> Gen then
+      begin
+        pthread_mutex_unlock(@Self.FMtx[0]);
+        Exit;
+      end;
+      pthread_mutex_unlock(@Self.FMtx[0]);
+    end;
   end;
-  T := CurrentFiberTask();
-  if T = nil then
-  begin
-    pthread_mutex_unlock(@Self.FMtx[0]);
-    Exit;                     { off-scheduler: nothing to park }
-  end;
-  Self.FWaiters.Push(T);
-  pthread_mutex_unlock(@Self.FMtx[0]);
-  FiberParkCurrent();
 end;
 
 procedure TFiberEvent.Signal;
-var
-  Next: TFiberTask;
-  Woken: TList<TFiberTask>;
-  I: Int;
 begin
   pthread_mutex_lock(@Self.FMtx[0]);
   if Self.FAutoReset then
   begin
-    { Wake exactly one; if none waiting, latch the signal for the next Wait. }
-    Next := Self.FWaiters.Pop();
-    if Next = nil then
+    { Hand one wakeup to the first live waiter; with none, latch the signal.
+      The count is taken under the lock, before any waiter can run again. }
+    if Self.FWaiters.WakeOne() then
+      Self.FHinted := Self.FHinted + 1
+    else
       Self.FSet := True;
-    pthread_mutex_unlock(@Self.FMtx[0]);
-    if Next <> nil then
-      FiberResume(Next);
-    Exit;
+  end
+  else
+  begin
+    Self.FSet := True;
+    Self.FGen := Self.FGen + 1;
+    Self.FWaiters.WakeAll();
   end;
-  { Manual-reset: latch set and wake every current waiter. }
-  Self.FSet := True;
-  Woken := TList<TFiberTask>.Create();
-  try
-    Next := Self.FWaiters.Pop();
-    while Next <> nil do
-    begin
-      Woken.Add(Next);
-      Next := Self.FWaiters.Pop();
-    end;
-    pthread_mutex_unlock(@Self.FMtx[0]);
-    for I := 0 to Woken.Count - 1 do
-      FiberResume(Woken[I]);
-  finally
-    Woken.Free();
-  end;
+  pthread_mutex_unlock(@Self.FMtx[0]);
 end;
 
 procedure TFiberEvent.Reset;
@@ -344,7 +373,8 @@ constructor TFiberWaitGroup.Create;
 begin
   pthread_mutex_init(@Self.FMtx[0], nil);
   Self.FCount := 0;
-  Self.FWaiters := TWaiterQueue.Create();
+  Self.FGen := 0;
+  Self.FWaiters := TWaitQueue.Create();
 end;
 
 destructor TFiberWaitGroup.Destroy;
@@ -362,38 +392,25 @@ begin
 end;
 
 procedure TFiberWaitGroup.Done;
-var
-  Next: TFiberTask;
-  Woken: TList<TFiberTask>;
-  I: Int;
 begin
   pthread_mutex_lock(@Self.FMtx[0]);
   Self.FCount := Self.FCount - 1;
-  if Self.FCount > 0 then
+  if Self.FCount <= 0 then
   begin
-    pthread_mutex_unlock(@Self.FMtx[0]);
-    Exit;
+    { Reached zero: release every waiter, under the lock, with the count. }
+    Self.FGen := Self.FGen + 1;
+    Self.FWaiters.WakeAll();
   end;
-  { Reached zero: wake all waiters. }
-  Woken := TList<TFiberTask>.Create();
-  try
-    Next := Self.FWaiters.Pop();
-    while Next <> nil do
-    begin
-      Woken.Add(Next);
-      Next := Self.FWaiters.Pop();
-    end;
-    pthread_mutex_unlock(@Self.FMtx[0]);
-    for I := 0 to Woken.Count - 1 do
-      FiberResume(Woken[I]);
-  finally
-    Woken.Free();
-  end;
+  pthread_mutex_unlock(@Self.FMtx[0]);
 end;
 
+{ A waiter returns once the count has reached zero since it registered (FGen
+  moved).  A wakeup without that change (handed on by a cancelled waiter) makes
+  it register again. }
 procedure TFiberWaitGroup.Wait;
 var
-  T: TFiberTask;
+  W: TWaiter;
+  Gen: Int;
 begin
   pthread_mutex_lock(@Self.FMtx[0]);
   if Self.FCount <= 0 then
@@ -401,15 +418,21 @@ begin
     pthread_mutex_unlock(@Self.FMtx[0]);
     Exit;
   end;
-  T := CurrentFiberTask();
-  if T = nil then
-  begin
-    pthread_mutex_unlock(@Self.FMtx[0]);
-    Exit;
-  end;
-  Self.FWaiters.Push(T);
+  Gen := Self.FGen;
+  W := Self.FWaiters.Enqueue();
   pthread_mutex_unlock(@Self.FMtx[0]);
-  FiberParkCurrent();
+  while True do
+  begin
+    W.Wait(-1);
+    pthread_mutex_lock(@Self.FMtx[0]);
+    if Self.FGen <> Gen then
+    begin
+      pthread_mutex_unlock(@Self.FMtx[0]);
+      Exit;
+    end;
+    W := Self.FWaiters.Enqueue();
+    pthread_mutex_unlock(@Self.FMtx[0]);
+  end;
 end;
 
 { --- TTaskGroup ----------------------------------------------------------- }
@@ -691,8 +714,8 @@ begin
   Self.FBuf := TQueue<T>.Create();
   Self.FCap := ACapacity;
   Self.FClosed := False;
-  Self.FSenders := TWaiterQueue.Create();
-  Self.FReceivers := TWaiterQueue.Create();
+  Self.FSenders := TWaitQueue.Create();
+  Self.FReceivers := TWaitQueue.Create();
 end;
 
 destructor TChannel<T>.Destroy;
@@ -704,10 +727,14 @@ begin
   inherited Destroy();
 end;
 
+{ Every state change (an item buffered, a slot freed, Close) is made under the
+  channel's lock and hints one waiter, or every waiter for Close.  A woken
+  caller re-checks the buffer and FClosed, so a hint that a barging caller
+  already used sends it back to sleep, and a hint handed on by a cancelled
+  waiter finds the state it needs still in place. }
 function TChannel<T>.Send(const AValue: T): Boolean;
 var
-  T2: TFiberTask;
-  Rcv: TFiberTask;
+  W: TWaiter;
 begin
   while True do
   begin
@@ -722,34 +749,21 @@ begin
        or (Self.FReceivers.Count() > 0) then
     begin
       Self.FBuf.Enqueue(AValue);
-      { A parked receiver can now make progress. }
-      Rcv := Self.FReceivers.Pop();
-      pthread_mutex_unlock(@Self.FMtx[0]);
-      if Rcv <> nil then
-        FiberResume(Rcv);
-      Exit(True);
-    end;
-    { Full and no receiver waiting: park this sender and retry on resume. }
-    T2 := CurrentFiberTask();
-    if T2 = nil then
-    begin
-      { Off-scheduler: cannot park.  Buffer anyway (degrade to unbounded) so a
-        non-fiber producer does not deadlock. }
-      Self.FBuf.Enqueue(AValue);
+      { A blocked receiver can now make progress. }
+      Self.FReceivers.WakeOne();
       pthread_mutex_unlock(@Self.FMtx[0]);
       Exit(True);
     end;
-    Self.FSenders.Push(T2);
+    { Full and no receiver waiting: register and wait, then re-check. }
+    W := Self.FSenders.Enqueue();
     pthread_mutex_unlock(@Self.FMtx[0]);
-    FiberParkCurrent();
-    { Loop: re-check conditions after being resumed. }
+    W.Wait(-1);
   end;
 end;
 
 function TChannel<T>.Recv(out AValue: T): Boolean;
 var
-  T2: TFiberTask;
-  Snd: TFiberTask;
+  W: TWaiter;
 begin
   while True do
   begin
@@ -757,11 +771,9 @@ begin
     if Self.FBuf.Count > 0 then
     begin
       AValue := Self.FBuf.Dequeue();
-      { A parked sender now has room. }
-      Snd := Self.FSenders.Pop();
+      { A blocked sender now has room. }
+      Self.FSenders.WakeOne();
       pthread_mutex_unlock(@Self.FMtx[0]);
-      if Snd <> nil then
-        FiberResume(Snd);
       Exit(True);
     end;
     if Self.FClosed then
@@ -769,47 +781,20 @@ begin
       pthread_mutex_unlock(@Self.FMtx[0]);
       Exit(False);          { closed and drained }
     end;
-    { Empty: park this receiver and retry on resume. }
-    T2 := CurrentFiberTask();
-    if T2 = nil then
-    begin
-      pthread_mutex_unlock(@Self.FMtx[0]);
-      Exit(False);          { off-scheduler: nothing to wait on }
-    end;
-    Self.FReceivers.Push(T2);
+    { Empty: register and wait, then re-check. }
+    W := Self.FReceivers.Enqueue();
     pthread_mutex_unlock(@Self.FMtx[0]);
-    FiberParkCurrent();
+    W.Wait(-1);
   end;
 end;
 
 procedure TChannel<T>.Close;
-var
-  Woken: TList<TFiberTask>;
-  Next: TFiberTask;
-  I: Int;
 begin
   pthread_mutex_lock(@Self.FMtx[0]);
   Self.FClosed := True;
-  Woken := TList<TFiberTask>.Create();
-  try
-    Next := Self.FSenders.Pop();
-    while Next <> nil do
-    begin
-      Woken.Add(Next);
-      Next := Self.FSenders.Pop();
-    end;
-    Next := Self.FReceivers.Pop();
-    while Next <> nil do
-    begin
-      Woken.Add(Next);
-      Next := Self.FReceivers.Pop();
-    end;
-    pthread_mutex_unlock(@Self.FMtx[0]);
-    for I := 0 to Woken.Count - 1 do
-      FiberResume(Woken[I]);
-  finally
-    Woken.Free();
-  end;
+  Self.FSenders.WakeAll();
+  Self.FReceivers.WakeAll();
+  pthread_mutex_unlock(@Self.FMtx[0]);
 end;
 
 function TChannel<T>.Count: Int;
