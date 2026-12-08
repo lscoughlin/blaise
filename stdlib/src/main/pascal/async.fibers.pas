@@ -124,6 +124,12 @@ type
       id).  FiberCancel sets the entry's cancel-pending flag through them. }
     TabEntry: PFibreEntry;
     TabId: UInt64;
+    { Timed park (FiberParkCurrentTimed).  TimedPark is nonzero while the task
+      sits in its worker's timer heap as a timed park; only the heap's owning
+      worker writes it.  TimedOut is set by that worker when the deadline, not
+      a FiberResume, ended the park. }
+    TimedPark: Int32;
+    TimedOut: Boolean;
     constructor Create;
     procedure SetCancelDelivered(AValue: Boolean);
     { EFiberCancelled was already raised once.  Setting it also clears the
@@ -429,6 +435,20 @@ function CurrentFiberTask: TFiberTask;
   raises EFiberCancelled (once) if the task was cancelled while parked. }
 procedure FiberParkCurrent;
 
+{ Park the CURRENT fibre like FiberParkCurrent, but also in the per-pool timer
+  heap (the one FiberSleep uses) for at most AMillis milliseconds, so the
+  scheduler sees the wait: a single-worker RunScheduler sleeps to the deadline
+  instead of reporting a stall.  Returns True when a FiberResume (or a
+  notification already pending) ended the park, False when the deadline did.
+  A FiberResume racing the deadline resumes the fibre exactly once: both claim
+  the park by a CAS on the task's park word.  Cancellation is observed exactly
+  as FiberParkCurrent does (raises EFiberCancelled once; deferred inside
+  NonCancellable, where FiberCancel does not wake the fibre).  The task is
+  published as Blocked in the fibre table.  AMillis <= 0 returns False at once.
+  Off-scheduler it is a no-op returning True.  As with FiberParkCurrent, the
+  caller must have recorded the current task where a waker can find it. }
+function FiberParkCurrentTimed(AMillis: Int64): Boolean;
+
 { Make a parked (fsBlocked) fiber runnable again: push it to a run queue of
   the pool that owns the task and wake a worker of that pool.  Safe to call from any worker thread or the main thread.  A
   task that is not fsBlocked is ignored (idempotent against double-resume). }
@@ -491,11 +511,21 @@ const
                      is NOT yet safely saved.
     PK_PARKED(2)   — the owning worker confirmed the switch completed; the task
                      is off every run queue and safe to enqueue.
-    PK_NOTIFIED(3) — a waker fired; whoever owns the transition enqueues it. }
+    PK_NOTIFIED(3) — a waker fired; whoever owns the transition enqueues it.
+    PK_PARKED_TIMED(4) — PK_PARKED for a TIMED park (FiberParkCurrentTimed): the
+                     task is also in its owning worker's timer heap, which only
+                     that worker may touch.  A waker and the deadline both claim
+                     the park with a CAS from this value to PK_RUNNING; exactly
+                     one wins.  The waker then does NOT enqueue the task: it
+                     bumps the pool's CancelGen and wakes the workers, and the
+                     owning worker's sweep takes the claimed task out of its
+                     heap and enqueues it.  The deadline's winner (the owner's
+                     own drain) marks TimedOut and enqueues it directly. }
   PK_RUNNING  = 0;
   PK_PARKING  = 1;
   PK_PARKED   = 2;
   PK_NOTIFIED = 3;
+  PK_PARKED_TIMED = 4;
 
 type
   TTimeSpec = record
@@ -527,6 +557,8 @@ begin
   Self.NoCancelDepth := 0;
   Self.TabEntry := nil;
   Self.TabId := 0;
+  Self.TimedPark := 0;
+  Self.TimedOut := False;
 end;
 
 procedure TFiberTask.SetCancelDelivered(AValue: Boolean);
@@ -837,6 +869,66 @@ procedure InjectorPush(AP: TSchedPool; ATask: TFiberTask); forward;
   after FiberResume below. }
 function ServiceReactor(AMaxWaitNs: Int64): Int; forward;
 
+{ Enqueue a task on the calling (owning) worker's own run queue. }
+procedure EnqueueOwn(AW: TWorker; ATask: TFiberTask);
+begin
+  if AW.Pool.Multicore then
+    AW.Deque.PushBottom(Pointer(ATask))
+  else
+    AW.RunQ.Push(ATask);
+end;
+
+{ A deadline fired for ATask, which the owning worker has just popped from its
+  timer heap.  A sleeper simply becomes ready.  A timed park first claims the
+  park word (PK_PARKED_TIMED -> PK_RUNNING): winning it means the deadline ended
+  the park (TimedOut); losing means a FiberResume claimed it first.  Either way
+  the task is enqueued here, exactly once. }
+procedure FireTimer(AW: TWorker; ATask: TFiberTask);
+begin
+  if ATask.TimedPark <> 0 then
+  begin
+    if _AtomicCASPtr(@ATask.ParkState, Pointer(PK_PARKED_TIMED),
+         Pointer(PK_RUNNING)) then
+      ATask.TimedOut := True;
+    ATask.TimedPark := 0;
+  end;
+  ATask.State := fsReady;
+  EnqueueOwn(AW, ATask);
+end;
+
+{ Take every timed park that a FiberResume has already claimed out of the
+  owner's timer heap and enqueue it.  Owner-only: the heap is the owning
+  worker's.  Run when the pool's CancelGen changed (FiberResume bumps it). }
+procedure SweepClaimedTimed(AW: TWorker);
+var
+  I: Int;
+  Victims: TList<TFiberTask>;
+  T: TFiberTask;
+begin
+  if AW.Timers.Count = 0 then
+    Exit;
+  Victims := TList<TFiberTask>.Create();
+  try
+    for I := 0 to AW.Timers.Count - 1 do
+    begin
+      T := AW.Timers.HeapItem(I);
+      if (T.TimedPark <> 0) and
+         (_AtomicAddInt64(@T.ParkState, 0) <> PK_PARKED_TIMED) then
+        Victims.Add(T);
+    end;
+    for I := 0 to Victims.Count - 1 do
+    begin
+      T := Victims[I];
+      AW.Timers.Remove(T);
+      T.TimedPark := 0;
+      T.State := fsReady;
+      EnqueueOwn(AW, T);
+    end;
+  finally
+    Victims.Free();
+  end;
+end;
+
 procedure SchedFiberEntry(AArg: Pointer);
 var
   W: TWorker;
@@ -947,6 +1039,8 @@ var
   W: TWorker;
   T: TFiberTask;
   NowNs: Int64;
+  Gen, LastGen: Int;
+  Settled: Boolean;
 begin
   W := NeedSingleWorker(GDefaultPool);
   if W.Running then
@@ -960,6 +1054,7 @@ begin
   end;
   W.Running := True;
   GTLSingleRunner := True;
+  LastGen := -1;
   while W.LiveCount > 0 do
   begin
     { Move every due timer to the run queue. }
@@ -967,8 +1062,15 @@ begin
     while (W.Timers.Count > 0) and (W.Timers.PeekMin().Deadline <= NowNs) do
     begin
       T := W.Timers.PopMin();
-      T.State := fsReady;
-      W.RunQ.Push(T);
+      FireTimer(W, T);
+    end;
+    { A FiberResume that claimed a timed park bumped the generation: take the
+      claimed parks out of the heap. }
+    Gen := _AtomicAddInt32(@W.Pool.CancelGen, 0);
+    if Gen <> LastGen then
+    begin
+      LastGen := Gen;
+      SweepClaimedTimed(W);
     end;
     T := W.RunQ.Pop();
     if T = nil then
@@ -1017,10 +1119,21 @@ begin
       { The fiber parked on a sync primitive.  Settle the handshake: if a
         resume fired during the switch (PK_NOTIFIED), re-enqueue; else it stays
         cleanly parked (PK_PARKED) until a later FiberResume. }
-      if _AtomicCASPtr(@T.ParkState, Pointer(PK_PARKING), Pointer(PK_PARKED)) then
+      if T.TimedPark <> 0 then
+        Settled := _AtomicCASPtr(@T.ParkState, Pointer(PK_PARKING),
+                                 Pointer(PK_PARKED_TIMED))
+      else
+        Settled := _AtomicCASPtr(@T.ParkState, Pointer(PK_PARKING),
+                                 Pointer(PK_PARKED));
+      if Settled then
         { cleanly parked, off queue }
       else
       begin
+        if T.TimedPark <> 0 then
+        begin
+          W.Timers.Remove(T);
+          T.TimedPark := 0;
+        end;
         T.ParkState := PK_RUNNING;
         T.State := fsReady;
         W.RunQ.Push(T);
@@ -1166,6 +1279,44 @@ begin
   ObserveCancel(T);
 end;
 
+function FiberParkCurrentTimed(AMillis: Int64): Boolean;
+var
+  W: TWorker;
+  T: TFiberTask;
+begin
+  W := FiberWorker();
+  if W = nil then
+    Exit(True);               { off-scheduler: caller handles the blocking path }
+  T := W.Current;
+  if T = nil then
+    Exit(True);
+  if AMillis <= 0 then
+    Exit(False);
+
+  { Commit to parking exactly as FiberParkCurrent does; a notification that
+    raced in ends the wait without parking (and without touching the heap). }
+  if not _AtomicCASPtr(@T.ParkState, Pointer(PK_RUNNING), Pointer(PK_PARKING)) then
+  begin
+    T.ParkState := PK_RUNNING;
+    ObserveCancel(T);
+    Exit(True);
+  end;
+
+  { Join this worker's timer heap (the heap FiberSleep uses; this worker is its
+    owner) and park.  The owner settles PK_PARKING to PK_PARKED_TIMED after the
+    switch, so a waker cannot enqueue the task before its context is saved. }
+  T.TimedOut := False;
+  T.Deadline := MonotonicNowNs() + AMillis * Int64(1000000);
+  T.TimedPark := 1;
+  T.State := fsBlocked;
+  W.Timers.Push(T);
+  T.Fib^.ParkAs := FST_BLOCKED;
+  FiberSwitch(T.Fib, W.SchedFib);
+  T.ParkState := PK_RUNNING;
+  Result := not T.TimedOut;
+  ObserveCancel(T);
+end;
+
 { Called by the OWNING worker's loop immediately after a fiber's FiberSwitch
   returned with the fiber left fsBlocked.  The context is now saved off the
   fiber stack, so it is finally safe to make the task stealable.  Publish
@@ -1173,7 +1324,16 @@ end;
   Returns True if the task was (re)made runnable and should NOT stay parked. }
 function McSettlePark(AW: TWorker; ATask: TFiberTask): Boolean;
 begin
-  if _AtomicCASPtr(@ATask.ParkState, Pointer(PK_PARKING), Pointer(PK_PARKED)) then
+  if ATask.TimedPark <> 0 then
+  begin
+    if _AtomicCASPtr(@ATask.ParkState, Pointer(PK_PARKING),
+         Pointer(PK_PARKED_TIMED)) then
+      Exit(False);            { cleanly parked, in the heap, still off-queue }
+    AW.Timers.Remove(ATask);  { woken during the switch: leave the heap }
+    ATask.TimedPark := 0;
+  end
+  else if _AtomicCASPtr(@ATask.ParkState, Pointer(PK_PARKING),
+            Pointer(PK_PARKED)) then
     Exit(False);              { cleanly parked, still off-queue }
   { A waker published PK_NOTIFIED while we were switching: take ownership of the
     wake and enqueue on THIS worker's deque (context is saved; we are owner). }
@@ -1184,11 +1344,28 @@ begin
 end;
 
 procedure FiberResume(ATask: TFiberTask);
+var
+  P: TSchedPool;
 begin
   if ATask = nil then
     Exit;
   while True do
   begin
+    { TIMED park: claim it (the deadline races this CAS; one wins).  The task is
+      also in its owner's timer heap, which only the owner may touch, so do not
+      enqueue: publish the claim through the pool's generation and wake the
+      workers; the owner's sweep enqueues it. }
+    if _AtomicCASPtr(@ATask.ParkState, Pointer(PK_PARKED_TIMED),
+         Pointer(PK_RUNNING)) then
+    begin
+      P := ATask.Pool;
+      _AtomicAddInt32(@P.CancelGen, 1);
+      if P.Multicore then
+        WakeAllWorkers(P);
+      if GReactor <> nil then
+        GReactor.Wake();
+      Exit;
+    end;
     { PARKED -> RUNNING + enqueue: the fiber is stably parked off every queue;
       we own the wake and schedule it. }
     if _AtomicCASPtr(@ATask.ParkState, Pointer(PK_PARKED), Pointer(PK_RUNNING)) then
@@ -1529,8 +1706,7 @@ begin
   while (AW.Timers.Count > 0) and (AW.Timers.PeekMin().Deadline <= ANowNs) do
   begin
     T := AW.Timers.PopMin();
-    T.State := fsReady;
-    AW.Deque.PushBottom(Pointer(T));
+    FireTimer(AW, T);
   end;
 end;
 
@@ -1552,7 +1728,7 @@ begin
     for I := 0 to AW.Timers.Count - 1 do
     begin
       T := AW.Timers.HeapItem(I);
-      if CancelPending(T) then
+      if CancelPending(T) and (T.TimedPark = 0) then
         Victims.Add(T);
     end;
     for I := 0 to Victims.Count - 1 do
@@ -1663,6 +1839,7 @@ begin
     begin
       LastCancelGen := Gen;
       McSweepCancelled(AW);
+      SweepClaimedTimed(AW);
     end;
 
     { Cast the raw work-list pointer into the loop's single typed local; its
