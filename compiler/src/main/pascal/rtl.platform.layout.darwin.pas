@@ -295,6 +295,8 @@ function darwin_cond_timedwait_rel(C: Pointer; M: Pointer;
   external name 'pthread_cond_timedwait_relative_np';
 function darwin_cond_broadcast(C: Pointer): Int32;
   external name 'pthread_cond_broadcast';
+procedure darwin_dispatch_once_f(APredicate, AContext, AFn: Pointer);
+  external name 'dispatch_once_f';
 
 const
   PARK_BUCKETS = 64;
@@ -305,6 +307,8 @@ const
   PARK_BUCKET_SIZE = 128;
 
 var
+  { dispatch_once predicate (zero = not yet run) for InitParkBuckets }
+  GParkOnce: Int64;
   GParkBuckets: array[0..PARK_BUCKETS * PARK_BUCKET_SIZE - 1] of Byte;
 
 { the bucket's base address -- plain arithmetic on the byte block, so the
@@ -327,6 +331,23 @@ begin
   end;
 end;
 
+procedure InitParkBucketsOnce(AContext: Pointer);
+begin
+  InitParkBuckets();
+end;
+
+{ The buckets are initialised on first use, exactly once, from whichever thread
+  gets there first.  An initialization section cannot do it: the RTL unit's
+  initialization is not run for a program that only links it (the program's own
+  units' initializations are all that main calls), so the mutexes stayed
+  zero-filled, pthread_mutex_lock and pthread_cond_timedwait_relative_np
+  failed with EINVAL at once, and every park returned immediately: each idle
+  worker of a multicore pool spun at full CPU instead of sleeping. }
+procedure EnsureParkBuckets;
+begin
+  darwin_dispatch_once_f(@GParkOnce, nil, Pointer(@InitParkBucketsOnce));
+end;
+
 function ParkBucketOf(AAddr: Pointer): Int;
 begin
   { words are at least 4-aligned and usually live in distinct records, so
@@ -339,6 +360,7 @@ var
   P, M, C: Pointer;
   W: ^Int32;
 begin
+  EnsureParkBuckets();
   P := ParkBucketBase(ParkBucketOf(AAddr));
   M := Pointer(Int64(P) + PARK_MUTEX_OFF);
   C := Pointer(Int64(P) + PARK_COND_OFF);
@@ -360,6 +382,7 @@ var
 begin
   { ACount is advisory: a broadcast wakes every waiter in the bucket, and
     each re-checks its own word }
+  EnsureParkBuckets();
   P := ParkBucketBase(ParkBucketOf(AAddr));
   M := Pointer(Int64(P) + PARK_MUTEX_OFF);
   darwin_mutex_lock(M);
@@ -496,7 +519,6 @@ initialization
   of the host layout — see the incident note in rtl.platform.layout.freebsd. }
 {$IFDEF DARWIN}
   AssignLayoutDarwin();
-  InitParkBuckets();
 {$ENDIF}
 
 end.

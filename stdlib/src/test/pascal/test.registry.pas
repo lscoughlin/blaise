@@ -43,6 +43,7 @@ uses
   HttpServer.Tests,
   NetTcp.Tests,
   HttpFiber.Tests,
+  FiberPoolIo.Tests,
   Uuid.Tests,
   StrUtils.Tests,
   Scheduler.Tests,

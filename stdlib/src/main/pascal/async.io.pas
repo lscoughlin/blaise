@@ -186,7 +186,8 @@ type
     IoTask: TFiberTask;      { the fiber doing the I/O; resumed on timeout }
     Fired: Boolean;          { the deadline elapsed }
     Cancel: Boolean;         { the I/O finished first; helper should exit }
-    Started: Int32;          { atomic: the helper holds its own reference }
+    Keep: TDeadlineCtx;      { the helper's reference, taken by the spawner and
+                               dropped by the helper when it ends }
     Millis: Int64;
   end;
 
@@ -198,17 +199,20 @@ var
   Ctx: TDeadlineCtx;
 begin
   Ctx := TDeadlineCtx(AArg);
-  _AtomicAddInt32(@Ctx.Started, 1);
   try
-    FiberSleep(Ctx.Millis);
-  except
-    on E: EFiberCancelled do
-      Exit;                  { I/O completed first; nothing to do }
-  end;
-  if not Ctx.Cancel then
-  begin
-    Ctx.Fired := True;
-    FiberResume(Ctx.IoTask);
+    try
+      FiberSleep(Ctx.Millis);
+    except
+      on E: EFiberCancelled do
+        Exit;                { I/O completed first; nothing to do }
+    end;
+    if not Ctx.Cancel then
+    begin
+      Ctx.Fired := True;
+      FiberResume(Ctx.IoTask);
+    end;
+  finally
+    Ctx.Keep := nil;         { the spawner's reference for this helper ends }
   end;
 end;
 
@@ -233,7 +237,14 @@ begin
     Ctx.IoTask := Me;
     Ctx.Fired := False;
     Ctx.Cancel := False;
-    Ctx.Started := 0;
+    { The helper receives Ctx as a bare pointer and only takes its own reference
+      when it first runs.  If this fibre's park is skipped (the readiness was
+      delivered before it parked) it returns, and drops its reference, before the
+      helper has run: the helper would find a freed context.  Keep a reference on
+      the helper's behalf; the helper drops it when it ends.  (Waiting here for
+      the helper to start instead would spin: the yielding fibre sits on top of
+      its worker's deque, ahead of the helper it waits for.) }
+    Ctx.Keep := Ctx;
     Ctx.Millis := ADeadlineMs;
     Helper := SpawnFiber(@DeadlineHelper, Pointer(Ctx));
   end;
@@ -248,14 +259,6 @@ begin
     Ctx.Cancel := True;
     if not Ctx.Fired then
       FiberCancel(Helper);
-    { The helper receives Ctx as a bare pointer and takes its own reference only
-      when it first runs.  If the fd was ready before this fibre ever parked (a
-      reactor poller on another thread can deliver the readiness between the
-      Add and the park, so the park is skipped), the helper has not run yet and
-      this function's release would free Ctx under it.  Let it start: it sees
-      the cancel at once and ends, holding its reference until then. }
-    while _AtomicAddInt32(@Ctx.Started, 0) = 0 do
-      FiberYield();
   end
   else
     Result := True;
