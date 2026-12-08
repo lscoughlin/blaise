@@ -117,9 +117,9 @@ type
     procedure EmitAllTypes;
     procedure EmitGlobalVars;
     procedure EmitFunctionScopes;
-    function ClassOwnerUnit(const AClassName: string): string;
-    function MangledClassSym(const AClassName: string): string;
-    function MethodOwnerSym(const AClassName: string): string;
+    function ClassOwnerUnit(AType: TRecordTypeDesc): string;
+    function MangledClassSym(AType: TRecordTypeDesc): string;
+    function MethodOwnerSym(AType: TRecordTypeDesc): string;
     function AccessorSym(AClass: TRecordTypeDesc; const AMethod: string): string;
     procedure EmitFactsTypes;
     procedure EmitFunctionScopesFromFacts;
@@ -626,25 +626,26 @@ begin
   EmitProperties(AType);
 end;
 
-function TOPDFEmitter.ClassOwnerUnit(const AClassName: string): string;
-var
-  Sym: TSymbol;
+function TOPDFEmitter.ClassOwnerUnit(AType: TRecordTypeDesc): string;
 begin
-  { The unit whose prefix the backend puts on AClassName's symbols, or '' when
+  { The unit whose prefix the backend puts on AType's symbols, or '' when
     they are bare.  Generic instances are ALWAYS bare: the same instance is
     materialised (weak) by every compilation that touches it, so its symbols
     are unit-independent -- TX86_64Backend.ClassSymName, TArm64Backend.ClassSym
-    and PropAccessorSym.  Its Sym.OwningUnit is merely the unit that first
+    and PropAccessorSym.  Its OwningUnit is merely the unit that first
     instantiated it (StrUtils for TList<String>), which a dependent unit's
     section must not name (GH #253).  In WHOLE-PROGRAM mode the program's own
     classes are bare; in UNIT mode there is no program, so even the unit's own
-    classes carry their unit prefix.  System and the RTL units stay bare. }
+    classes carry their unit prefix.  System and the RTL units stay bare.
+
+    The owner is read from the type descriptor, as the backends do, and NOT
+    by looking the class name up in the symbol table: two classes of one name
+    (a program's TWorker and async.fibers.TWorker) would resolve to the same
+    symbol, and the OPDF of a unit object named a vtable that no object
+    defines. }
   Result := '';
-  if Pos('<', AClassName) >= 0 then Exit;
-  if Self.ActiveSymTable() = nil then Exit;
-  Sym := Self.ActiveSymTable().Lookup(AClassName);
-  if Sym = nil then Exit;
-  Result := Sym.OwningUnit;
+  if Pos('<', AType.Name) >= 0 then Exit;
+  Result := AType.OwningUnit;
   if (Result = '') or
      ((FProgram <> nil) and SameText(Result, FProgram.Name)) or
      SameText(Result, 'System') or
@@ -653,35 +654,35 @@ begin
     Result := '';
 end;
 
-function TOPDFEmitter.MangledClassSym(const AClassName: string): string;
+function TOPDFEmitter.MangledClassSym(AType: TRecordTypeDesc): string;
 var
   Owner: string;
 begin
-  { The class part of AClassName's vtable / typeinfo symbol, spelled exactly
+  { The class part of AType's vtable / typeinfo symbol, spelled exactly
     as the backend DEFINES it.  The ISAs differ for a dotted unit: x86-64's
     ClassOwnerPrefix turns the dots into underscores (vtable_My_Unit_TFoo),
     while arm64's ClassPrefixOwner keeps them (vtable_My.Unit_TFoo). }
-  Owner := ClassOwnerUnit(AClassName);
+  Owner := ClassOwnerUnit(AType);
   if Owner = '' then
-    Result := CodegenMangle(AClassName)
+    Result := CodegenMangle(AType.Name)
   else if FTargetArch = 4 then
-    Result := CodegenMangle(Owner) + '_' + CodegenMangle(AClassName)
+    Result := CodegenMangle(Owner) + '_' + CodegenMangle(AType.Name)
   else
-    Result := MangleUnitPrefix(Owner) + CodegenMangle(AClassName);
+    Result := MangleUnitPrefix(Owner) + CodegenMangle(AType.Name);
 end;
 
-function TOPDFEmitter.MethodOwnerSym(const AClassName: string): string;
+function TOPDFEmitter.MethodOwnerSym(AType: TRecordTypeDesc): string;
 var
   Owner: string;
 begin
   { The '<Owner>' part of a method symbol '<Owner>_<Method>'.  Method
     definitions take the semantic pass's MangleUnitPrefix on both ISAs, so a
     dotted unit's dots are always underscores here. }
-  Owner := ClassOwnerUnit(AClassName);
+  Owner := ClassOwnerUnit(AType);
   if Owner = '' then
-    Result := CodegenMangle(AClassName)
+    Result := CodegenMangle(AType.Name)
   else
-    Result := MangleUnitPrefix(Owner) + CodegenMangle(AClassName);
+    Result := MangleUnitPrefix(Owner) + CodegenMangle(AType.Name);
 end;
 
 { The symbol of the property accessor AMethod of AClass, as its DEFINITION is
@@ -705,7 +706,7 @@ begin
       Exit(CodegenMangle(Sym));
     Anc := Anc.Parent;
   end;
-  Result := MethodOwnerSym(AClass.Name) + '_' + AMethod;
+  Result := MethodOwnerSym(AClass) + '_' + AMethod;
 end;
 
 procedure TOPDFEmitter.EmitClass(AType: TRecordTypeDesc);
@@ -746,7 +747,7 @@ begin
   L('    .4byte ' + IntToStr(GetOrAllocTypeID(CName)) + '  # TypeID');
   L('    .4byte ' + IntToStr(ParentID) + '  # ParentTypeID');
   if AType.HasVTable() then
-    L('    .quad ' + AsmSym('vtable_' + MangledClassSym(CName)) + '  # VMTAddress')
+    L('    .quad ' + AsmSym('vtable_' + MangledClassSym(AType)) + '  # VMTAddress')
   else
     L('    .quad 0  # VMTAddress (no vtable)');
   L('    .4byte ' + IntToStr(AType.TotalSize()) + '  # InstanceSize');
@@ -1520,7 +1521,14 @@ begin
   for I := 0 to ABlock.TypeDecls.Count - 1 do
   begin
     TD := TTypeDecl(ABlock.TypeDecls.Items[I]);
-    TDesc := ST.FindType(TD.Name);
+    { The descriptor created for THIS declaration.  Looking the name up would
+      return another unit's (or the program's) type of the same name where it
+      won the flat-table slot, and the unit's section would then describe a
+      class that is not its own and name that class's vtable. }
+    if TD.ResolvedDesc <> nil then
+      TDesc := TTypeDesc(TD.ResolvedDesc)
+    else
+      TDesc := ST.FindType(TD.Name);
     if TDesc <> nil then
       EmitTypeDesc(TDesc);
     { A nested `type` section is not in ABlock.TypeDecls — it hangs off the
@@ -1536,8 +1544,11 @@ begin
     if NestedList <> nil then
       for J := 0 to NestedList.Count - 1 do
       begin
-        TDesc := ST.FindType(
-          TD.Name + '.' + TTypeDecl(NestedList.Items[J]).Name);
+        if TTypeDecl(NestedList.Items[J]).ResolvedDesc <> nil then
+          TDesc := TTypeDesc(TTypeDecl(NestedList.Items[J]).ResolvedDesc)
+        else
+          TDesc := ST.FindType(
+            TD.Name + '.' + TTypeDecl(NestedList.Items[J]).Name);
         if TDesc <> nil then
           EmitTypeDesc(TDesc);
       end;
