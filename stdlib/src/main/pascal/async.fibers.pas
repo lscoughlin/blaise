@@ -97,7 +97,9 @@ type
     [Unretained] NextReady: TFiberTask;
     Deadline: Int64;         { absolute CLOCK_MONOTONIC ns, when fsSleeping }
     HeapIndex: Int32;      { slot in the timer heap; -1 when not queued }
-    Cancelled: Boolean;
+    Cancelled: Boolean;      { FiberCancel was called; stays True (for polling) }
+    CancelDelivered: Boolean; { EFiberCancelled was already raised once }
+    NoCancelDepth: Int32;    { > 0 inside NonCancellable (nested blocks count) }
     FailMessage: string;     { set by the root frame on fsFailed/fsCancelled }
     { Park handshake word (async.sync park/resume): PK_RUNNING/PK_PARKING/
       PK_PARKED/PK_NOTIFIED.  POINTER-WIDTH (Int64) because the atomic CAS on it
@@ -282,10 +284,23 @@ procedure FiberSleep(AMillis: Int64);
   through the task's own pool.  Sets
   the task's Cancelled flag; if the fiber is parked in the timer heap it is
   woken immediately.  The fiber observes cancellation at its next (or
-  current) suspension point, where EFiberCancelled is raised so cleanup runs
-  through normal try/finally on its own stack.  A fiber that never suspends
-  again simply runs to completion.  Cancelling a finished fiber is a no-op. }
+  current) suspension point, where EFiberCancelled is raised ONCE so cleanup
+  runs through normal try/finally on its own stack; later waits during
+  unwinding block normally and Cancelled stays True for polling (delivered-once,
+  not sticky).  Inside NonCancellable delivery is deferred.  A fiber that never
+  suspends again simply runs to completion.  Cancelling a finished fiber is a no-op. }
 procedure FiberCancel(ATask: TFiberTask);
+
+type
+  TNonCancellableProc = reference to procedure;
+
+{ Run AProc with cancellation deferred.  Waits inside are uninterruptible: a
+  FiberCancel that arrives stays pending (Cancelled is set, delivery is not
+  marked), does not wake a fibre parked inside, and EFiberCancelled raises at
+  the first wait after the outermost block ends.  Nested blocks behave as one.
+  I/O deadlines are unaffected (a timeout resumes the fibre; it never cancels
+  it).  Off a scheduler it just calls AProc. }
+procedure NonCancellable(AProc: TNonCancellableProc);
 
 { Number of spawned fibers that have not yet finished. }
 function SchedulerLiveCount: Int;
@@ -383,7 +398,7 @@ function CurrentFiberTask: TFiberTask;
   lock, so a concurrent FiberResume can find it.  Off-scheduler it is a
   no-op (returns immediately) — callers must handle the non-fiber path
   themselves (e.g. a blocking OS wait).  Observes cancellation on resume:
-  raises EFiberCancelled if the task was cancelled while parked. }
+  raises EFiberCancelled (once) if the task was cancelled while parked. }
 procedure FiberParkCurrent;
 
 { Make a parked (fsBlocked) fiber runnable again: push it to a run queue of
@@ -479,6 +494,9 @@ begin
   Self.HeapIndex := -1;
   Self.State := fsReady;
   Self.ParkState := 0;
+  Self.Cancelled := False;
+  Self.CancelDelivered := False;
+  Self.NoCancelDepth := 0;
 end;
 
 { ---------------------------------------------------------------------------
@@ -1014,6 +1032,43 @@ begin
     P.SingleWorker.RunQ.Push(ATask);
 end;
 
+{ True while a cancellation has been requested and not yet delivered, and the
+  fibre is not inside NonCancellable. }
+function CancelPending(ATask: TFiberTask): Boolean;
+begin
+  Result := ATask.Cancelled and (not ATask.CancelDelivered) and
+            (ATask.NoCancelDepth = 0);
+end;
+
+{ The wait-side check: raise EFiberCancelled ONCE.  Later waits (during
+  unwinding) return normally; Cancelled stays True for polling. }
+procedure ObserveCancel(ATask: TFiberTask);
+begin
+  if CancelPending(ATask) then
+  begin
+    ATask.CancelDelivered := True;
+    raise EFiberCancelled.Create('fiber cancelled');
+  end;
+end;
+
+procedure NonCancellable(AProc: TNonCancellableProc);
+var
+  T: TFiberTask;
+begin
+  T := CurrentFiberTask();
+  if T = nil then
+  begin
+    AProc();                 { not on a scheduler: no fibre wait to shield }
+    Exit;
+  end;
+  T.NoCancelDepth := T.NoCancelDepth + 1;
+  try
+    AProc();
+  finally
+    T.NoCancelDepth := T.NoCancelDepth - 1;
+  end;
+end;
+
 procedure FiberParkCurrent;
 var
   W: TWorker;
@@ -1032,8 +1087,7 @@ begin
   if not _AtomicCASPtr(@T.ParkState, Pointer(PK_RUNNING), Pointer(PK_PARKING)) then
   begin
     T.ParkState := PK_RUNNING;
-    if T.Cancelled then
-      raise EFiberCancelled.Create('fiber cancelled');
+    ObserveCancel(T);
     Exit;
   end;
 
@@ -1041,8 +1095,7 @@ begin
   FiberSwitch(T.Fib, W.SchedFib);
   { Resumed on some worker: reset for the next park. }
   T.ParkState := PK_RUNNING;
-  if T.Cancelled then
-    raise EFiberCancelled.Create('fiber cancelled');
+  ObserveCancel(T);
 end;
 
 { Called by the OWNING worker's loop immediately after a fiber's FiberSwitch
@@ -1139,8 +1192,7 @@ begin
     raises EFiberCancelled at the suspension point, so cleanup runs through
     normal try/finally) — both when already flagged on entry and when
     cancelled while parked. }
-  if T.Cancelled then
-    raise EFiberCancelled.Create('fiber cancelled');
+  ObserveCancel(T);
   if AMillis <= 0 then
   begin
     FiberYield();
@@ -1150,8 +1202,7 @@ begin
   T.State := fsSleeping;
   W.Timers.Push(T);
   FiberSwitch(T.Fib, W.SchedFib);
-  if T.Cancelled then
-    raise EFiberCancelled.Create('fiber cancelled');
+  ObserveCancel(T);
 end;
 
 procedure FiberCancel(ATask: TFiberTask);
@@ -1167,6 +1218,12 @@ begin
   if ATask.Cancelled then
     Exit;
   ATask.Cancelled := True;
+
+  { Inside NonCancellable the request stays pending: do not wake the fiber (it
+    is parked in an uninterruptible wait); the first wait after the block
+    raises it. }
+  if ATask.NoCancelDepth > 0 then
+    Exit;
 
   { A fiber parked on a sync primitive (fsBlocked) must be woken so it observes
     the cancellation at its suspension point.  FiberResume is thread-safe and
@@ -1376,7 +1433,7 @@ begin
     for I := 0 to AW.Timers.Count - 1 do
     begin
       T := AW.Timers.HeapItem(I);
-      if T.Cancelled then
+      if CancelPending(T) then
         Victims.Add(T);
     end;
     for I := 0 to Victims.Count - 1 do

@@ -20,7 +20,8 @@ unit async.io;
 // Deadlines (optional per call) arm a helper fiber via the L1 timer heap; when
 // it fires it resumes the parked I/O fiber and the call returns ETIMEDOUT
 // instead of hanging.  Cancellation observed on resume raises EFiberCancelled
-// (the L1 contract).
+// once (delivered-once, the L1 contract); a deadline resumes the fibre and is
+// reported as a timeout whether or not the fibre was cancelled earlier.
 //
 // NATIVE BACKEND ONLY (depends on async.fibers).  OS divergences resolve at
 // link time: the reactor via async.fibers' adapter seam (epoll/kqueue), errno

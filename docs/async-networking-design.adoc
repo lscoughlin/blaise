@@ -565,6 +565,19 @@ servers (drop a request that blew its deadline).
   sound once per-fiber exception state lands* (<<rtl-prerequisites>> P1) — the
   `try/finally` that releases ARC refs runs on the parking fiber's stack, and the
   exception chain must travel with it across the swap.
+* Cancellation is *delivered once*, not sticky.  `FiberCancel` (and, later,
+  `Terminate`) sets `Cancelled`; the first wait that observes it raises
+  `EFiberCancelled` and records the delivery.  Later waits during unwinding
+  (a `finally` block that waits on an event, joins a child or calls `Get`) block
+  normally, and `Cancelled` stays true for polling.  A child that swallows the
+  exception and waits again is therefore no longer stopped by a second look at
+  the flag; re-cancelling stragglers is the task group's follow-up work.
+* `NonCancellable(proc)` (unit `async.fibers`) defers delivery.  While a fiber is
+  inside the block a cancellation stays pending: `FiberCancel` does not wake a
+  fiber parked inside it, and the first wait after the outermost block raises
+  `EFiberCancelled`.  Nested blocks count as one.  An I/O deadline is
+  unaffected: it resumes the waiting fiber and is reported as a timeout, it
+  never cancels the fiber.
 * A `TTaskGroup` (nursery) owns child fibers, propagates cancellation to all
   children when the scope exits or any child fails, and *joins* on scope exit so
   no fiber leaks. This is the recommended public API for spawning concurrency.
