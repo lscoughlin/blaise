@@ -72,7 +72,23 @@ uses
   IOWatch.Tests,
   ClassicPascalTypes.Tests,
   SysUtils.Tests,
-  Math.Tests;
+  Math.Tests,
+  Context.Tests,
+  FibreFinalise.Tests,
+  FibreTable.Tests,
+  ThreadVarFibre.Tests,
+  Cancel.Tests,
+  Wait.Tests,
+  Mutex.Tests,
+  SharedWorker.Tests,
+  Bind.Tests,
+  IThread.Tests,
+  Promise.Tests,
+  Executor.Tests,
+  DefaultPool.Tests,
+  BlockingQueue.Tests,
+  ConcDict.Tests,
+  HttpOverload.Tests;
 
 implementation
 
