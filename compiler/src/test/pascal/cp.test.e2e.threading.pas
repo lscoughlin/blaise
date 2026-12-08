@@ -46,9 +46,51 @@ type
     procedure TestRun_StringThreadVar_PerThreadAndBalanced;
     procedure TestRun_PerThreadAllocator_IndependentAllocs;
     procedure TestRun_AtomicARC_SharedObject_NoCorruption;
+    procedure TestRun_MainThreadRootHandle_ExitHookAfterRegistryTeardown;
   end;
 
 implementation
+
+procedure TE2EThreadingTests.TestRun_MainThreadRootHandle_ExitHookAfterRegistryTeardown;
+const
+  { The main thread's root handle (made by WaitFor) is registered with a
+    thread-exit hook that macOS runs from exit(), AFTER main_exit has released
+    the unit globals and the allocator's exit sweep may have unmapped the
+    arena holding the registry.  The hook must not walk a registry that async.thread
+    has already torn down (the compiler's own cold parallel build crashed in
+    RegFindCtx at exit).  The shape: the registry lands in an arena of its own
+    (filler before and after its first allocation), the root handle in a later
+    one, and everything else is freed before the program ends. }
+  Src = '''
+    program rootexit;
+    uses SysUtils, Classes, async.thread;
+    type
+      TW = class(TThread) procedure Execute; override; end;
+    procedure TW.Execute; begin end;
+    var
+      F0, F1: array of string;
+      W: TW;
+      Me: IThread;
+      I: Int;
+    begin
+      SetLength(F0, 80);
+      for I := 0 to 79 do begin SetLength(F0[I], 900); F0[I][0] := 'x'; end;
+      W := TW.Create(True);
+      SetLength(F1, 160);
+      for I := 0 to 159 do begin SetLength(F1[I], 900); F1[I][0] := 'x'; end;
+      Me := CurrentThread();
+      W.Start();
+      W.WaitFor();
+      W := nil;
+      F0 := nil;
+      F1 := nil;
+      WriteLn('end');
+    end.
+    ''';
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit end;
+  AssertRTLRunsOnAll(Src, 'end' + LineEnding, 0);
+end;
 
 procedure TE2EThreadingTests.TestRun_ClassThreadVar_PerThreadAndBalanced;
 const
