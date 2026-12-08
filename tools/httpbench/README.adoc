@@ -1,0 +1,119 @@
+= httpbench: THttpFiberServer load generator
+:toc: macro
+
+`httpbench` drives a loopback `THttpFiberServer` (unit `Net.Http.Server`, see
+`docs/http-server-overload.adoc`) with a configurable number of concurrent
+client fibres and reports counts, requests per second and latency percentiles.
+
+It is a measurement tool.  It sets no pass/fail thresholds, asserts nothing
+about performance, and records no results.  Tuning the server defaults
+(`Workers`, `QueueCapacity`, `MaxActiveConnections`) is a later step that uses
+this harness; the numbers belong in a dated log entry made then, not here.
+
+== Building
+
+It is a standalone program, not a module of the aggregator `project.xml`.
+Compile it with the native backend against the stdlib:
+
+[source,shell]
+----
+compiler/target/blaise --source tools/httpbench/httpbench.pas \
+    --output /path/to/httpbench \
+    --unit-path compiler/src/main/pascal \
+    --unit-path stdlib/src/main/pascal
+----
+
+== Running
+
+[source,shell]
+----
+/path/to/httpbench --clients 64 --requests 200 --mode both
+----
+
+[cols="1,3,2",options="header"]
+|===
+| Option | Meaning | Default
+
+| `--clients N`
+| Concurrent client fibres.
+| 8
+
+| `--requests M`
+| Requests each client sends, so `N * M` in total.
+| 50
+
+| `--mode on|off|both`
+| Keep-alive on (one connection per client for all its requests), keep-alive
+  off (one connection per request, `Connection: close`), or both, one after the
+  other, each against a fresh server.
+| both
+
+| `--workers W`
+| Server `Workers`.  `0` keeps the server default (CPU count).
+| 0
+
+| `--queue Q`
+| Server `QueueCapacity`.  `0` keeps the server default (4 x workers).
+| 0
+
+| `--max-active A`
+| Server `MaxActiveConnections`.  `0` keeps the server default (1024).
+| 0
+
+| `--timeout-ms T`
+| Client read timeout.  A response that does not arrive in time is an error.
+| 5000
+
+| `--max-seconds S`
+| Wall-clock budget for one run.  At the budget the accept loop is stopped and
+  unfinished clients are reported as `TIMED OUT`.
+| 300
+|===
+
+Every run binds an ephemeral loopback port (picked with `TcpListenEphemeral`,
+retried if the bind loses the race), so several runs can share a host.  The
+harness never uses a fixed port.
+
+== Output
+
+The first block prints the configuration, so a run can be reproduced from its
+output.  Then, for each mode run:
+
+* `attempted`: `clients * requests`.
+* `completed`: responses read in full, of any status.
+* `200 ok`, `503`, `other status`: completed responses by status class.
+  `other status` counts any non-2xx response that is not 503.
+* `errors`: attempts with no complete response (connect, write, read or
+  timeout failures).
+* `elapsed ms`, `requests/s`: wall clock from spawning the clients until the
+  last one finishes; `requests/s` counts completed responses.
+* `latency us`: nearest-rank p50, p90, p99 and max over the completed
+  responses, from just before each request to its complete response.  With
+  keep-alive off the latency includes the connect.
+
+== What is and is not measured
+
+* Clients and server share one scheduler (the default pool's single worker),
+  as the HTTP tests do.  The harness does not put the clients on a separate
+  pool: a connection fibre on a separate scheduler is the arrangement
+  `docs/http-server-overload.adoc` records as hanging, and this card does not
+  change that.  Results therefore reflect one thread doing both roles.  Keep
+  that in mind when comparing with a multi-worker configuration.
+* The handler is a constant 200 response.  It measures the admission path,
+  the connection handling and the socket layer, not application work.
+* Loopback only.  Results depend on the host (CPU, kernel, descriptor
+  limit).  Record the host with any result.
+* Counts are in one process; a 503 is counted when the client reads it, so a
+  refusal the client never reads shows as an error.
+
+== Smoke run
+
+A small run that checks the harness builds and reports.  It is not a benchmark:
+
+[source,shell]
+----
+/path/to/httpbench --clients 4 --requests 10 --mode both --timeout-ms 2000 --max-seconds 20
+----
+
+It exits 0 and prints the report for both modes.  `--max-active 2 --clients 8
+--requests 3 --mode on` exercises the 503 path.
