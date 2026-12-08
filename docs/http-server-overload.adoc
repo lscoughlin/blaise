@@ -126,4 +126,4 @@ raise the soft limit inside the test process and restore it afterwards.  The
 `resource` module on each host.  The test does not check the constant itself:
 the server and the test use the same value.
 
-Verification: the clamp tests are POSIX-only.  They ran in the Linux x86-64 and macOS arm64 gates.  The FreeBSD 14.4 guest ran the full stdlib suite, which includes the overload suites; its runs passed except for one timed-lock test that failed once under host load.  The Windows Server 2022 guest ran the full stdlib suite; the failures recorded there were in other suites (see the concurrency guide).
+Verification: the clamp tests are POSIX-only.  They ran in the Linux x86-64 and macOS arm64 gates.  They have not run on FreeBSD or on Windows.  The FreeBSD constant (8) and the clamp therefore need verification on FreeBSD, and the Windows branch (no check, no hook) needs verification on Windows.  The admission, 503 and hook tests of the overload suite ran in the FreeBSD 14.4 and Windows Server 2022 guests, as part of their full stdlib runs; those runs predate the clamp, and the concurrency guide records their results.

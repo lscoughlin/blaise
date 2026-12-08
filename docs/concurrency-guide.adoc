@@ -99,11 +99,11 @@ end;
 
 Cancellation is cooperative and delivered once.
 
-`Terminate` sets the handle's `Terminated` flag.  For a fibre, and for a `TThread` with `CancelOnTerminate`, it also requests cancellation, which is the request `FiberCancel` makes for a fibre: it wakes the wait the target is in.  That wait raises `EFiberCancelled` once, so the target unwinds through its ordinary `try`/`finally` blocks.  Later waits during the unwinding block normally, and `Terminated` stays `True` for polling.
+`Terminate` sets the handle's `Terminated` flag.  For every handle except a `TThread` without `CancelOnTerminate`, it also requests cancellation: for a fibre this is the request `FiberCancel` makes, and it wakes the wait the target is in.  That wait raises `EFiberCancelled` once, so the target unwinds through its ordinary `try`/`finally` blocks.  Later waits during the unwinding block normally, and `Terminated` stays `True` for polling.
 
 A `TThread` without `CancelOnTerminate` only sets the flag: its waits are not interrupted, and its `Execute` must poll `Terminated`.  Set `CancelOnTerminate` before `Start`; setting it after start raises `EThreadError`.
 
-The waits of the scheduler and of the synchronisation objects are cancellation points.  These include `FiberSleep`, `TMutex.Lock`, promise `Get` and `GetWithin`, the blocking queue's `Put` and `Take`, channel `Send` and `Recv`, the waits of `TFiberEvent` and `TFiberWaitGroup`, `TTaskGroup.Wait`, and an executor's wait for room.  This guide does not make that claim for socket I/O waits.  A task that does not wait can poll `CurrentFiberTask.Cancelled` (fibres) or `OsCancelToken()` (OS threads).
+The waits of the scheduler and of the synchronisation objects are cancellation points.  These include `FiberSleep`, `TMutex.Lock`, promise `Get` and `GetWithin`, the blocking queue's `Put` and `Take`, channel `Send` and `Recv`, the waits of `TFiberEvent` and `TFiberWaitGroup`, `TTaskGroup.Wait`, and an executor's wait for room.  This guide does not make that claim for socket I/O waits.  A task that does not wait can poll `CurrentFiberTask.Cancelled`.  A `TThread`'s `Execute` polls `Terminated`; a `TThreadPool` task can poll `OsCancelToken()`, as the executors unit documents.
 
 FiberCancelAgain::
 Delivers a second cancellation to a fibre that has already been cancelled and swallowed the first.  `TTaskGroup` uses it: when its timeout expires with children still running, it cancels them again and keeps waiting.
@@ -205,7 +205,7 @@ The producer uses `TPromise<T>` with `SetResult`, `SetFailure(ClassName, Message
 
 `TThreadPool.Create(AWorkers, AQueueBound)`:: 1:1.  Each worker is an OS thread with a dedicated context.  Submissions start in FIFO order.  `AQueueBound = 0` means unbounded.  A task that submits a child to the same saturated bounded pool and waits for it can wait forever; use a second pool or a timeout.
 
-`TFiberPool.Create(AThreads, AQueueBound)`:: M:N.  The fibre pool owns the `TThreadPool` it is given, and runs one fibre per submission on that pool's threads.  Its workers are shared workers, so a blocking OS-thread call inside a task raises `EBlockingWaitError` (see <<blocking>>).  A task that submits to its own bounded fibre pool and waits parks its fibre, so the child can run on a free worker.  Those threads are occupied for as long as the fibre pool lives.
+`TFiberPool.Create(AThreads, AQueueBound)`:: M:N.  The fibre pool owns the `TThreadPool` it is given, and runs one fibre per submission on that pool's threads.  Its workers are shared workers, so in a debug build a blocking OS-thread call inside a task raises `EBlockingWaitError`; a release build counts it instead (see <<blocking>>).  A task that submits to its own bounded fibre pool and waits parks its fibre, so the child can run on a free worker.  Those threads are occupied for as long as the fibre pool lives.
 
 Destroying either pool shuts it down, lets accepted work finish, and joins its workers.  It blocks while a task runs, so do not destroy a pool from one of its own tasks.
 

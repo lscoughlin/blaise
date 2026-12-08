@@ -1034,7 +1034,7 @@ a person with `nm` or a plain debugger can find them.
 
 |active context pointer
 |`g_active_ctx`
-|`_g_active_ctx`
+|`_tv_g_active_ctx` (the thread-local descriptor the arm64 backend emits)
 |`g_active_ctx`
 |A native thread-local symbol; not part of the locator.
 
