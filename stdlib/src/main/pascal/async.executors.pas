@@ -89,10 +89,11 @@
   EBlockingWaitError (offload such a call to a separate TThreadPool).  The
   worker count is the worker count of the TThreadPool the constructor takes; the
   pool owns that TThreadPool exclusively (nobody else submits to it, and it is
-  shut down and joined with the fibre pool).  KNOWN LIMIT: the scheduler's
-  worker loop cannot yet run on threads supplied from outside, so the fibre
-  pool starts its own worker threads and the TThreadPool's threads stay idle
-  (the count and the ownership are what is taken from it).
+  shut down and joined with the fibre pool).  The workers ARE the threads of
+  that TThreadPool: the constructor submits one worker-loop task per thread
+  (TSchedPool.StartExternal / RunWorker in async.fibers), each of which holds its
+  thread until the fibre pool is shut down.  The TThreadPool is therefore fully
+  occupied by the fibre pool and must not be used for anything else.
 
   Every submission is queued in a TExecutorCore (FIFO, bound, shutdown flag,
   drain) and one runner fibre is spawned for it; the runner's first act is to
@@ -866,9 +867,17 @@ begin
   Core.RunnerDone();
 end;
 
+{ The task that runs worker AIndex's scheduler loop on a thread of the owned
+  thread pool until the fibre pool is shut down.  A function of its own so that
+  each task captures its own parameters. }
+function MakeWorkerTask(ASched: TSchedPool; AIndex: Int32): TTaskProc;
+begin
+  Result := procedure begin ASched.RunWorker(AIndex); end;
+end;
+
 constructor TFiberPool.Create(AThreads: TThreadPool; AQueueBound: Int32);
 var
-  N: Int32;
+  N, I, Sent: Int32;
 begin
   inherited Create();
   if AThreads = nil then
@@ -878,7 +887,30 @@ begin
   Self.FCore := TExecutorCore.Create(0, AQueueBound);
   Self.FCore.EnableFibreMode(N);
   Self.FSched := TSchedPool.Create();
-  Self.FSched.Start(N, True);
+  Self.FSched.StartExternal(N);
+  { One worker loop per thread of the owned thread pool: each occupies its
+    thread until the fibre pool is shut down.  Wait until every loop has
+    entered, so a later Shutdown cannot pass a loop that has not started. }
+  Sent := 0;
+  try
+    I := 0;
+    while I < N do
+    begin
+      AThreads.Execute(MakeWorkerTask(Self.FSched, I));
+      Sent := Sent + 1;
+      I := I + 1;
+    end;
+    while Self.FSched.ExternalEntered() < N do
+      Sleep(1);
+  except
+    while Self.FSched.ExternalEntered() < Sent do
+      Sleep(1);
+    Self.FSched.Shutdown();
+    Self.FSched := nil;
+    Self.FCore := nil;
+    Self.FThreads := nil;
+    raise;
+  end;
 end;
 
 destructor TFiberPool.Destroy;
@@ -888,7 +920,7 @@ begin
     Self.FCore.Shutdown();
     { every accepted submission ends and every runner leaves }
     Self.FCore.AwaitTermination(-1);
-    Self.FSched.Shutdown();
+    Self.FSched.Shutdown();     { the worker loops leave their threads }
     Self.FSched := nil;
     Self.FCore := nil;
     { the owned thread pool is shut down and joined by its destructor }

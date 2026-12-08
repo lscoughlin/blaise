@@ -36,7 +36,15 @@ unit async.fibers;
 // pool on any thread that is not a worker).  The legacy API (RunScheduler,
 // RunSchedulerMC, FiberPoolStart, FiberPoolRun, FiberPoolShutdown,
 // FiberPoolIsActive, SchedulerLiveCount, SchedulerIsMulticore, ResetScheduler)
-// drives the default pool and keeps its rules.  Still process-wide: the
+// drives the default pool and keeps its rules (card C7): each is a thin wrapper
+// over the DefaultPool object (FiberPoolStart = Start(n, False), FiberPoolRun =
+// Run, FiberPoolShutdown = Shutdown, RunSchedulerMC = those three in one call),
+// so there is a single scheduler.  The default pool counts the caller as
+// worker 0 and marks it a shared worker while FiberPoolRun drives it, and a
+// second FiberPoolStart while it is active raises.  A pool started with
+// StartExternal has no threads of its own: RunWorker(I) runs worker I's loop on
+// a thread the caller supplies, which is how TFiberPool (async.executors) runs
+// its workers on the threads of its TThreadPool.  Still process-wide: the
 // per-thread current worker and single-runner flag ([NativeTLS], they describe
 // the OS thread), the reactor and its single-poller flag, the leak-tracker
 // suspension count (shared by every active pool) and the fibre table and
@@ -256,6 +264,11 @@ type
     Multicore: Boolean;
     Active: Boolean;          { Start has run and Shutdown has not }
     OwnThreads: Boolean;      { all workers on their own threads, no batches }
+    ExternalThreads: Boolean; { the workers run on threads the caller supplies
+                                (StartExternal / RunWorker), not on pthreads
+                                this pool creates }
+    ExtEntered: Int;          { atomic: RunWorker calls that have entered }
+    ExtActive: Int;           { atomic: RunWorker calls still inside the loop }
     Workers: TWorkerArray;
     NumWorkers: Int;
     Threads: array of Int64;  { pthread handles, joined at Shutdown }
@@ -282,6 +295,22 @@ type
       ANumWorkers <= 0 defaults to GetCPUCount.  Raises if the pool is already
       active. }
     procedure Start(ANumWorkers: Int; AOwnThreads: Boolean);
+    { As Start(ANumWorkers, True) except that the pool creates no threads: the
+      caller supplies one thread per worker and runs RunWorker(I) on it for
+      each I in 0..N-1 (TFiberPool runs them on the threads of its
+      TThreadPool).  Every RunWorker must have been dispatched before Shutdown
+      is called.  Raises if the pool is already active. }
+    procedure StartExternal(ANumWorkers: Int);
+    procedure StartPool(ANumWorkers: Int; AOwnThreads: Boolean;
+      AExternal: Boolean);
+    { Run worker AIndex's loop on the CALLING thread (a pool started by
+      StartExternal): the thread is a marked shared-pool worker until the pool
+      is shut down, then RunWorker returns and the thread is the caller's again.
+      Raises if the pool is not an active external pool, the index is out of
+      range or every worker is already running. }
+    procedure RunWorker(AIndex: Int);
+    { The number of RunWorker calls that have entered their loop. }
+    function ExternalEntered: Int;
     { Default-style pools only: run the spawned fibers to completion with the
       calling thread as worker 0, then return; the peers park.  Raises on an
       own-threads pool or a pool that is not active. }
@@ -2366,6 +2395,9 @@ begin
   Self.Multicore := False;
   Self.Active := False;
   Self.OwnThreads := False;
+  Self.ExternalThreads := False;
+  Self.ExtEntered := 0;
+  Self.ExtActive := 0;
   Self.NumWorkers := 0;
   Self.GlobalLive := 0;
   Self.StopFlag := 1;
@@ -2376,6 +2408,17 @@ begin
 end;
 
 procedure TSchedPool.Start(ANumWorkers: Int; AOwnThreads: Boolean);
+begin
+  Self.StartPool(ANumWorkers, AOwnThreads, False);
+end;
+
+procedure TSchedPool.StartExternal(ANumWorkers: Int);
+begin
+  Self.StartPool(ANumWorkers, True, True);
+end;
+
+procedure TSchedPool.StartPool(ANumWorkers: Int; AOwnThreads: Boolean;
+  AExternal: Boolean);
 var
   N, I, First: Int;
   W: TWorker;
@@ -2398,6 +2441,9 @@ begin
   pthread_mutex_init(@Self.TaskMtx[0], nil);
   Self.GlobalLive := 0;
   Self.OwnThreads := AOwnThreads;
+  Self.ExternalThreads := AExternal;
+  Self.ExtEntered := 0;
+  Self.ExtActive := 0;
   { A default-style pool starts with StopFlag = 1 so freshly-launched peers see
     "batch drained" and PARK immediately in McPeerLoop, waiting for the first
     Run.  An own-threads pool has no batches: StopFlag stays 0 and its workers
@@ -2434,6 +2480,8 @@ begin
   else
     First := 1;
   SetLength(Self.Threads, N);
+  if AExternal then
+    Exit;                    { the caller supplies the threads (RunWorker) }
   for I := First to N - 1 do
   begin
     Self.Threads[I] := 0;
@@ -2496,6 +2544,34 @@ begin
   pthread_mutex_unlock(@Self.TaskMtx[0]);
 end;
 
+procedure TSchedPool.RunWorker(AIndex: Int);
+var
+  W: TWorker;
+  PrevTL: TWorker;
+begin
+  if (not Self.Active) or (not Self.ExternalThreads) then
+    raise Exception.Create('RunWorker: not an active external-threads pool');
+  if (AIndex < 0) or (AIndex >= Self.NumWorkers) then
+    raise Exception.Create('RunWorker: worker index out of range');
+  W := Self.Workers[AIndex];
+  if _AtomicAddInt32(@Self.ExtEntered, 0) >= Self.NumWorkers then
+    raise Exception.Create('RunWorker: every worker is already taken');
+  _AtomicAddInt32(@Self.ExtActive, 1);
+  _AtomicAddInt32(@Self.ExtEntered, 1);
+  PrevTL := GTLWorker;
+  try
+    McPeerLoop(W);
+  finally
+    GTLWorker := PrevTL;
+    _AtomicSubInt32(@Self.ExtActive, 1);
+  end;
+end;
+
+function TSchedPool.ExternalEntered: Int;
+begin
+  Result := _AtomicAddInt32(@Self.ExtEntered, 0);
+end;
+
 procedure TSchedPool.Shutdown;
 var
   I, First: Int;
@@ -2514,8 +2590,19 @@ begin
     First := 0
   else
     First := 1;
-  for I := First to Self.NumWorkers - 1 do
-    pthread_join(Self.Threads[I], nil);
+  if Self.ExternalThreads then
+  begin
+    { The loops run on the caller's threads: wait until every RunWorker has left
+      its loop (they leave once ShutdownFlag is set) before the workers go. }
+    while _AtomicAddInt32(@Self.ExtActive, 0) > 0 do
+    begin
+      WakeAllWorkers(Self);
+      OsSleepNs(Int64(200000));
+    end;
+  end
+  else
+    for I := First to Self.NumWorkers - 1 do
+      pthread_join(Self.Threads[I], nil);
 
   pthread_mutex_destroy(@Self.TaskMtx[0]);
   pthread_mutex_destroy(@Self.InjectorMtx[0]);
@@ -2523,6 +2610,7 @@ begin
   Self.Multicore := False;
   Self.Active := False;
   Self.OwnThreads := False;
+  Self.ExternalThreads := False;
   LeakSuspendLeave();
 
   for I := 0 to Self.NumWorkers - 1 do
