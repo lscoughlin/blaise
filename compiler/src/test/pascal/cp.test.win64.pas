@@ -23,7 +23,7 @@ unit cp.test.win64;
 interface
 
 uses
-  SysUtils, Classes, blaise.testing, cp.test.harness,
+  SysUtils, Classes, uStrCompat, blaise.testing, cp.test.harness,
   blaise.linker.pe, blaise.pereader, blaise.elfreader,
   blaise.assembler.x86_64, blaise.codegen.toolkit;
 
@@ -91,9 +91,10 @@ type
     { D1: a Blaise routine keeps the System V convention on Windows, record
       results included -- a 16-byte record comes back in RAX:RDX. }
     procedure TestInternalRecordResult_IsSystemV;
-    { Threadvars (PE TLS): every instruction that touches one is preceded
-      by the TLS block load into %r11, even when the operand is reused after
-      a call. }
+    { [NativeTLS] threadvars (PE TLS): every instruction that touches one is
+      preceded by the TLS block load into %r11, even when the operand is
+      reused after a call.  (The fibre-local sequence is in
+      cp.test.fibrelocal.) }
     procedure TestThreadvar_EveryUseReloadsTheBlock;
     procedure TestThreadvar_AddressOf;
     { the TLS rewrite reads instructions only: a string literal that spells
@@ -117,6 +118,10 @@ type
     procedure TestLink_M2Calls;
     procedure TestLink_M3Tls;
     procedure TestLink_M3Callback;
+    { A fibre-local threadvar links against a runtime that defines
+      g_active_ctx and _CtxAttachRoot, and both TPOFF32 displacements in the
+      generated code resolve to the symbols' offsets inside the TLS block. }
+    procedure TestLink_FibreLocalTpoff;
   end;
 
 implementation
@@ -519,7 +524,7 @@ var
 begin
   A := WinAsm(
     'program p;' + NL +
-    'threadvar T: Int64;' + NL +
+    'threadvar [NativeTLS] T: Int64;' + NL +
     'begin T := 1; WriteLn(''%tls<''); WriteLn(''a %tls<b> c''); end.');
   AssertHas(A, '%tls<');
   AssertHas(A, #9'movq %gs:88, %r11');
@@ -704,8 +709,8 @@ begin
   A := WinAsm(
     'program p;' + NL +
     'threadvar' + NL +
-    '  Count: Int64;' + NL +
-    '  Name: string;' + NL +
+    '  [NativeTLS] Count: Int64;' + NL +
+    '  [NativeTLS] Name: string;' + NL +
     'begin' + NL +
     '  Count := Count + 1;' + NL +
     '  Name := ''abc'';' + NL +
@@ -724,7 +729,7 @@ begin
   A := WinAsm(
     'program p;' + NL +
     'threadvar' + NL +
-    '  N: Int64;' + NL +
+    '  [NativeTLS] N: Int64;' + NL +
     'procedure Bump(var V: Int64); begin V := V + 1; end;' + NL +
     'begin Bump(N); end.');
   { the address form loads the block into the destination itself }
@@ -776,6 +781,32 @@ begin
     L.Free();
   end;
 end;
+
+const
+  { Stand-in for the part of runtime.context a fibre-local threadvar needs:
+    g_active_ctx (native TLS, so it is always nil here and every access calls
+    the stub) and the attach stub.  The stub answers with a fixed context
+    whose SlotPointer is this thread's own TLS block (the TEB array, index 0),
+    so a fibre-local variable lands where a native one would.  A single thread
+    only, which is all the fixtures use. }
+  FibreStubSrc =
+    '.section .tbss,"awT",@nobits' + NL +
+    '.balign 8' + NL +
+    '.globl g_active_ctx' + NL +
+    'g_active_ctx:' + NL +
+    #9'.skip 8' + NL +
+    '.data' + NL +
+    '.balign 8' + NL +
+    '_fl_stubctx:' + NL +
+    #9'.quad 0' + NL +
+    '.text' + NL +
+    '.globl _CtxAttachRoot' + NL +
+    '_CtxAttachRoot:' + NL +
+    #9'movq %gs:88, %r11' + NL +
+    #9'movq (%r11), %r11' + NL +
+    #9'movq %r11, _fl_stubctx(%rip)' + NL +
+    #9'leaq _fl_stubctx(%rip), %r11' + NL +
+    #9'ret' + NL;
 
 function TWin64FixtureTests.LinkFixture(const AName: string): TPeImage;
 var
@@ -842,6 +873,81 @@ var
 begin
   Img := LinkFixture('m3callback');
   Img.Free();
+end;
+
+{ The imm32 following the three opcode bytes B0 B1 B2 in AText, or -1. }
+function Imm32After(const AText: string; B0, B1, B2: Int): Int;
+var
+  I: Int;
+begin
+  Result := -1;
+  I := 0;
+  while I + 7 <= Length(AText) do
+  begin
+    if (StrAt(AText, I) = B0) and (StrAt(AText, I + 1) = B1) and
+       (StrAt(AText, I + 2) = B2) then
+    begin
+      Result := StrAt(AText, I + 3) + StrAt(AText, I + 4) * 256 +
+        StrAt(AText, I + 5) * 65536 + StrAt(AText, I + 6) * 16777216;
+      Exit;
+    end;
+    I := I + 1;
+  end;
+end;
+
+procedure TWin64FixtureTests.TestLink_FibreLocalTpoff;
+var
+  Root, Dir, OutPath, Src: string;
+  Lk: TPeLinker;
+  Tk: TWindowsX86_64Toolkit;
+  Img: TPeImage;
+  I, CtxOff, VarOff: Int;
+begin
+  Root := GetCurrentDir();
+  while (Root <> '') and
+        not FileExists(Root + '/compiler/src/it/windows/m2rt.s') do
+    Root := ExtractFileDir(Root);
+  AssertTrue('fixture runtime found', Root <> '');
+  Dir := Root + '/compiler/src/it/windows/';
+  OutPath := Root + '/compiler/target/it/windows/fibrelocal.exe';
+  ForceDirectories(Root + '/compiler/target/it/windows');
+  Src := 'program fl;' + NL +
+    'threadvar N: Int64;' + NL +
+    'begin N := 7 end.';
+  Tk := TWindowsX86_64Toolkit.Create();
+  Lk := TPeLinker.Create();
+  try
+    Lk.DllNameOf := @Tk.LibraryImageName;
+    Lk.AddObject(ParseElfObject(AssembleToBytes(GenAsm(Src, Win)), 'fl.o'));
+    Lk.AddObject(ParseElfObject(AssembleToBytes(ReadText(Dir + 'm2rt.s')),
+      'm2rt.o'));
+    Lk.AddObject(ParseElfObject(AssembleToBytes(FibreStubSrc), 'stub.o'));
+    Lk.LinkToFile('_start', OutPath);
+  finally
+    Lk.Free();
+    Tk.Free();
+  end;
+  Img := ReadPeImageFile(OutPath);
+  try
+    AssertTrue('a TLS directory', Img.HasTls);
+    CtxOff := -1;
+    VarOff := -1;
+    for I := 0 to Img.Sections.Count - 1 do
+      if Img.Sections[I].Name = '.text' then
+      begin
+        { movq g_active_ctx@tpoff(%r11), %r11 }
+        CtxOff := Imm32After(Img.Sections[I].Data, $4D, $8B, $9B);
+        { movq %rax, N@tpoff(%r11) -- the store of 7 }
+        VarOff := Imm32After(Img.Sections[I].Data, $49, $89, $83);
+      end;
+    AssertTrue('g_active_ctx is a displacement inside the block',
+      (CtxOff >= 0) and (CtxOff < 4096));
+    AssertTrue('N is a displacement inside the block',
+      (VarOff >= 0) and (VarOff < 4096));
+    AssertTrue('the two variables do not share an offset', CtxOff <> VarOff);
+  finally
+    Img.Free();
+  end;
 end;
 
 initialization

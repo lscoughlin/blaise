@@ -2598,7 +2598,7 @@ begin
       and miss it, so the context is attached first (the stub keeps every
       register but %r11). }
     Lbl := Self.NewLabel('tva');
-    Result := #9'movq %fs:g_active_ctx@tpoff, %r11' + #10 +
+    Result := Self.Tls().ActiveCtxText() +
               #9'testq %r11, %r11' + #10 +
               #9'jnz ' + Lbl + #10 +
               #9'callq _CtxAttachRoot' + #10 +
@@ -3207,7 +3207,7 @@ begin
       attaching a root: a thread-exit hook that runs after the root was torn
       down must not create a new one. }
     SkipLbl := '.Ltvfskip_' + AName;
-    Self.Emit(#9'movq %fs:g_active_ctx@tpoff, %r11');
+    Self.Tls().EmitActiveCtx(@Self.Emit);
     Self.Emit(#9'testq %r11, %r11');
     Self.Emit(#9'jz ' + SkipLbl);
     Self.Emit(#9'movq (%r11), %r11');

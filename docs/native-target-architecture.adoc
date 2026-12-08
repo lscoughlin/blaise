@@ -344,7 +344,7 @@ A `threadvar` that is not `[NativeTLS]` is one slot per fibre
 (`runtime-abi.adoc`).  The variable is an ordinary `.tdata`/`.tbss` symbol
 with the same `R_X86_64_TPOFF32` relocation as a native one; the linker adds
 no symbol, section or size for it.  Only the base differs.
-`TElfLocalExecTls.FibreLocalOperand` hands out a marker operand, and
+`TX86TlsModel.FibreLocalOperand` hands out a marker operand, and
 `RewriteLine` (the backend's line hook) expands every line holding one to
 
 [source,asm]
@@ -377,8 +377,8 @@ threadvar is fibre-local.  `g_active_ctx` and the other runtime threadvars are
 in the implicit RTL unit list, so a program with a threadvar links it whether
 or not it uses fibres.  The ELF object writer types an undefined symbol
 referenced by a `TPOFF32` relocation as `STT_TLS`, which GNU ld requires
-(`--linker external`).  The PE and arm64 targets keep the per-thread model
-until their own work lands; `TX86TlsModel.FibreLocalSupported` is false there.
+(`--linker external`).  arm64 is described in
+<<arm64-fibre-local>> and Windows in <<x86-fibre-local-pe>>.
 
 A managed fibre-local threadvar keeps the node and finaliser of a native one
 (`_tvn_<Name>`: `Next`, `Fini`, `Registered`; `_tvf_<Name>`), with one
@@ -425,6 +425,67 @@ node and finaliser of a native one, with the node's `Registered` word 2
 (`TVN_FIBRE_LOCAL`); routine entry attaches the context before arming the node,
 and the finaliser returns when no context is active.  ELF arm64 still refuses
 threadvars.
+
+[#x86-fibre-local-pe]
+==== Fibre-local threadvars on x86-64 (PE: Windows)
+
+*Status: implemented and checked at assembly level and by cross-linking on a
+Linux host.  Unverified on Windows: no generated code of this section has been
+run.*
+
+The decision, the marker operand, the expansion in `RewriteLine`, the
+attach-before-arm text and the finaliser are the ELF ones above; they live in
+the `TX86TlsModel` base class (`EmitSlotBase`, `RewriteFibreLine`), and a model
+supplies only how it reads `g_active_ctx` (`EmitActiveCtx`) and says that it
+supports the sequence (`FibreLocalSupported`).  `TPeTlsModel` does both.  On PE
+`g_active_ctx` is a `[NativeTLS]` threadvar like any other, so the same two
+loads that reach the image's TLS block read it, and the slot base is the
+context's `SlotPointer`, which on PE is the block start (`runtime-abi.adoc`,
+"What `SlotPointer` points at, per object format"):
+
+[source,asm]
+----
+    movq  %gs:88, %r11                       # TEB.ThreadLocalStoragePointer
+    movq  (%r11), %r11                       # this image's block (index 0)
+    movq  g_active_ctx@tpoff(%r11), %r11     # active context, native TLS
+    testq %r11, %r11
+    jnz   .Lflv<N>
+    callq _CtxAttachRoot                     # nil: attach a root, context in %r11
+.Lflv<N>:
+    movq  (%r11), %r11                       # SlotPointer (offset 0)
+    <the line, with  Var@tpoff(%r11)  in place of the marker>
+----
+
+`Var@tpoff` is the ordinary `R_X86_64_TPOFF32` relocation, which the PE linker
+resolves as `S - FTlsRva + Addend`, a positive offset from the block start
+(`blaise.linker.pe`, the `R_X86_64_TPOFF32` case), so a unit's object is the
+same whether the variable is native or fibre-local and the linker needs no new
+symbol, section or relocation.  A `[NativeTLS]` threadvar keeps the existing
+two-load sequence exactly.  The executable's TLS index is 0
+(`runtime.start.windows` checks `_tls_index`), so `_tls_index` is not loaded;
+the ABI's remark about `_tls_index` describes the general form.
+
+`%r11` is the scratch the backend never keeps live across a global operand, as
+on ELF.  The attach call is the System V internal convention (Blaise code calls
+Blaise code that way on every target), and the backend never writes below
+`%rsp` (no red zone), so the `call` cannot overwrite live data.  The managed fibre-local node has `Registered = 2` and
+the finaliser reads the context through the same three loads, returning without
+attaching when it is nil, exactly as on ELF.  `_tvn_` arming attaches the
+context first (the three loads, the test, the stub) for the same reason as on
+ELF.
+
+*What a Windows run must verify* (none of it has been run): that the
+first fibre-local access on a thread reaches `_CtxAttachRoot` and the slot is
+then found at `SlotPointer + Var@tpoff`; that `SlotPointer` (the copied block
+start) agrees with the offsets the PE linker produced, including a variable in
+`.tdata`; that a slot written on one thread is not seen on another; that the
+Fiber Local Storage callback installed by `runtime.context` fires at thread
+exit, including for a statically linked executable, and runs the finalisers
+while the thread's TEB TLS array is still readable; that `_TlsTemplate` in
+`rtl.platform.layout.windows` returns the TLS directory's raw data and zero
+fill sizes the loader actually uses (the loader sizes the block from the raw
+data range; the PE linker writes `.tbss` as raw zero bytes); and
+`scripts/windows-vm.sh selfhost`.
 
 Every other x86_64 difference between these targets lives outside the
 backend: in the toolkit (image format, library names and directories), in
