@@ -24,9 +24,11 @@ unit runtime.context;
   SLOTPOINTER.  The header's first field is the base the generated access
   sequence adds to.  ELF (Linux, FreeBSD) is TLS variant II: the linker's
   offsets are zero or negative from the thread pointer, so SlotPointer is the
-  aligned END of the block (SlotBlock + SlotSize).  PE (Windows) and Mach-O
-  (macOS) use offsets from the start of the TLS region, so SlotPointer is
-  SlotBlock.  SlotSize is the template size rounded up to its alignment; the
+  aligned END of the block (SlotBlock + SlotSize).  PE (Windows) uses offsets
+  from the start of the TLS region, so SlotPointer is SlotBlock.  Mach-O
+  (macOS) reads no offset (dyld repacks the TLV descriptors): the generated
+  code adds the run-time address of the variable's storage label, so
+  SlotPointer is SlotBlock minus the template's start address.  SlotSize is the template size rounded up to its alignment; the
   block start is aligned to at least max(template alignment, 16), by
   over-allocating and rounding, not by trusting the allocator.  The template's
   address, initialised size, total size and alignment come from the platform
@@ -318,7 +320,11 @@ begin
   C^.SlotPointer := Blk;
 {$ELSE}
 {$IFDEF DARWIN}
-  C^.SlotPointer := Blk;
+  { Mach-O: the block start minus the run-time address of the template start,
+    so SlotPointer + (the run-time address of a variable's storage label
+    _ts_V) is the variable's slot.  dyld repacks TLV descriptors, so their
+    offset word cannot be read. }
+  C^.SlotPointer := Pointer(Int64(UInt(Blk)) - Int64(UInt(GTemplImage)));
 {$ELSE}
   { ELF, TLS variant II: the aligned END of the block. }
   C^.SlotPointer := Pointer(Blk + SlotSize);

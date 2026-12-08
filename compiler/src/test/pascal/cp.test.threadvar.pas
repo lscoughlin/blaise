@@ -383,9 +383,10 @@ var
   Asm_: string;
 begin
   Asm_ := GenAsm(Src, TargetArm64);
-  AssertTrue('the itab half is 8 bytes into the TLV',
-    Pos('_tv_G@PAGEOFF'#10#9'ldr x9, [x0]'#10#9'blr x9'#10#9'add x0, x0, #8',
-      Asm_) >= 0);
+  { G is fibre-local since card A4: the slot address ends the context
+    sequence (add x0, x17, x16), and the itab half is 8 bytes past it }
+  AssertTrue('the itab half is 8 bytes into the slot',
+    Pos(#9'add x0, x17, x16'#10#9'add x0, x0, #8', Asm_) >= 0);
   AssertTrue('no separate itab global', Pos('_g_G_itab', Asm_) < 0);
 end;
 
@@ -427,8 +428,8 @@ begin
     AsmMissing(Src,
       { x86-64: the fibre-local node attaches the thread's context first }
       #9'movl %esi, -16(%rbp)'#10#9'movq %fs:g_active_ctx@tpoff, %r11',
-      #9'stur x1, [x29, #-16]'#10#9'adrp x0, _tvn_S@PAGE'#10 +
-        #9'add x0, x0, _tvn_S@PAGEOFF'#10#9'bl __ThreadVarArm'));
+      { arm64: the fibre-local node attaches the thread's context first }
+      #9'stur x1, [x29, #-16]'#10#9'adrp x0, _tv_g_active_ctx@PAGE'));
 end;
 
 procedure TThreadVarTests.TestCodegen_UnmanagedThreadVar_NoNode;
@@ -455,11 +456,11 @@ const
       S := 'x'
     end.
     ''';
-  Node = '_tvn_S:'#10#9'.quad 0'#10#9'.quad _tvf_S'#10#9'.quad 0';
-  { x86-64: the node of a fibre-local threadvar has Registered = 2 }
-  NodeX86 = '_tvn_S:'#10#9'.quad 0'#10#9'.quad _tvf_S'#10#9'.quad 2';
+  { the node of a fibre-local threadvar has Registered = 2 (x86-64 and arm64) }
+  NodeFibre = '_tvn_S:'#10#9'.quad 0'#10#9'.quad _tvf_S'#10#9'.quad 2';
 begin
-  AssertEquals('node: Next, Fini, Registered', '', AsmMissing(Src, NodeX86, Node));
+  AssertEquals('node: Next, Fini, Registered', '',
+    AsmMissing(Src, NodeFibre, NodeFibre));
   AssertEquals('finaliser nils the slot, then releases the old value', '',
     AsmMissing(Src,
       #9'movq (%rbx), %rdi'#10#9'movq $0, (%rbx)'#10#9'callq _StringRelease',
