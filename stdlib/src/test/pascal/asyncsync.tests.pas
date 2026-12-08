@@ -392,9 +392,13 @@ end;
 procedure XOsEventSignaller(Arg: Pointer);
 var
   N: Int;
+  Deadline: Int64;
 begin
   N := 0;
-  while _AtomicAddInt32(@GXFlag, 0) = 0 do
+  { Bounded (10 s): if the fibre never started, the signal goes out anyway and
+    the test's 'released' assertion fails instead of the run hanging. }
+  Deadline := MonotonicNowNs() + Int64(10000000000);
+  while (_AtomicAddInt32(@GXFlag, 0) = 0) and (MonotonicNowNs() < Deadline) do
     N := N + 1;
   GXEvt.Signal();
 end;
