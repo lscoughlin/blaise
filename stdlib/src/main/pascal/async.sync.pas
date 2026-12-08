@@ -34,7 +34,8 @@ unit async.sync;
 interface
 
 uses
-  SysUtils, generics.collections, async.fibers, async.fibers.context;
+  SysUtils, generics.collections, async.fibers, async.fibers.context,
+  async.mutex;
 
 type
   { A FIFO of parked fibers, guarded by the owning object's lock.  Backed by
@@ -51,13 +52,13 @@ type
     function Count: Int;
   end;
 
-  { Fiber-aware mutual exclusion.  Lock parks the fiber when the mutex is held;
-    Unlock resumes the next waiter.  NOT recursive. }
+  { Fiber-aware mutual exclusion: a thin wrapper over async.mutex's TMutex
+    (card B3).  Lock parks a fibre (or blocks an OS-thread caller) while the
+    mutex is held; Unlock hands it to the first waiter, FIFO.  NOT recursive;
+    a re-lock by the owner or an Unlock by a non-owner raises EMutexError. }
   TFiberMutex = class
   private
-    FMtx: array[0..7] of Int64;   { pthread_mutex_t buffer (state guard) }
-    FHeld: Boolean;
-    FWaiters: TWaiterQueue;
+    FInner: TMutex;
   public
     constructor Create;
     destructor Destroy; override;
@@ -234,62 +235,23 @@ end;
 
 constructor TFiberMutex.Create;
 begin
-  pthread_mutex_init(@Self.FMtx[0], nil);
-  Self.FHeld := False;
-  Self.FWaiters := TWaiterQueue.Create();
+  Self.FInner := TMutex.Create();
 end;
 
 destructor TFiberMutex.Destroy;
 begin
-  pthread_mutex_destroy(@Self.FMtx[0]);
-  Self.FWaiters.Free();
+  Self.FInner.Free();
   inherited Destroy();
 end;
 
 procedure TFiberMutex.Lock;
-var
-  T: TFiberTask;
 begin
-  pthread_mutex_lock(@Self.FMtx[0]);
-  if not Self.FHeld then
-  begin
-    Self.FHeld := True;
-    pthread_mutex_unlock(@Self.FMtx[0]);
-    Exit;
-  end;
-  { Held: park behind the current holder.  Record the task, release the guard,
-    then park.  A future Unlock pops and resumes us. }
-  T := CurrentFiberTask();
-  if T = nil then
-  begin
-    { Off-scheduler: spin-yield on the guard is not possible; treat as an
-      uncontended acquire (single-threaded caller).  This path is not the
-      intended use — mutexes are for fiber code. }
-    Self.FHeld := True;
-    pthread_mutex_unlock(@Self.FMtx[0]);
-    Exit;
-  end;
-  Self.FWaiters.Push(T);
-  pthread_mutex_unlock(@Self.FMtx[0]);
-  FiberParkCurrent();
-  { Resumed by Unlock, which handed the lock to us (FHeld stays True). }
+  Self.FInner.Lock();
 end;
 
 procedure TFiberMutex.Unlock;
-var
-  Next: TFiberTask;
 begin
-  pthread_mutex_lock(@Self.FMtx[0]);
-  Next := Self.FWaiters.Pop();
-  if Next = nil then
-  begin
-    Self.FHeld := False;
-    pthread_mutex_unlock(@Self.FMtx[0]);
-    Exit;
-  end;
-  { Hand ownership directly to the next waiter (FHeld stays True). }
-  pthread_mutex_unlock(@Self.FMtx[0]);
-  FiberResume(Next);
+  Self.FInner.Unlock();
 end;
 
 { --- TFiberEvent ---------------------------------------------------------- }
