@@ -752,6 +752,11 @@ begin
             #13#10;
 end;
 
+const
+  { Largest response body sent in the same write as its head.  Bigger bodies
+    are written separately so a large response is not copied into one buffer. }
+  KEEPALIVE_COALESCE_MAX = 65536;
+
 type
   { The IConnHandler the fiber TCP server runs per connection.  Loops over the
     persistent connection: read a request head, parse, dispatch to the app
@@ -793,9 +798,15 @@ begin
 
     Resp := THttpResponse.Create();
     FApp.Handle(Req, Resp);
-    AConn.Write(FiberResponseHead(Resp, KeepAlive));
-    if Length(Resp.Body) > 0 then
+    { One send for a small response: head and body together.  Two sends let
+      Nagle hold the body back until the head is acknowledged. }
+    if Length(Resp.Body) <= KEEPALIVE_COALESCE_MAX then
+      AConn.Write(FiberResponseHead(Resp, KeepAlive) + Resp.Body)
+    else
+    begin
+      AConn.Write(FiberResponseHead(Resp, KeepAlive));
       AConn.Write(Resp.Body);
+    end;
     Resp.Free();
     Req.Free();
 

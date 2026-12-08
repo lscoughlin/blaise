@@ -45,6 +45,9 @@ type
     procedure TestHttpGetByName_NoScheduler;
     procedure TestHttpReadTimeout_NoScheduler;
     procedure TestTcpReadTimeout_NoScheduler;
+    { TCP_NODELAY set by AcceptConn and TcpConnect, read back with getsockopt;
+      SetNoDelay(False) clears it again. }
+    procedure TestNoDelayReadBack_AcceptedAndConnected;
   end;
 
   { Name resolution from inside a fiber: getaddrinfo is offloaded to a helper
@@ -318,6 +321,28 @@ function SlowResolver(const AHost: string; APort: UInt16): TResolvedAddrs;
 begin
   WaitFd(-1, False, 400);        { poll with no fds: a plain thread sleep }
   Result := ResolveHost(AHost, APort);
+end;
+
+procedure TTcpDialTests.TestNoDelayReadBack_AcceptedAndConnected;
+var
+  L, C, A: Int;
+  Port: UInt16;
+begin
+  L := TcpListenEphemeral(INADDR_LOOPBACK, 4, Port);
+  AssertTrue('listen', L >= 0);
+  C := TcpConnectLocal(Port);
+  AssertTrue('connect', C >= 0);
+  A := AcceptConn(L);
+  AssertTrue('accept', A >= 0);
+  AssertTrue('connected socket has TCP_NODELAY', GetNoDelay(C));
+  AssertTrue('accepted socket has TCP_NODELAY', GetNoDelay(A));
+  AssertTrue('SetNoDelay(False) reports success', SetNoDelay(A, False));
+  AssertFalse('TCP_NODELAY cleared', GetNoDelay(A));
+  AssertTrue('SetNoDelay(True) reports success', SetNoDelay(A, True));
+  AssertTrue('TCP_NODELAY set again', GetNoDelay(A));
+  Close(A);
+  Close(C);
+  Close(L);
 end;
 
 procedure ResolveFiber(AArg: Pointer);

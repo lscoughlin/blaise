@@ -378,7 +378,10 @@ begin
     Rc := FiberConnectT(Fd, PChar(Addrs[I].Addr), Length(Addrs[I].Addr),
       FConnectTimeoutMs);
     if Rc = 0 then
+    begin
+      SetNoDelay(Fd, True);        { small request/response writes: no Nagle delay }
       Exit(TTcpConn.Create(Fd));
+    end;
     CloseSocket(Fd);               { refused / unreachable / timed out: next }
   end;
 end;
@@ -485,6 +488,7 @@ begin
         serving. }
       Continue;
     end;
+    SetNoDelay(ConnFd, True);     { accepted socket: no Nagle delay on responses }
     if AAdmit = nil then
     begin
       Arg := PConnFiberArg(GetMem(SizeOf(TConnFiberArg)));
