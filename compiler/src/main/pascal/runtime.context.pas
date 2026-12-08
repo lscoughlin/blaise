@@ -80,8 +80,9 @@ unit runtime.context;
   The Foreign flag is never set: nothing here can tell a thread Blaise created
   from one it did not.  The main thread's root is torn down by the thread-exit
   list on a libc build; a static build ends the main thread with exit_group and
-  never runs its list, and the program's own _main is where the ABI puts that
-  release.
+  never runs its list, so the program's _main reaches it through
+  _ThreadVarsRelease, which calls CtxDetachHook last (same place the ABI puts
+  the release; no backend change).
 
   LINKING.  This unit has no dependents among the always-linked RTL units: it
   reaches runtime.mem, runtime.exc, runtime.atomic and the layout seam by
@@ -167,6 +168,15 @@ procedure _CtxAttachRoot;
   active. }
 function _CtxDetachCurrentThread: Boolean;
 
+{ Finalise ACtx's managed fibre-local slots: for each teardown record of a
+  fibre-local threadvar, release the slot's value and nil it, with ACtx the
+  ACTIVE context (finalisers may allocate or touch other fibre-local
+  variables).  Sets Closing first.  Runs only if ManagedArmed, and at most once
+  per context: a second call finds Closing set and does nothing.  The previous
+  active context is put back.  A fibre's root frame calls this on every exit;
+  root teardown calls it too, and CtxFree finds it already done. }
+procedure _ContextFinalise(ACtx: PSlotContext);
+
 { Test hook: contexts created and not yet freed, process-wide. }
 function CtxLiveCount: Int;
 
@@ -181,7 +191,10 @@ function _BlaiseGetMem(Size: Int64): Pointer; external name '_BlaiseGetMem';
 procedure _BlaiseFreeMem(Ptr: Pointer); external name '_BlaiseFreeMem';
 function _BlaiseThreadAtExit(Fn, Arg: Pointer): Int32;
   external name '_BlaiseThreadAtExit';
-procedure _ThreadVarsRelease; external name '_ThreadVarsRelease';
+procedure _ThreadVarsReleaseFibreLocal;
+  external name '_ThreadVarsReleaseFibreLocal';
+procedure _ThreadVarSetHooks(AArm, ADetach: Pointer);
+  external name '_ThreadVarSetHooks';
 procedure _RuntimeError(ACode: Int32; const AMsg: string);
   external name '_RuntimeError';
 function _AtomicAddInt64(Ptr: Pointer; Delta: Int64): Int64;
@@ -248,6 +261,9 @@ begin
   Result := (X + A - 1) and (not (A - 1));
 end;
 
+procedure CtxArmHook; forward;
+procedure CtxDetachHook; forward;
+
 function CtxAlloc(AFlags: UInt32): PSlotContext;
 var
   SlotSize, A, Total, I: Int64;
@@ -257,6 +273,11 @@ var
   Src: PByteCtx;
 begin
   TemplateLoad();
+  { runtime.mem reaches this unit only through these two hooks (it is linked
+    into programs that never use contexts); installing them when a context
+    first exists is enough, since nothing fibre-local can be armed or torn
+    down before one does.  Idempotent. }
+  _ThreadVarSetHooks(Pointer(@CtxArmHook), Pointer(@CtxDetachHook));
   SlotSize := AlignUpCtx(GTemplMemSz, GTemplAlign);
   A := GTemplAlign;
   if A < 16 then A := 16;
@@ -314,20 +335,36 @@ begin
   _BlaiseFreeMem(C);
 end;
 
-{ The managed-slot finalisers of C run with C active, then the previous active
-  context is put back. }
-procedure CtxFinalise(C: PSlotContext);
+procedure _ContextFinalise(ACtx: PSlotContext);
 var
   Prev: PSlotContext;
 begin
-  C^.Flags := C^.Flags or CTX_FLAG_CLOSING;
-  if (C^.Flags and CTX_FLAG_MANAGED_ARMED) <> 0 then
+  if ACtx = nil then Exit;
+  if (ACtx^.Flags and CTX_FLAG_CLOSING) <> 0 then Exit;
+  ACtx^.Flags := ACtx^.Flags or CTX_FLAG_CLOSING;
+  if (ACtx^.Flags and CTX_FLAG_MANAGED_ARMED) <> 0 then
   begin
     Prev := g_active_ctx;
-    g_active_ctx := C;
-    _ThreadVarsRelease();
+    g_active_ctx := ACtx;
+    _ThreadVarsReleaseFibreLocal();
     g_active_ctx := Prev;
   end;
+end;
+
+{ The arm hook runtime.mem calls from _ThreadVarArm for a fibre-local node:
+  the active context (attaching a root first if none) now may hold a managed
+  value.  The detach hook is _CtxDetachCurrentThread without a result. }
+procedure CtxArmHook;
+var
+  C: PSlotContext;
+begin
+  C := CtxCurrent();
+  C^.Flags := C^.Flags or CTX_FLAG_MANAGED_ARMED;
+end;
+
+procedure CtxDetachHook;
+begin
+  _CtxDetachCurrentThread();
 end;
 
 function CtxCreate: PSlotContext;
@@ -339,7 +376,7 @@ procedure CtxFree(ACtx: PSlotContext);
 begin
   if ACtx = nil then Exit;
   if (ACtx^.Flags and CTX_FLAG_ROOT) <> 0 then Exit;
-  CtxFinalise(ACtx);
+  _ContextFinalise(ACtx);
   CtxRelease(ACtx);
 end;
 
@@ -373,7 +410,7 @@ end;
 procedure RootTeardown(C: PSlotContext);
 begin
   g_active_ctx := C;
-  CtxFinalise(C);
+  _ContextFinalise(C);
   g_root_ctx := nil;
   CtxRelease(C);
   g_active_ctx := nil;
@@ -655,5 +692,11 @@ asm
     ret
 end;
 {$ENDIF}
+
+{ Install the runtime.mem hooks as soon as the unit is linked in: a routine's
+  _ThreadVarArm runs on entry, before any access has attached a root or created
+  a context, so installing only at the first context would miss that arm. }
+initialization
+  _ThreadVarSetHooks(Pointer(@CtxArmHook), Pointer(@CtxDetachHook));
 
 end.

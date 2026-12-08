@@ -409,7 +409,7 @@ procedure FiberResume(ATask: TFiberTask);
 implementation
 
 uses
-  runtime.atomic, runtime.thread, async.reactor,
+  runtime.atomic, runtime.thread, runtime.context, async.reactor,
   { The project's ONE target-driven conditional: pull in the reactor adapter
     for the RESOLVED --target (OS defines follow --target, not the build
     host, so cross-compilation picks the right adapter in both directions).
@@ -778,7 +778,13 @@ end;
   scheduler carries on with the other fibers.  An unhandled
   EFiberCancelled is the normal end of a cancelled fiber and is recorded
   as fsCancelled rather than a failure.  The current task is read from
-  the worker — the scheduler sets Current before switching in. }
+  the worker — the scheduler sets Current before switching in.
+
+  The same frame releases the fibre's managed fibre-local slots
+  (runtime.context _ContextFinalise) on all three exits, after the workload or
+  its unwinding and before the state is set and the stack and context are
+  freed.  The fibre's own slot context is still the ACTIVE one while the
+  finalisers run, so they may allocate or read other fibre-local variables. }
 { Forward declarations for the multicore helpers used by the fiber-facing
   calls above their definitions in the MULTICORE section below. }
 procedure McRegisterTask(AP: TSchedPool; ATask: TFiberTask); forward;
@@ -798,6 +804,7 @@ procedure SchedFiberEntry(AArg: Pointer);
 var
   W: TWorker;
   T: TFiberTask;
+  Outcome: TFiberState;
 begin
   { Grab the running task ONCE at entry.  The task is migration-stable (the
     same object whichever worker runs it), so holding it across the Proc call —
@@ -810,26 +817,39 @@ begin
     per fiber and crept the arena registry. }
   W := CurrentWorker();
   T := W.Current;
+  Outcome := fsDone;
   try
     T.Proc(T.Arg);
-    T.State := fsDone;
   except
     on E: EFiberCancelled do
     begin
-      T.State := fsCancelled;
+      Outcome := fsCancelled;
       T.FailMessage := E.Message;
     end;
     on E: Exception do
     begin
-      T.State := fsFailed;
+      Outcome := fsFailed;
       T.FailMessage := E.Message;
     end;
     else
     begin
-      T.State := fsFailed;
+      Outcome := fsFailed;
       T.FailMessage := 'unhandled exception (not an Exception descendant)';
     end;
   end;
+  { Managed fibre-local slots are released here, on the fibre's own stack,
+    with its slot context still active, after the workload (or its unwinding)
+    and before the state becomes Done/Failed/Cancelled and before the stack and
+    context are freed.  Cancellation is delivered once and is deferred here, so
+    a finaliser that waits is not cancelled again.  A finaliser that raises
+    must not escape the root frame: the fibre's outcome stays as it was. }
+  T.NoCancelDepth := T.NoCancelDepth + 1;
+  try
+    _ContextFinalise(CtxActive());
+  except
+  end;
+  T.NoCancelDepth := T.NoCancelDepth - 1;
+  T.State := Outcome;
 end;
 
 function SpawnFiber(AProc: TFiberProc; AArg: Pointer;
