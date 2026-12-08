@@ -510,12 +510,26 @@ owns it.
   `FiberPoolShutdown`, `FiberPoolIsActive`, `SchedulerLiveCount`,
   `SchedulerIsMulticore`, `ResetScheduler`) drives the default pool and keeps
   its rules: the calling thread is worker 0 of a multicore run, and a second
-  `FiberPoolStart` while the default pool is active raises.
+  `FiberPoolStart` while the default pool is active raises.  Each call is a
+  thin wrapper over the `DefaultPool` object, so there is one scheduler:
+  `FiberPoolStart(n)` is `DefaultPool.Start(n, False)`, `FiberPoolRun` is
+  `Run`, `FiberPoolShutdown` is `Shutdown`, and `RunSchedulerMC(n)` is the three
+  in sequence.  `n` keeps its meaning (the caller is one of the `n` workers; 0
+  means the CPU count).  While `FiberPoolRun` drives the caller as worker 0, the
+  caller is a marked shared worker, so a blocking OS-thread wait on it raises a
+  clear error; the mark is restored when `Run` returns.
 * An application can create further pools with `TSchedPool.Create` and start
   them with `Start(N, True)`.  Such an *own-threads* pool runs all N workers on
   threads of its own and keeps running fibers as they are spawned until
   `Shutdown`; no caller drives it.  The default pool's batch model (`Run`
   returns when the batch is finished) is unchanged.
+* A third form, `StartExternal(N)`, creates no threads: the caller supplies one
+  thread per worker and runs `RunWorker(I)` on each.  The loop marks the thread
+  a shared worker until `Shutdown`, which waits for every `RunWorker` to return
+  and leaves the threads the caller's again.  `TFiberPool` uses it to run its
+  workers on the threads of the `TThreadPool` it owns: it submits one
+  worker-loop task per thread, so the thread pool is fully occupied by the
+  fibre pool until both are shut down.
 * `FiberResume` and `FiberCancel` route to the pool that owns the task, so a
   resume from a fiber of one pool wakes a fiber parked in another on the other
   pool's workers.  `SpawnFiber` spawns on the pool of the worker the caller
@@ -529,8 +543,10 @@ owns it.
   suspended while any pool is active.
 
 A pool must not be freed while a handle of one of its tasks is still resumed or
-cancelled.  `TFiberPool` and `TThreadPool` are built on this object by later
-work; this section describes only the scheduler object.
+cancelled.  `TFiberPool` (in `async.executors`) is built on this object; a literal
+default `TFiberPool` is not possible because `async.executors` uses
+`async.fibers`, so the default pool stays a `TSchedPool` and the legacy API
+wraps that.
 
 [#fibre-table-published]
 === The published fibre table and per-thread table

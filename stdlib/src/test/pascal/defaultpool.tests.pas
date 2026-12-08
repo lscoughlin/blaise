@@ -6,11 +6,15 @@
   See LICENSE file in the project root for full license terms.
 }
 
-{ Placeholder test unit for the default pool as a wrapper.
+{ Tests of the default pool as a wrapper and of external-thread pools.
 
-  OWNER: card C7.  Created empty by card P0-3 and already registered in
-  Test.Registry, so the owning card replaces the placeholder test with its
-  real tests in this file and does not edit any registry.
+  OWNER: card C7.  The legacy API (FiberPoolStart, FiberPoolRun,
+  FiberPoolShutdown, RunSchedulerMC) drives the default pool: a second
+  FiberPoolStart while it is active raises, the calling thread is a marked
+  shared worker while FiberPoolRun runs and is unmarked afterwards, and
+  RunSchedulerMC leaves the pool inactive.  A pool started with StartExternal
+  runs its workers on threads the test supplies (RunWorker), and a TFiberPool
+  runs its fibres on the threads of the TThreadPool it was built from.
 
   Card B0 adds the two-pool tests (several pools coexist in one process:
   per-pool scheduler state, a resume or cancel routes to the pool that owns the
@@ -30,7 +34,11 @@ uses
 type
   TDefaultPoolTests = class(TTestCase)
   published
-    procedure TestPlaceholder;
+    procedure TestSecondStartRaises;
+    procedure TestCallerIsMarkedSharedWorkerInRun;
+    procedure TestRunSchedulerMCLeavesPoolInactive;
+    procedure TestExternalPool_RunsOnSuppliedThreads;
+    procedure TestFiberPool_RunsOnThreadPoolThreads;
     procedure TestTwoPools_RunConcurrently;
     procedure TestTwoPools_ResumeRoutesToOwningPool;
     procedure TestTwoPools_CancelRoutesToOwningPool;
@@ -40,7 +48,7 @@ type
 implementation
 
 uses
-  runtime.atomic;
+  runtime.atomic, runtime.fibretable, async.thread, async.executors;
 
 var
   GPoolA: TSchedPool;
@@ -244,9 +252,148 @@ begin
   AssertTrue('default pool inactive after shutdown', not FiberPoolIsActive());
 end;
 
-procedure TDefaultPoolTests.TestPlaceholder;
+var
+  GMarkedInFiber: Int;
+  GThreadIds: array[0..3] of UInt64;
+  GFiberThreadIds: array[0..63] of UInt64;
+  GFiberThreadN: Int;
+
+procedure MarkProbeFiber(Arg: Pointer);
 begin
-  AssertTrue('placeholder (card C7)', True);
+  if FiberSharedWorker() then
+    _AtomicAddInt32(@GMarkedInFiber, 1);
+end;
+
+procedure TDefaultPoolTests.TestSecondStartRaises;
+var
+  Raised: Boolean;
+begin
+  FiberPoolStart(2);
+  Raised := False;
+  try
+    FiberPoolStart(2);
+  except
+    Raised := True;
+  end;
+  AssertTrue('second FiberPoolStart while active raises', Raised);
+  AssertTrue('first start is still active', FiberPoolIsActive());
+  AssertTrue('the wrapper and the pool object agree',
+    DefaultPool().Active = FiberPoolIsActive());
+  FiberPoolShutdown();
+  AssertTrue('inactive after shutdown', not FiberPoolIsActive());
+  { and it can start again }
+  FiberPoolStart(2);
+  FiberPoolShutdown();
+end;
+
+procedure TDefaultPoolTests.TestCallerIsMarkedSharedWorkerInRun;
+var
+  I: Int;
+begin
+  GMarkedInFiber := 0;
+  AssertTrue('caller not marked before', not FiberSharedWorker());
+  FiberPoolStart(1);     { one worker: worker 0, the caller }
+  for I := 1 to 5 do
+    SpawnFiber(@MarkProbeFiber, nil, 0);
+  FiberPoolRun();
+  AssertEquals('every fibre ran on a marked worker', 5, GMarkedInFiber);
+  AssertTrue('caller not marked after Run', not FiberSharedWorker());
+  FiberPoolShutdown();
+end;
+
+procedure TDefaultPoolTests.TestRunSchedulerMCLeavesPoolInactive;
+var
+  I: Int;
+begin
+  GCount := 0;
+  for I := 1 to 10 do
+    SpawnFiber(@CountFiber, nil, 0);
+  RunSchedulerMC(2);
+  AssertEquals('all fibres ran', 10, GCount);
+  AssertTrue('default pool inactive after RunSchedulerMC',
+    not FiberPoolIsActive());
+end;
+
+{ The body of a supplied thread: run worker (Arg) of GPoolA until shutdown. }
+procedure SuppliedWorker(Arg: Pointer);
+var
+  Idx: Int;
+begin
+  Idx := Int32(Arg);
+  GThreadIds[Idx] := FibreOsThreadId();
+  GPoolA.RunWorker(Idx);
+end;
+
+procedure ThreadIdFiber(Arg: Pointer);
+var
+  N: Int;
+begin
+  N := _AtomicAddInt32(@GFiberThreadN, 1);
+  if N < 64 then
+    GFiberThreadIds[N] := FibreOsThreadId();
+  FiberYield();
+end;
+
+function IsSuppliedThread(AId: UInt64; ACount: Int): Boolean;
+var
+  I: Int;
+begin
+  Result := False;
+  for I := 0 to ACount - 1 do
+    if GThreadIds[I] = AId then
+      Result := True;
+end;
+
+procedure TDefaultPoolTests.TestExternalPool_RunsOnSuppliedThreads;
+var
+  T0, T1: IThread;
+  I: Int;
+  AllOnSupplied: Boolean;
+  Deadline: Int64;
+begin
+  GFiberThreadN := 0;
+  GThreadIds[0] := 0;
+  GThreadIds[1] := 0;
+  GPoolA := TSchedPool.Create();
+  GPoolA.StartExternal(2);
+  T0 := NewDedicatedThread(@SuppliedWorker, Pointer(0));
+  T1 := NewDedicatedThread(@SuppliedWorker, Pointer(1));
+  T0.Start();
+  T1.Start();
+  Deadline := MonotonicNowNs() + Int64(10000000000);
+  while (GPoolA.ExternalEntered() < 2) and (MonotonicNowNs() < Deadline) do
+    Sleep(1);
+  AssertEquals('both supplied threads entered their loops', 2,
+    GPoolA.ExternalEntered());
+  for I := 1 to 40 do
+    GPoolA.Spawn(@ThreadIdFiber, nil, 0);
+  AssertTrue('pool drained', WaitDrained(GPoolA, 10000));
+  AssertEquals('every fibre ran', 40, GFiberThreadN);
+  AllOnSupplied := True;
+  for I := 0 to 39 do
+    if not IsSuppliedThread(GFiberThreadIds[I], 2) then
+      AllOnSupplied := False;
+  AssertTrue('every fibre ran on one of the supplied threads', AllOnSupplied);
+  GPoolA.Shutdown();      { returns once both loops have left their threads }
+  T0.WaitFor();
+  T1.WaitFor();
+  GPoolA := nil;
+end;
+
+procedure TDefaultPoolTests.TestFiberPool_RunsOnThreadPoolThreads;
+var
+  FP: TFiberPool;
+  I: Int;
+begin
+  GMarkedInFiber := 0;
+  FP := TFiberPool.Create(TThreadPool.Create(2, 0), 0);
+  for I := 1 to 20 do
+    FP.Execute(procedure begin MarkProbeFiber(nil); end);
+  FP.Shutdown();
+  AssertTrue('drained', FP.AwaitTermination(10000));
+  AssertEquals('every task ran as a fibre on a marked worker', 20,
+    GMarkedInFiber);
+  FP := nil;
 end;
 
 initialization
