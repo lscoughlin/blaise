@@ -830,9 +830,6 @@ begin
       GenAsm(ReadText(Dir + AName + '.pas'), Win)), AName + '.o'));
     Lk.AddObject(ParseElfObject(AssembleToBytes(ReadText(Dir + 'm2rt.s')),
       'm2rt.o'));
-    { m3tls declares plain threadvars, which are fibre-local }
-    if AName = 'm3tls' then
-      Lk.AddObject(ParseElfObject(AssembleToBytes(FibreStubSrc), 'stub.o'));
     Lk.LinkToFile('_start', OutDir + '/' + AName + '.exe');
   finally
     Lk.Free();
