@@ -314,27 +314,30 @@ const
   FLAG_LARGE = 1;
   FLAG_SMALL = 0;
 
+{ Every threadvar here is [NativeTLS]: the allocator is per-OS-thread by design
+  (arenas, free lists, the thread-id anchor, the exit hook) and runs before and
+  during fibre-context creation, so it must never need a context. }
 threadvar
-  FreeLists: array[0..7] of PFreeNode;
-  ArenaHead: PArena;
-  LargeFreeHead: PLargeFreeNode;
-  LargeFreeCount: Int;
-  LargeFreeBytes: Int64;
+  [NativeTLS] FreeLists: array[0..7] of PFreeNode;
+  [NativeTLS] ArenaHead: PArena;
+  [NativeTLS] LargeFreeHead: PLargeFreeNode;
+  [NativeTLS] LargeFreeCount: Int;
+  [NativeTLS] LargeFreeBytes: Int64;
   { Cross-thread free path state.  TidAnchor exists only for its per-thread
     TLS address (see MyTid); FreeDrainCounter and DrainCursor implement the
     periodic rotating free-side drain. }
-  TidAnchor: Int64;
-  FreeDrainCounter: Int;
-  DrainCursor: PArena;
+  [NativeTLS] TidAnchor: Int64;
+  [NativeTLS] FreeDrainCounter: Int;
+  [NativeTLS] DrainCursor: PArena;
 {$IFDEF BLAISE_MEMPOISON}
   { poison+quarantine ring (diagnostic) — QRing[QIdx] is the next slot to fill;
     filling an occupied slot first evicts its (older) block to the real free
     path.  Sized QUARANTINE_N. }
-  QRing: array[0..255] of Pointer;
-  QIdx:  Int;
+  [NativeTLS] QRing: array[0..255] of Pointer;
+  [NativeTLS] QIdx:  Int;
 {$ENDIF}
   { True once this thread's exit hook is registered (_ThreadAtExit). }
-  ExitHookArmed: Boolean;
+  [NativeTLS] ExitHookArmed: Boolean;
 
 { Process-global reclamation state (phase 5).  Everything below is
   mutated only while GRegLock is held; GAbandonedCount is additionally

@@ -588,10 +588,10 @@ threadvar
   { The worker whose scheduler loop is running on THIS OS thread.  Set by each
     multicore worker thread at start-up; nil off any worker thread.  The single
     -worker RunScheduler path leaves this nil and uses GWorker directly. }
-  GTLWorker: TWorker;
+  [NativeTLS] GTLWorker: TWorker;
   { True on the OS thread running the single-worker RunScheduler loop: its
     fibers run on that thread and no other. }
-  GTLSingleRunner: Boolean;
+  [NativeTLS] GTLSingleRunner: Boolean;
 
 { The worker the fiber-facing calls (SpawnFiber/FiberYield/FiberSleep/
   FiberCancel) act on: this thread's multicore worker if any, else the single
