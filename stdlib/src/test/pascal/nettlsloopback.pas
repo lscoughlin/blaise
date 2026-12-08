@@ -16,7 +16,9 @@
     OK
 
   On failure prints FAIL:<reason> and exits non-zero.  Also exercises the
-  ETlsError degradation path when GTlsProvider is nil.
+  ETlsError degradation path when GTlsProvider is nil.  The server binds an
+  OS-chosen ephemeral port picked at start-up (PickPort, with a bind retry);
+  the port is never printed.
 
   MUST be built with `--backend native --linker external`.
   Args: <cert> <key>. }
@@ -24,7 +26,7 @@
 program NetTlsLoopback;
 
 uses
-  SysUtils, async.fibers, Net.Tls, Net.Tls.Provider;
+  SysUtils, async.fibers, Net.Tls, Net.Tls.Provider, Net.Sockets;
 
 var
   GServer: TTlsServer;
@@ -32,6 +34,21 @@ var
   GKey: string;
   GEcho: string;
   GDegradeOk: Boolean;
+  Tries: Int;
+  Started: Boolean;
+
+{ An ephemeral loopback TCP port, free again by the time it is returned.  The
+  same helper as Test.Ports.PickPort: that unit lives in the test tree, which
+  this standalone program is not built against, so it is repeated here. }
+function PickPort: UInt16;
+var
+  Fd: Int;
+  P: UInt16;
+begin
+  Fd := TcpListenEphemeral(INADDR_LOOPBACK, 4, P);
+  CloseSocket(Fd);
+  Result := P;
+end;
 
 type
   TEchoHandler = class(ITlsConnHandler)
@@ -124,8 +141,13 @@ begin
     Halt(1);
   end;
 
-  GServer := TTlsServer.Create(29521, GCert, GKey);
-  if not GServer.Start() then
+  Tries := 0;
+  repeat
+    GServer := TTlsServer.Create(PickPort(), GCert, GKey);
+    Started := GServer.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  if not Started then
   begin
     WriteLn('FAIL:server-start');
     Halt(1);
