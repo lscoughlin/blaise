@@ -490,7 +490,10 @@ no per-platform code at all.
 
 The loop: take next ready fiber (LIFO slot → local deque → steal from a random
 peer → global queue → poll the reactor); `FiberSwitch` into it; when it parks,
-yields, or exits, repeat.
+yields, or exits, repeat.  So that the injector cannot starve behind a worker
+whose own queues never empty, every 16th pick of a worker tries the injector
+first.  The process-wide reactor is created lazily under an init lock, so
+concurrent first use from several workers yields one reactor.
 
 [#scheduler-pools]
 === Pools: the scheduler is instance state

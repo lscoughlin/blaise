@@ -387,6 +387,14 @@ function MonotonicNowNs: Int64;
   queue.  Idle workers PARK on a futex (never busy-wait) and are woken when a
   task is handed to them or spawned into the injector.
 
+  INJECTOR FAIRNESS: the injector is consulted last in the order above, so on
+  its own it would starve behind a worker whose deque never empties (fibres that
+  only yield).  Every INJECTOR_EVERY-th pick of a worker therefore tries the
+  pool's injector FIRST, ahead of the hand-off slot, deque and steals; a freshly
+  injected fibre starts within INJECTOR_EVERY picks of some worker of its pool.
+  The check peeks the injector head without the lock, so the common pick pays
+  one counter increment and one load.
+
   Fibers spawned with SpawnFiber from inside a worker land on that worker's
   local deque; spawns from outside any worker go to the global injector.
 
@@ -2006,6 +2014,11 @@ begin
   pthread_mutex_unlock(@AP.InjectorMtx[0]);
 end;
 
+const
+  { Every INJECTOR_EVERY-th pick of a worker tries the injector first (a power
+    of two; see "INJECTOR FAIRNESS" in the RunSchedulerMC header). }
+  INJECTOR_EVERY = 16;
+
 { Take the next ready task for worker AW as a RAW pointer, or nil if none is
   available right now: LIFO hand-off slot -> local deque -> steal from a random
   peer of the SAME pool -> the pool's injector.  Returns Pointer so no
@@ -2016,6 +2029,17 @@ var
   P: Pointer;
   Tries, Victim: Int;
 begin
+  { 0. Fairness: every INJECTOR_EVERY-th pick looks at the injector first, so a
+       worker whose own queues never run dry still starts freshly injected
+       fibres.  The unlocked peek is only a hint; a stale nil just defers the
+       check to the next tick. }
+  AW.PickTick := AW.PickTick + 1;
+  if ((AW.PickTick and (INJECTOR_EVERY - 1)) = 0) and (AP.InjectorHead <> nil) then
+  begin
+    P := InjectorPopRaw(AP);
+    if P <> nil then
+      Exit(P);
+  end;
   { 1. LIFO hand-off slot (the just-woken fiber, kept hot on the waker). }
   if AW.Handoff <> nil then
   begin
@@ -2025,7 +2049,6 @@ begin
   end;
   { 2. Bound fibres pinned to this worker and the local deque, alternating
        which is tried first so neither starves the other. }
-  AW.PickTick := AW.PickTick + 1;
   if (AW.PickTick and 1) = 0 then
   begin
     P := PinnedPop(AW);

@@ -329,12 +329,6 @@ begin
       else
         PairsOk := False;
   AssertTrue('socketpairs made', PairsOk);
-  { The process-wide reactor is created lazily and unsynchronised
-    (async.reactor GetReactor): two fibres making the first I/O call at the
-    same moment can each create one, and the loser's registrations are never
-    polled.  Create it here, before any fibre runs. }
-  if AMode = MODE_SOCKET then
-    GetReactor();
   P := TSchedPool.Create();
   P.Start(3, True);
   for I := 0 to NCHURN - 1 do
