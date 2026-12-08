@@ -54,7 +54,10 @@ uses
 
 const
   IFACE_MAGIC   = 'BLAISE-IFACE';
-  IFACE_VERSION = 40; { v40: a VAR entry carries IsTypedConst after IsThreadVar,
+  IFACE_VERSION = 41; { v41: a VAR entry carries IsNativeTLS after
+                          IsTypedConst, so a [NativeTLS] threadvar keeps the
+                          flag through a cached interface.
+                        v40: a VAR entry carries IsTypedConst after IsThreadVar,
                           so an importer keeps a record constant read-only.
                         v39: a generic class or record template carries its
                           member constants (ConstDecls), so an instance of a
@@ -474,7 +477,8 @@ begin
         EncodeLpstr(V.Name) +
         EncodeQualRefParts(V.TypeRef.UnitName, V.TypeRef.TypeName) +
         EncodeBool(V.IsThreadVar) +
-        EncodeBool(V.IsTypedConst));
+        EncodeBool(V.IsTypedConst) +
+        EncodeBool(V.IsNativeTLS));
     end;
     SB.AppendLine('END');
     Result := SB.ToString();
@@ -1907,6 +1911,7 @@ begin
     Entry.TypeRef    := MakeQualRef(RefUnit, RefType);
     Entry.IsThreadVar := DecodeBool(AText, APos);
     Entry.IsTypedConst := DecodeBool(AText, APos);
+    Entry.IsNativeTLS := DecodeBool(AText, APos);
     AIface.AddVar(Entry);
   end;
   if ReadTag(AText, APos) <> 'END' then

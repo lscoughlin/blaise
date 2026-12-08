@@ -136,6 +136,7 @@ type
     TypeRef:     TQualTypeRef;
     IsThreadVar: Boolean;
     IsTypedConst: Boolean;  { a record constant: read-only storage }
+    IsNativeTLS: Boolean;   { a [NativeTLS] threadvar }
   end;
 
   { Type entry.  Def carries the structural shape (TRecordTypeDef,
