@@ -231,7 +231,11 @@ uses
   cp.test.e2e.atomics,
   cp.test.e2e.genericintfs,
   cp.test.e2e.gaps,
-  cp.test.linker;
+  cp.test.linker,
+  cp.test.nativetls,
+  cp.test.fibrelocal,
+  cp.test.e2e.fibrelocal,
+  cp.test.opdf.fibrelocal;
 
 begin
   Halt(RunAll());
