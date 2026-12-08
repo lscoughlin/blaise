@@ -222,6 +222,12 @@ type
     FDynElemHooksDone: Int;     { how many of them are already emitted }
     FGlobalInits: TDictionary<string, TConstDecl>;  { global name → initialiser (var G: T = value) }
     FThreadVarGlobals: TDictionary<string, Boolean>;
+    { the threadvars declared [NativeTLS] in this object (canonical keys);
+      every other threadvar is fibre-local }
+    FNativeTlsGlobals: TDictionary<string, Boolean>;
+    { _tvn_ nodes of fibre-local managed threadvars: routine entry attaches
+      the thread's context before arming them }
+    FFibreLocalNodes: TStringList;
     FWeakGlobals:      TDictionary<string, Boolean>;
     FUnretainedGlobals: TDictionary<string, Boolean>;
     { Class-name string blobs already emitted to avoid duplicate label errors.
@@ -481,6 +487,16 @@ type
     procedure EmitGenStaticRegistrations(AInstances, ARecInstances: TObjectList);
     procedure EmitGenStaticReleaseRoutines;
     procedure MarkThreadVar(const AName: string);
+    procedure MarkNativeTls(const AName: string);
+    { True for a threadvar declared [NativeTLS] (per OS thread); a threadvar
+      that is not is fibre-local (docs/runtime-abi.adoc). }
+    function IsNativeTlsGlobal(const AName: string): Boolean;
+    { A threadvar reached through the active context on this target. }
+    function IsFibreLocalGlobal(const AName: string): Boolean;
+    { The operand / address of threadvar AName's symbol ASym, through the
+      native or the fibre-local sequence. }
+    function TlsOperandFor(const AName, ASym: string): string;
+    procedure EmitTlsAddressFor(const AName, ASym, ADstReg: string);
     procedure MarkWeakGlobal(const AName: string);
     procedure MarkUnretainedGlobal(const AName: string);
     function IsThreadVarGlobal(const AName: string): Boolean;
@@ -1989,6 +2005,8 @@ begin
   FOwnModuleVars.Duplicates := dupIgnore;
   FGlobalInits         := TDictionary<string, TConstDecl>.Create();
   FThreadVarGlobals    := TDictionary<string, Boolean>.Create();
+  FNativeTlsGlobals    := TDictionary<string, Boolean>.Create();
+  FFibreLocalNodes     := TStringList.Create();
   FWeakGlobals         := TDictionary<string, Boolean>.Create();
   FUnretainedGlobals := TDictionary<string, Boolean>.Create();
   FClassNameEmitted    := TDictionary<string, Boolean>.Create();
@@ -2111,6 +2129,8 @@ begin
   FWeakGlobals.Free();
   FUnretainedGlobals.Free();
   FThreadVarGlobals.Free();
+  FNativeTlsGlobals.Free();
+  FFibreLocalNodes.Free();
   FGlobalInits.Free();
   FModuleVarNames.Free();
   FOwnModuleVars.Free();
@@ -2473,6 +2493,55 @@ begin
     FThreadVarGlobals.Add(Key, True);
 end;
 
+procedure TX86_64Backend.MarkNativeTls(const AName: string);
+var
+  Key: string;
+begin
+  Key := Self.GlobalSymName(AName);
+  if not FNativeTlsGlobals.ContainsKey(Key) then
+    FNativeTlsGlobals.Add(Key, True);
+end;
+
+function TX86_64Backend.IsNativeTlsGlobal(const AName: string): Boolean;
+var
+  Dummy: Boolean;
+  Sym: TSymbol;
+begin
+  if FNativeTlsGlobals.TryGetValue(Self.GlobalSymName(AName), Dummy) then
+    Exit(True);
+  Result := False;
+  { A threadvar of a USED unit carries [NativeTLS] only in the symbol table
+    (the flag travels through the .bif); a module var this object declares
+    and did not mark is fibre-local and shadows the used unit's. }
+  if FSymTable = nil then Exit;
+  if FOwnModuleVars.IndexOf(FCurrentUnitName + '|' + AName) >= 0 then Exit;
+  Sym := FSymTable.Lookup(AName);
+  Result := (Sym <> nil) and (Sym.Kind = skVariable) and Sym.IsThreadVar and
+            Sym.IsNativeTLS;
+end;
+
+function TX86_64Backend.IsFibreLocalGlobal(const AName: string): Boolean;
+begin
+  Result := Self.Tls().FibreLocalSupported() and
+            not Self.IsNativeTlsGlobal(AName);
+end;
+
+function TX86_64Backend.TlsOperandFor(const AName, ASym: string): string;
+begin
+  if Self.IsNativeTlsGlobal(AName) then
+    Result := Self.Tls().DirectOperand(ASym)
+  else
+    Result := Self.Tls().FibreLocalOperand(ASym);
+end;
+
+procedure TX86_64Backend.EmitTlsAddressFor(const AName, ASym, ADstReg: string);
+begin
+  if Self.IsNativeTlsGlobal(AName) then
+    Self.Tls().EmitAddress(ASym, ADstReg, @Self.Emit)
+  else
+    Self.Tls().EmitFibreLocalAddress(ASym, ADstReg, @Self.Emit);
+end;
+
 procedure TX86_64Backend.MarkWeakGlobal(const AName: string);
 var
   Key: string;
@@ -2508,12 +2577,34 @@ begin
       Ty := Sym.TypeDesc;
   end;
   if ArcScopeExitReleaseKind(Ty) <> arkNone then
+  begin
     NoteTvArm('_tvn_' + Self.GlobalSymName(AName));
+    if Self.IsFibreLocalGlobal(AName) and
+       (FFibreLocalNodes.IndexOf('_tvn_' + Self.GlobalSymName(AName)) < 0) then
+      FFibreLocalNodes.Add('_tvn_' + Self.GlobalSymName(AName));
+  end;
 end;
 
 function TX86_64Backend.TvArmCallText(const ANode: string): string;
+var
+  Lbl: string;
 begin
-  Result := #9'leaq ' + ANode + '(%rip), %rdi' + #10 +
+  Result := '';
+  if FFibreLocalNodes.IndexOf(ANode) >= 0 then
+  begin
+    { Arming a fibre-local node sets ManagedArmed on the active context
+      through a hook runtime.context installs when it first allocates a
+      context.  A thread's first routine would arm before any context exists
+      and miss it, so the context is attached first (the stub keeps every
+      register but %r11). }
+    Lbl := Self.NewLabel('tva');
+    Result := #9'movq %fs:g_active_ctx@tpoff, %r11' + #10 +
+              #9'testq %r11, %r11' + #10 +
+              #9'jnz ' + Lbl + #10 +
+              #9'callq _CtxAttachRoot' + #10 +
+              Lbl + ':' + #10;
+  end;
+  Result := Result + #9'leaq ' + ANode + '(%rip), %rdi' + #10 +
             #9'callq _ThreadVarArm' + #10;
 end;
 
@@ -3079,12 +3170,19 @@ end;
   every routine touching the variable arms on entry.  [Weak] slots are
   cleared through the weak table; an [Unretained] one owns nothing and is
   only nilled.  An interface's storage starts at its <Name>_obj label, with
-  the itab 8 bytes in. }
+  the itab 8 bytes in.
+
+  A fibre-local threadvar (not [NativeTLS]) has the same node and finaliser.
+  The finaliser reaches the slot through the active context's SlotPointer and
+  returns without attaching when no context is active; the runtime runs it
+  with the context whose slot it releases active.  The node's Registered word
+  is emitted as 2 (TVN_FIBRE_LOCAL, runtime.mem) so the runtime tells the two
+  kinds apart; a native node's is 0. }
 procedure TX86_64Backend.EmitThreadVarFini(const AName: string);
 var
   Ty: TTypeDesc;
   Dummy: Boolean;
-  Lbl: string;
+  Lbl, SkipLbl: string;
 begin
   Ty := Self.GlobalType(AName);
   Lbl := AName;
@@ -3096,7 +3194,23 @@ begin
   Self.Emit(#9'movq %rsp, %rbp');
   Self.Emit(#9'pushq %rbx');
   Self.Emit(#9'subq $8, %rsp');
-  Self.Tls().EmitAddress(Lbl, '%rbx', @Self.Emit);
+  if not Self.IsFibreLocalGlobal(AName) then
+    Self.Tls().EmitAddress(Lbl, '%rbx', @Self.Emit)
+  else
+  begin
+    { Fibre-local: the finaliser runs with the context whose slot it
+      releases active (docs/runtime-abi.adoc, "Managed slots and their
+      finalisers"), and addresses that slot through the active context.  With
+      no active context there is no slot to release, so it returns without
+      attaching a root: a thread-exit hook that runs after the root was torn
+      down must not create a new one. }
+    SkipLbl := '.Ltvfskip_' + AName;
+    Self.Emit(#9'movq %fs:g_active_ctx@tpoff, %r11');
+    Self.Emit(#9'testq %r11, %r11');
+    Self.Emit(#9'jz ' + SkipLbl);
+    Self.Emit(#9'movq (%r11), %r11');
+    Self.Emit(#9'leaq ' + Lbl + '@tpoff(%r11), %rbx');
+  end;
   case ArcScopeExitReleaseKind(Ty) of
     arkString, arkDynArray, arkClass:
       if Self.IsWeakGlobal(AName) then
@@ -3147,6 +3261,8 @@ begin
     arkAggregate:
       Self.EmitManagedReleaseAt(Ty, '%rbx', True);
   end;
+  if Self.IsFibreLocalGlobal(AName) then
+    Self.Emit(SkipLbl + ':');
   Self.Emit(#9'addq $8, %rsp');
   Self.Emit(#9'popq %rbx');
   Self.Emit(#9'popq %rbp');
@@ -3158,7 +3274,12 @@ begin
   Self.Emit('_tvn_' + AName + ':');
   Self.Emit(#9'.quad 0');
   Self.Emit(#9'.quad _tvf_' + AName);
-  Self.Emit(#9'.quad 0');
+  { Registered: bit 0 is the runtime's own; bit 1 (TVN_FIBRE_LOCAL) marks a
+    node whose variable lives in the slot context }
+  if Self.IsFibreLocalGlobal(AName) then
+    Self.Emit(#9'.quad 2')
+  else
+    Self.Emit(#9'.quad 0');
 end;
 
 procedure TX86_64Backend.EmitTlsZeroGlobal(const AName: string;
@@ -6606,7 +6727,7 @@ begin
       if Self.IsThreadVarGlobal(AName) then
       begin
         Self.NoteThreadVarTouch(AName);
-        Exit(Self.Tls().DirectOperand(Self.GlobalSymName(AName)));
+        Exit(Self.TlsOperandFor(AName, Self.GlobalSymName(AName)));
       end;
       Exit(Self.GlobalSymName(AName) + '(%rip)');
     end;
@@ -6630,7 +6751,7 @@ begin
       otherwise collide); the .tbss definition and this %fs:...@tpoff reference
       both apply GlobalSymName so they agree. }
     Self.NoteThreadVarTouch(AName);
-    Result := Self.Tls().DirectOperand(Self.GlobalSymName(AName))
+    Result := Self.TlsOperandFor(AName, Self.GlobalSymName(AName))
   end
   else
     { Module global: reference the owner-prefixed symbol so it binds to the
@@ -6643,7 +6764,7 @@ begin
   if Self.IsThreadVarGlobal(AName) then
   begin
     Self.NoteThreadVarTouch(AName);
-    Self.Tls().EmitAddress(Self.GlobalSymName(AName), ADstReg, @Self.Emit);
+    Self.EmitTlsAddressFor(AName, Self.GlobalSymName(AName), ADstReg);
   end
   else
     Self.Emit(Format(#9'leaq %s(%%rip), %s',
@@ -6691,7 +6812,7 @@ begin
   else if Self.IsThreadVarGlobal(AName) then
   begin
     Self.NoteThreadVarTouch(AName);
-    Result := Self.Tls().DirectOperand(Self.GlobalSymName(AName) + '_obj')
+    Result := Self.TlsOperandFor(AName, Self.GlobalSymName(AName) + '_obj')
   end
   else
     { Owner-prefixed label matching EmitDataSection's <Name>_obj definition. }
@@ -6706,8 +6827,8 @@ begin
   if Self.IsThreadVarGlobal(AName) then
   begin
     Self.NoteThreadVarTouch(AName);
-    Self.Tls().EmitAddress(Self.GlobalSymName(AName) + '_obj', ADstReg,
-      @Self.Emit);
+    Self.EmitTlsAddressFor(AName, Self.GlobalSymName(AName) + '_obj',
+      ADstReg);
   end
   else
     Self.Emit(Format(#9'leaq %s_obj(%%rip), %s',
@@ -6730,7 +6851,7 @@ begin
   else if Self.IsThreadVarGlobal(AName) then
   begin
     Self.NoteThreadVarTouch(AName);
-    Result := Self.Tls().DirectOperand(Self.GlobalSymName(AName) + '_itab')
+    Result := Self.TlsOperandFor(AName, Self.GlobalSymName(AName) + '_itab')
   end
   else
     Result := Self.GlobalSymName(AName) + '_itab(%rip)';
@@ -29332,7 +29453,11 @@ begin
         FOwnModuleVars.Add(FCurrentUnitName + '|' + VD.Names.Strings[J]);
         Self.AddGlobal(VD.Names.Strings[J], VD.ResolvedType);
         if VD.IsThreadVar then
+        begin
           Self.MarkThreadVar(VD.Names.Strings[J]);
+          if VD.IsNativeTLS then
+            Self.MarkNativeTls(VD.Names.Strings[J]);
+        end;
         if VD.IsUnretained then
           Self.MarkUnretainedGlobal(VD.Names.Strings[J]);
         if VD.IsWeak then
@@ -29561,7 +29686,11 @@ begin
         FOwnModuleVars.Add(FCurrentUnitName + '|' + VD.Names.Strings[J]);
         Self.AddGlobal(VD.Names.Strings[J], VD.ResolvedType);
         if VD.IsThreadVar then
+        begin
           Self.MarkThreadVar(VD.Names.Strings[J]);
+          if VD.IsNativeTLS then
+            Self.MarkNativeTls(VD.Names.Strings[J]);
+        end;
         if VD.IsUnretained then
           Self.MarkUnretainedGlobal(VD.Names.Strings[J]);
         { Mirror EmitProgram's weak registration so the <Unit>_fini walk
@@ -29588,7 +29717,11 @@ begin
         FOwnModuleVars.Add(FCurrentUnitName + '|' + VD.Names.Strings[J]);
         Self.AddGlobal(VD.Names.Strings[J], VD.ResolvedType);
         if VD.IsThreadVar then
+        begin
           Self.MarkThreadVar(VD.Names.Strings[J]);
+          if VD.IsNativeTLS then
+            Self.MarkNativeTls(VD.Names.Strings[J]);
+        end;
         if VD.IsUnretained then
           Self.MarkUnretainedGlobal(VD.Names.Strings[J]);
         { Mirror EmitProgram's weak registration so the <Unit>_fini walk

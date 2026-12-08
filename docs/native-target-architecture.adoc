@@ -329,11 +329,65 @@ of foreign code::
   `EmitAddress(ASym, ADstReg, AEmit)` emits code that leaves the slot's
   address in a register; `RewriteAddressOf` is the backend's peephole hook
   for a `leaq` of a direct operand.  `TElfLocalExecTls` is the ELF
-  local-exec model (`%fs:sym@tpoff`).  A model with no direct operand, such
+  local-exec model (`%fs:sym@tpoff`) for a `[NativeTLS]` threadvar; every other
+  threadvar uses its `FibreLocalOperand` and `EmitFibreLocalAddress`
+  (<<x86-fibre-local>>).  A model with no direct operand, such
   as the PE TLS-index sequence, must route each access through the address
   form: no register is free at every threadvar operand site, because the
   operand is spliced into arbitrary instructions while the scratch registers
   and the register-promotion pool are live.
+
+[#x86-fibre-local]
+==== Fibre-local threadvars on x86-64 (ELF: Linux and FreeBSD)
+
+A `threadvar` that is not `[NativeTLS]` is one slot per fibre
+(`runtime-abi.adoc`).  The variable is an ordinary `.tdata`/`.tbss` symbol
+with the same `R_X86_64_TPOFF32` relocation as a native one; the linker adds
+no symbol, section or size for it.  Only the base differs.
+`TElfLocalExecTls.FibreLocalOperand` hands out a marker operand, and
+`RewriteLine` (the backend's line hook) expands every line holding one to
+
+[source,asm]
+----
+    movq  %fs:g_active_ctx@tpoff, %r11   # active context, native TLS
+    testq %r11, %r11
+    jnz   .Lflv<N>
+    callq _CtxAttachRoot                 # nil: attach a root, context in %r11
+.Lflv<N>:
+    movq  (%r11), %r11                   # SlotPointer
+    <the line, with  Var@tpoff(%r11)  in place of the marker>
+----
+
+`@Var` and the address forms use `EmitFibreLocalAddress`, which ends in
+`leaq Var@tpoff(%r11), %reg`.  Every use reloads the context, so a call that
+switches fibres cannot leave a stale base, and the address of a slot is the
+same before and after a switch.  The attach call is inline behind a forward
+jump, not out of line.  `_CtxAttachRoot` preserves every register but `%r11`
+and the flags and realigns the stack; the generated code never keeps live data
+below `%rsp`, so the call cannot overwrite it.  The sequence clobbers the flags
+and `%r11`, which the backend never keeps live across a global operand; a line
+that holds a marker and also names `%r11` other than as the destination of a
+load or `leaq` is an internal error.
+
+The backend decides per variable: `IsNativeTlsGlobal` is true for a threadvar
+declared `[NativeTLS]` here (`TVarDecl.IsNativeTLS`) or in a used unit (the
+symbol's `IsNativeTLS`, which travels through the `.bif`); every other
+threadvar is fibre-local.  `g_active_ctx` and the other runtime threadvars are
+`[NativeTLS]`, and `runtime.context` (which holds the pointer and the stub) is
+in the implicit RTL unit list, so a program with a threadvar links it whether
+or not it uses fibres.  The ELF object writer types an undefined symbol
+referenced by a `TPOFF32` relocation as `STT_TLS`, which GNU ld requires
+(`--linker external`).  The PE and arm64 targets keep the per-thread model
+until their own work lands; `TX86TlsModel.FibreLocalSupported` is false there.
+
+A managed fibre-local threadvar keeps the node and finaliser of a native one
+(`_tvn_<Name>`: `Next`, `Fini`, `Registered`; `_tvf_<Name>`), with one
+difference: the node's `Registered` word is emitted as 2 (bit 1, `TVN_FIBRE_LOCAL`
+in `runtime.mem`; bit 0 is the runtime's own), and 0 for a `[NativeTLS]` one.
+The runtime uses the bit to run the finaliser against the active context's slot
+when that context ends.  The finaliser addresses the slot through the active
+context and returns at once when there is none, so a thread-exit hook that runs
+after the root was torn down does not attach a new one.
 
 Every other x86_64 difference between these targets lives outside the
 backend: in the toolkit (image format, library names and directories), in

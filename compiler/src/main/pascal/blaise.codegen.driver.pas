@@ -669,14 +669,17 @@ end;
   unit names; the source files are <name>.pas in the RTL source directory.
   rtl.platform is the base abstraction layout.linux + posix both use; it owns
   the shared globals (GPlatformLayout, GRtlPlatform) so it must be built first
-  and linked once. }
+  and linked once.  runtime.context holds the active-context pointer and the
+  attach stub _CtxAttachRoot that the code generated for a fibre-local
+  threadvar calls, so a program with a threadvar links it whether or not it
+  uses fibres. }
 const
-  RTL_UNITS: array[0..17] of string = (
+  RTL_UNITS: array[0..18] of string = (
     'rtl.platform',
     'runtime.start', 'runtime.atomic', 'runtime.setjmp', 'runtime.utf8',
     'runtime.mem', 'runtime.str', 'runtime.set', 'runtime.arc',
     'runtime.weak', 'runtime.float', 'runtime.math', 'runtime.thread',
-    'runtime.exc',
+    'runtime.exc', 'runtime.context',
     'runtime.errno.linux',
     'rtl.platform.layout.linux', 'rtl.platform.posix', 'rtl.platform.abi');
 
