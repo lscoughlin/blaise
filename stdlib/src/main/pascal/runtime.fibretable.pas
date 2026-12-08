@@ -720,10 +720,23 @@ function FiberEntryAddRoot(ACtx: PSlotContext): PFibreEntry;
 var
   E, Old: PFibreEntry;
   TE: PThreadEntry;
+  R: PSlotContext;
 begin
   Result := nil;
   if ACtx = nil then Exit;
   if ACtx^.Entry <> nil then Exit(PFibreEntry(ACtx^.Entry));
+  { A context that is not the thread's root (an executor submission's fresh
+    context, installed while a scheduler is created inside it) shares the
+    thread's root entry.  It must not take over GFtRootEntry: that would remove
+    the live root's entry while the root context still points at it, and the
+    thread-exit teardown would then remove (and free) the same entry a second
+    time, after it had been handed to another fibre. }
+  if (ACtx^.Flags and CTX_FLAG_ROOT) = 0 then
+  begin
+    R := CtxRoot();
+    if (R <> nil) and (R <> ACtx) then
+      Exit(PFibreEntry(R^.Entry));
+  end;
   TE := FtThreadEntry();
   { A root of this thread that was torn down and replaced (detach, then a new
     attach): drop the stale entry first. }
