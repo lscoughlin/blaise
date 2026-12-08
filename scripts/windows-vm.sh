@@ -40,6 +40,14 @@
 #                                     seconds unless
 #                                     BLAISE_WINDOWS_RUN_TIMEOUT says
 #                                     otherwise
+#   scripts/windows-vm.sh opdf-check the OPDF fibre-local gate: build
+#                                     compiler/src/it/windows/z1opdf.pas with
+#                                     --debug-opdf, run it in the VM and compare
+#                                     the kind 6 records and the fibre table
+#                                     locator (read with $OPDF_DUMP, the
+#                                     opdebugger tools opdf_dump) with the
+#                                     addresses it printed; prints
+#                                     WINDOWS_OPDF_OK
 #   scripts/windows-vm.sh tls-check   the TLS gate: cross-build the TLS
 #                                     loopback programs (raw OpenSSL echo,
 #                                     Net.Tls, https with certificate
@@ -58,7 +66,17 @@
 # network is Emulated VLAN with host 127.0.0.1:$PORT forwarded to guest 22.
 # The VM may live anywhere, an NFS share included; UTM finds it by name.
 #
-# Environment: BLAISE_WINDOWS_VM (UTM VM name, default blaise-win11),
+# Remote/docker backend (BLAISE_WINDOWS_BACKEND=remote): the guest is a
+# dockurr/windows container (Windows Server 2022 Evaluation under QEMU+KVM,
+# see scripts/docker-guests/windows-oem for the install-time setup) on the
+# machine this script runs on, e.g. a Linux box with /dev/kvm.  start/stop/
+# status drive `docker start/stop` on the container BLAISE_WINDOWS_CONTAINER
+# (default blaise-windows); ssh goes to 127.0.0.1:$PORT, the published guest
+# port 22.  UTM/utmctl are not used.  The default backend (UTM) is unchanged.
+#
+# Environment: BLAISE_WINDOWS_BACKEND (utm, the default, or remote),
+#              BLAISE_WINDOWS_CONTAINER (remote: container name),
+#              BLAISE_WINDOWS_VM (UTM VM name, default blaise-win11),
 #              BLAISE_WINDOWS_SSH_PORT (default 2222),
 #              BLAISE_WINDOWS_USER (default blaise),
 #              BLAISE_WINDOWS_KEY (default ~/.ssh/blaise_windows),
@@ -71,6 +89,8 @@ VM=${BLAISE_WINDOWS_VM:-blaise-win11}
 PORT=${BLAISE_WINDOWS_SSH_PORT:-2222}
 GUEST_USER=${BLAISE_WINDOWS_USER:-blaise}
 KEY=${BLAISE_WINDOWS_KEY:-$HOME/.ssh/blaise_windows}
+BACKEND=${BLAISE_WINDOWS_BACKEND:-utm}
+CNAME=${BLAISE_WINDOWS_CONTAINER:-blaise-windows}
 UTMCTL=${UTMCTL:-/Applications/UTM.app/Contents/MacOS/utmctl}
 # Excluded from Defender real-time scanning; every run gets its own
 # subdirectory so concurrent runs of same-named executables cannot collide.
@@ -86,7 +106,11 @@ RUN_JOIN=
 RUN_WITH=()
 
 die() { echo "$*" >&2; exit 1; }
-[ -x "$UTMCTL" ] || die "utmctl not found at $UTMCTL: brew install --cask utm"
+if [ "$BACKEND" = remote ]; then
+  command -v docker >/dev/null || die "docker not found"
+else
+  [ -x "$UTMCTL" ] || die "utmctl not found at $UTMCTL: brew install --cask utm"
+fi
 [ -f "$KEY" ] || die "no ssh key at $KEY (see the header for the guest setup)"
 
 SSH_OPTS=(-i "$KEY" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
@@ -95,7 +119,13 @@ SSH_OPTS=(-i "$KEY" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
 vm_ssh() { ssh "${SSH_OPTS[@]}" -p "$PORT" "$GUEST_USER@127.0.0.1" "$@"; }
 vm_scp() { scp -q "${SSH_OPTS[@]}" -P "$PORT" "$@"; }
 
-vm_status() { "$UTMCTL" status "$VM" 2>/dev/null || echo unknown; }
+vm_status() {
+  if [ "$BACKEND" = remote ]; then
+    [ "$(docker inspect -f '{{.State.Running}}' "$CNAME" 2>/dev/null)" = true ] && echo started || echo stopped
+  else
+    "$UTMCTL" status "$VM" 2>/dev/null || echo unknown
+  fi
+}
 running() { [ "$(vm_status)" = started ]; }
 ssh_up() { vm_ssh -o ConnectTimeout=5 "exit 0" >/dev/null 2>&1; }
 
@@ -114,15 +144,18 @@ wait_ssh() {
 start_vm() {
   if running; then echo "already running"; return; fi
   echo ">> starting $VM"
-  "$UTMCTL" start "$VM"
+  if [ "$BACKEND" = remote ]; then docker start "$CNAME" >/dev/null; else "$UTMCTL" start "$VM"; fi
 }
 
 stop_vm() {
   running || { echo "not running (status: $(vm_status))"; return; }
   echo ">> shutting Windows down"
-  vm_ssh "shutdown /s /t 0" >/dev/null 2>&1 || "$UTMCTL" stop --request "$VM" || true
+  vm_ssh "shutdown /s /t 0" >/dev/null 2>&1 || { [ "$BACKEND" = remote ] || "$UTMCTL" stop --request "$VM"; } || true
   for _ in $(seq 1 60); do running || break; sleep 2; done
-  if running; then echo ">> still up after 120s, powering off"; "$UTMCTL" stop --force "$VM"; fi
+  if running; then
+    echo ">> still up after 120s, powering off"
+    if [ "$BACKEND" = remote ]; then docker stop -t 30 "$CNAME" >/dev/null; else "$UTMCTL" stop --force "$VM"; fi
+  fi
 }
 
 # win_quote <arg>: <arg> as one Windows command-line argument.  Within the
@@ -241,6 +274,7 @@ case "$cmd" in
     xbuild compiler/src/it/windows/m3rtl.pas "$OUT/m3rtl"
     xbuild compiler/src/it/windows/m3fault.pas "$OUT/m3fault"
     xbuild compiler/src/it/windows/m7unwind.pas "$OUT/m7unwind"
+    xbuild compiler/src/it/windows/z1tls.pas "$OUT/z1tls"
     # Layer 3: a C DLL from an independent compiler, mingw-w64
     MINGW_CC=${MINGW_CC:-x86_64-w64-mingw32-gcc}
     have_mingw=
@@ -267,7 +301,7 @@ case "$cmd" in
         echo "FAIL: $name.exe exit $rc, output differs from $name.expected"; fail=1
       fi
     done
-    for name in m3rtl m7unwind; do
+    for name in m3rtl m7unwind z1tls; do
       echo "=== $name ==="
       rc=0
       got=$(run_in_vm "$OUT/$name.exe" | tr -d '\r') || rc=$?
@@ -386,6 +420,39 @@ case "$cmd" in
     esac
     echo ">> self-built blaise.exe is byte-identical ($((SECONDS - t0))s in the VM)"
     echo "WINDOWS_SELFHOST_OK"
+    ;;
+  opdf-check)
+    [ -x compiler/target/blaise ] || die "build compiler/target/blaise first"
+    [ -x "${OPDF_DUMP:-}" ] || die "set OPDF_DUMP to the opdf_dump tool (opdebugger/tools)"
+    mkdir -p "$OUT/opdf"
+    compiler/target/blaise --source compiler/src/it/windows/z1opdf.pas \
+      --target windows-x86_64 --debug-opdf --output "$OUT/opdf/z1opdf" \
+      --unit-path stdlib/src/main/pascal --rtl-src compiler/src/main/pascal \
+      > "$OUT/opdf/build.log" 2>&1 \
+      || { grep -v 'note:' "$OUT/opdf/build.log" | head -20; die "CROSS BUILD FAILED: z1opdf"; }
+    got=$(run_in_vm "$OUT/opdf/z1opdf.exe" | tr -d '\r')
+    echo "$got"
+    dump=$("$OPDF_DUMP" -v "$OUT/opdf/z1opdf.exe")
+    tpl=$(printf '%s\n' "$dump" | sed -n 's/.*FibreTable (size=[0-9]*):.*TlsTemplate=\(0x[0-9A-Fa-f]*\).*/\1/p' | head -1)
+    [ -n "$tpl" ] || die "FAIL: no recFibreTable locator in the OPDF"
+    fail=0
+    ibase=$(printf '%s\n' "$got" | awk '$1=="imagebase"{print $2}')
+    block=$(printf '%s\n' "$got" | awk '$1=="slotblock"{print $2}')
+    rtpl=$(printf '%s\n' "$got" | awk '$1=="template"{print $2}')
+    # the loader's slide: runtime image base - the default image base
+    slide=$((ibase - 0x140000000))
+    [ $((tpl + slide)) -eq "$rtpl" ] \
+      || { echo "FAIL: TlsTemplateAddr $tpl + slide $slide != runtime template $rtpl"; fail=1; }
+    for v in Z1Seeded Z1Zero; do
+      loc=$(printf '%s\n' "$dump" | sed -n "s/.*GlobalVarEx.*LocExpr=FibreLocal LocData=\(0x[0-9A-Fa-f]*\) Name=\"$v\".*/\1/p" | head -1)
+      [ -n "$loc" ] || { echo "FAIL: no kind 6 record for $v"; fail=1; continue; }
+      addr=$(printf '%s\n' "$got" | awk -v n="$v" '$1==n{print $2}')
+      [ $((addr - block)) -eq $((loc - tpl)) ] \
+        || { echo "FAIL: $v runtime address - slot block = $((addr - block)), OPDF LocationData - TlsTemplateAddr = $((loc - tpl))"; fail=1; }
+      echo "$v: LocationData-TlsTemplateAddr = $((loc - tpl)), runtime address - SlotBlock = $((addr - block))"
+    done
+    [ $fail -eq 0 ] || exit 1
+    echo "WINDOWS_OPDF_OK"
     ;;
   tls-check)
     [ -x compiler/target/blaise ] || die "build compiler/target/blaise first"
