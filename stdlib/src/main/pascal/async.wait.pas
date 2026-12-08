@@ -74,8 +74,17 @@
   sets the flag and interrupts the thread's current wait through the park
   word.  Without a token an OS wait is not cancellable.
 
-  Not done here: counting or detecting blocking waits in release builds
-  (card B4), and the mutex built on this queue (card B3). }
+  SHARED WORKERS (card B4).  A thread that runs a shared pool's worker loop is
+  marked (async.fibers sets the flag for the batch and restores the previous
+  value).  A blocking OS-thread wait on a marked thread raises
+  EBlockingWaitError in a debug build.  In a release build (no --debug leak
+  tracker, detected when the first pool starts) the wait is not refused:
+  SharedWorkerBlockCount is incremented and the wait proceeds.  Nothing
+  compensates with a spare worker.  Detection covers only blocking that goes
+  through this queue and the runtime's own primitives; an arbitrary foreign
+  blocking call is not detected.
+
+  Not done here: the mutex built on this queue (card B3). }
 
 unit async.wait;
 
@@ -95,6 +104,16 @@ function IsSharedWorkerThread(): Boolean;
 { Set or clear the calling thread's shared-worker flag.  Card B4 calls this
   when a shared-pool worker thread starts and stops. }
 procedure SetSharedWorkerThread(AValue: Boolean);
+
+{ Blocking OS-thread waits on a shared worker that a release build counted
+  (and let proceed) instead of raising. }
+function SharedWorkerBlockCount: Int64;
+
+{ The check every OS-thread blocking primitive outside the wait queue makes
+  before it blocks (card B4; TEvent.WaitFor, TThread.WaitFor): on a marked
+  thread it raises EBlockingWaitError in raise mode, else counts the block.
+  An unmarked thread is unchanged. }
+procedure CheckBlockingWait;
 
 type
   TWaitQueue = class;
@@ -214,17 +233,39 @@ type
 
 threadvar
   { Describe the OS thread, so native TLS. }
-  [NativeTLS] GSharedWorker: Boolean;
   [NativeTLS] GOsToken: Pointer;
 
+var
+  { Blocking OS-thread waits on a shared worker that a release build counted.
+    Atomic. }
+  GSharedWorkerBlocks: Int32;
+
+{ The shared-worker mark lives in async.fibers (the scheduler loops set it and
+  async.wait depends on async.fibers, not the reverse). }
 function IsSharedWorkerThread(): Boolean;
 begin
-  Result := GSharedWorker;
+  Result := FiberSharedWorker();
 end;
 
 procedure SetSharedWorkerThread(AValue: Boolean);
 begin
-  GSharedWorker := AValue;
+  SetFiberSharedWorker(AValue);
+end;
+
+function SharedWorkerBlockCount: Int64;
+begin
+  Result := Int64(_AtomicAddInt32(@GSharedWorkerBlocks, 0));
+end;
+
+procedure CheckBlockingWait;
+begin
+  if IsSharedWorkerThread() then
+  begin
+    if SharedWorkerRaises() then
+      raise EBlockingWaitError.Create(
+        'blocking OS-thread wait on a shared-pool worker thread');
+    _AtomicAddInt32(@GSharedWorkerBlocks, 1);
+  end;
 end;
 
 procedure SetOsCancelToken(AToken: TOsCancelToken);
@@ -503,15 +544,20 @@ var
 begin
   if IsSharedWorkerThread() then
   begin
-    Self.FQueue.Lock();
-    if Self.FState = WS_WAITING then
+    if SharedWorkerRaises() then
     begin
-      Self.FQueue.RemoveLocked(Self);
-      Self.FState := WS_CANCELLED;
+      Self.FQueue.Lock();
+      if Self.FState = WS_WAITING then
+      begin
+        Self.FQueue.RemoveLocked(Self);
+        Self.FState := WS_CANCELLED;
+      end;
+      Self.FQueue.Unlock();
+      raise EBlockingWaitError.Create(
+        'blocking OS-thread wait on a shared-pool worker thread');
     end;
-    Self.FQueue.Unlock();
-    raise EBlockingWaitError.Create(
-      'blocking OS-thread wait on a shared-pool worker thread');
+    { Release build: count the wait and let it proceed. }
+    _AtomicAddInt32(@GSharedWorkerBlocks, 1);
   end;
   Tok := TOsCancelToken(Self.FToken);
   DeadlineNs := 0;
