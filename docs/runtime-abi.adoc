@@ -179,7 +179,7 @@ Offsets are in bytes.
 |0
 |`SlotPointer`
 |pointer
-|The base the generated access sequence adds to.  It is at offset 0 so that the load needs no displacement.  The *aligned end* of the block (`SlotBlock + SlotSize`) on ELF; `SlotBlock` on PE and Mach-O.  Exact rules per object format: <<slotpointer>>.
+|The base the generated access sequence adds to.  It is at offset 0 so that the load needs no displacement.  The *aligned end* of the block (`SlotBlock + SlotSize`) on ELF; `SlotBlock` on PE; `SlotBlock` minus the template start on Mach-O.  Exact rules per object format: <<slotpointer>>.
 
 |8
 |`SlotBlock`
@@ -325,14 +325,15 @@ program with no `threadvar` has `memsz = 0`.
 |The image's TLS directory (raw data start and end, `SizeOfZeroFill`, the alignment in `Characteristics`).  *Verify first.*
 
 |Mach-O arm64 (macOS)
-|The offset field (descriptor + 16) the linker fills with the variable's offset inside the contiguous `__thread_data` then `__thread_bss` region (`blaise.linker.macho`), zero or positive.
-|`SlotBlock`.
-|The two sections' extent and the larger of their alignments.  *Verify first* how the runtime reads them (for example `getsectiondata` on the main image).
+|No offset is read.  The generated code adds the run-time address of the variable's storage label `_ts_<sym>` (a symbol in `__thread_data` or `__thread_bss`).  The descriptor's offset word cannot be used: dyld repacks TLV descriptors on current macOS.
+|`SlotBlock` minus the run-time (dyld-slid) address of the start of the TLS template, so that `SlotPointer + &_ts_V` is the variable's slot.  The same idea as variant II, where `SlotPointer` is the block end.
+|The two sections' extent and the larger of their alignments, read by `_TlsTemplate` through `getsectiondata` on the main image; the template address it returns is the slid address of `__thread_data` (of `__thread_bss` when there is no initialised data).
 |===
 
 On variant II the pointer the sequence uses is therefore `SlotBlock + SlotSize`,
-and `SlotPointer - SlotSize` recovers `SlotBlock`; on PE and Mach-O the two are
-equal.
+and `SlotPointer - SlotSize` recovers `SlotBlock`; on PE the two are equal; on
+Mach-O `SlotBlock` is the field to use (`SlotPointer` is biased by the template
+address).
 
 === How pdr resolves a fibre-local variable (OPDF location kind 6)
 
@@ -348,7 +349,7 @@ where `LocationData` is the new global record's 8-byte field holding the
 `TlsTemplateAddr` is the link-time address of the first byte of the template
 (both carried in the OPDF; see the encoding below).  The difference is the
 variable's offset from the start of the TLS region.  It equals `V@tpoff +
-FTlsSize` on ELF, `V@tpoff` on PE and the descriptor's offset field on Mach-O.
+FTlsSize` on ELF, `V@tpoff` on PE and the address of `_ts_<sym>` minus the template start on Mach-O.
 Both addresses are link-time values and slide together under ASLR, so the
 difference is stable and no slide is needed.
 
@@ -452,19 +453,25 @@ through it, test it for zero, branch to the attach stub if zero, then:
     cbz   x0, Lattach                     // out of line: attach stub, result in x0
 Lhave:
     ldr   x17, [x0]                       // x17 := SlotPointer (offset 0)
-    adrp  x16, V@PAGE                     // the variable's TLV descriptor
-    ldr   x16, [x16, V@PAGEOFF+16]        // its offset field (descriptor + 16)
+    adrp  x16, _ts_V@PAGE                 // the variable's storage label
+    add   x16, x16, _ts_V@PAGEOFF         // its run-time address
     add   x0, x17, x16                    // x0 := address of the slot
 ----
-*Verify first* (arm64 backend): that an ordinary `adrp`/`ldr` of a
-`__thread_vars` descriptor's third word is resolved correctly by
-`blaise.linker.macho`, and that the descriptor symbol is visible across
-objects.  The `+16` is a page-offset relocation with an addend against a
-`__thread_vars` symbol; `blaise.machowriter` requires some relocation kinds to be
-addend-free, so if this one is not accepted the backend forms the address with
-a separate `add` of 16 before the load.  The call through the descriptor for `g_active_ctx` is a function call
-per fibre-local access on this target; an optimisation (reading the thread
-pointer register directly) is allowed but not required by this document.
+`SlotPointer` is the block start minus the template start, so the sum is the
+slot.  *Why the descriptor is not read.*  An earlier revision of this section
+read the offset word of the variable's TLV descriptor (descriptor + 16).  On
+current macOS (observed on macOS 27.2) dyld repacks every `__thread_vars`
+descriptor when it loads the image: the key word's high half receives the
+offset, and the third word receives other data (the template size and a running
+count).  The same repacking appears in a program linked by Apple's `ld`.  The
+offset word therefore cannot be relied on, and no relocation addend or
+linker-defined symbol is needed by the sequence above: `_ts_V` is an ordinary
+label with plain `@PAGE` / `@PAGEOFF` relocations.  pdr's kind-6 formula is
+unchanged: it uses the `SlotBlock` field and `LocationData - TlsTemplateAddr`
+and never reads `SlotPointer`.  The call through the descriptor for
+`g_active_ctx` is a function call per fibre-local access on this target; an
+optimisation (reading the thread pointer register directly) is allowed but not
+required by this document.
 
 === The nil rule
 

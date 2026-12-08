@@ -126,8 +126,8 @@ type
   { Lightweight wrapper around a POSIX thread, and an IThread (async.thread):
     the handle of a dedicated context, the OS thread of its own that this
     class starts and that runs Execute from start to finish.  Inside Execute,
-    CurrentThread() returns this very object as an IThread.  Terminate only
-    sets the flag.
+    CurrentThread() returns this very object as an IThread.  Terminate sets
+    the flag; with CancelOnTerminate (default False) it also cancels a wait.
     Lifetime is managed by ARC, and a running thread does NOT keep its own
     instance alive: when the last reference is released, Destroy sets
     Terminated and joins the OS thread before the memory is reclaimed.  A
@@ -191,8 +191,8 @@ type
       reference is released. }
     destructor Destroy; override;
     { Start (spawns the OS thread; called automatically after Create(False);
-      no effect once started), Terminate (sets the Terminated flag only: it
-      does not stop the thread nor interrupt a wait, so Execute must poll
+      no effect once started), Terminate (sets the Terminated flag; unless
+      CancelOnTerminate is True it does not interrupt a wait, so Execute must poll
       Terminated and exit cooperatively), WaitFor (blocks until the thread
       has finished and its OS thread is joined; called by Destroy; raises
       when called from the thread itself, which would wait for ever) and the
@@ -205,6 +205,18 @@ type
       Create(False), after construction, so a subclass constructor may set
       it after inherited Create(False); setting it once started raises. }
     property FreeOnTerminate: Boolean read GetFreeOnTerminate write SetFreeOnTerminate;
+    { CancelOnTerminate: when False (the default) Terminate only sets the flag,
+      and a wait inside the thread is not interrupted.  When True, Terminate
+      also requests cancellation of the thread's OS thread: the wait the
+      thread is in, or its next wait, raises EFiberCancelled once, as for a
+      fibre; later waits (during unwinding) block normally, and Terminated
+      stays True.  An unhandled EFiberCancelled ends the thread, and Finished
+      becomes True.  Waits that observe it: WaitFor on a handle, TEvent.WaitFor
+      (polled every 2 ms while the switch is on) and the wait queue.  The
+      property may be set before Start only, and setting it after start raises
+      EThreadError (as FreeOnTerminate does).  The mode is fixed when the
+      thread starts; Terminate reads it at the time it is called. }
+    property CancelOnTerminate: Boolean read GetCancelOnTerminate write SetCancelOnTerminate;
   end;
 
   { ------------------------------------------------------------------ }
@@ -1336,12 +1348,19 @@ var
   Seen: Int32;
   Deadline, Left: Int64;
   Ts: TEventTimeSpec;
+  Watched: Boolean;
 begin
   Deadline := 0;
   if ATimeout <> INFINITE then
     Deadline := EventNowNs() + Int64(ATimeout) * Int64(1000000);
+  { a calling thread whose token was made for a TThread with CancelOnTerminate
+    is a cancellation point: its park is sliced so that a request is seen
+    within the slice.  Every other thread keeps the unchanged park. }
+  Watched := OsCancelWatched();
   while True do
   begin
+    if Watched then
+      OsCancelPoint();
     Self.FLock.Enter();
     if Self.FSignalled then
     begin
@@ -1361,6 +1380,8 @@ begin
       if Left <= 0 then
         Exit(wrTimeout)
     end;
+    if Watched and (Left > Int64(2000000)) then
+      Left := Int64(2000000);
     Ts.Sec := Left div Int64(1000000000);
     Ts.NSec := Left mod Int64(1000000000);
     _ParkWait(@Self.FGeneration, Seen, @Ts)

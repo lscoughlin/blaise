@@ -389,6 +389,43 @@ when that context ends.  The finaliser addresses the slot through the active
 context and returns at once when there is none, so a thread-exit hook that runs
 after the root was torn down does not attach a new one.
 
+[#arm64-fibre-local]
+==== Fibre-local threadvars on arm64 (Mach-O)
+
+A `threadvar` that is not `[NativeTLS]` is one slot per fibre
+(`runtime-abi.adoc`).  The variable stays an ordinary Mach-O TLV: a storage
+symbol `_ts_<sym>` in `__thread_data` or `__thread_bss` and a three-word
+descriptor in `__thread_vars`, identical to a native one.  Only the access
+differs.  `EmitFibreLocalAddr` emits
+
+[source,asm]
+----
+    adrp x0, _tv_g_active_ctx@PAGE      // g_active_ctx is [NativeTLS]:
+    add  x0, x0, _tv_g_active_ctx@PAGEOFF  // its TLV descriptor call
+    ldr  x9, [x0]
+    blr  x9
+    ldr  x0, [x0]                       // the active context
+    cbnz x0, Lflh<N>
+    bl   __CtxAttachRoot                // nil: attach a root, context in x0
+Lflh<N>:
+    ldr  x17, [x0]                      // SlotPointer
+    adrp x16, _ts_V@PAGE
+    add  x16, x16, _ts_V@PAGEOFF        // run-time address of the storage
+    add  x0, x17, x16                   // the slot
+----
+
+The runtime sets `SlotPointer` to the block start minus the template's start
+address, so the sum is the slot.  The descriptor's offset word is not read:
+current dyld repacks the descriptors at load, moving the offset into the key
+word.  An OPDF location for a fibre-local variable on Mach-O must therefore
+reference the storage label `_ts_<sym>`.  `IsNativeTlsSlot` decides per
+variable (the declaration, or the symbol's `IsNativeTLS` for a used unit).  The
+attach stub preserves every register but `x0`.  A managed variable keeps the
+node and finaliser of a native one, with the node's `Registered` word 2
+(`TVN_FIBRE_LOCAL`); routine entry attaches the context before arming the node,
+and the finaliser returns when no context is active.  ELF arm64 still refuses
+threadvars.
+
 Every other x86_64 difference between these targets lives outside the
 backend: in the toolkit (image format, library names and directories), in
 the container writers, or in the RTL.

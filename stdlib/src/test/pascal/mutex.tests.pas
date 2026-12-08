@@ -27,6 +27,8 @@ uses
 
 type
   TMutexTests = class(TTestCase)
+  private
+    procedure TimedLockIn(AMode: Int);
   published
     procedure TestMutualExclusionFibrePool;
     procedure TestMutualExclusionFibresAndOsThreads;
@@ -40,6 +42,10 @@ type
     procedure TestUnlockByNonOwnerRaises;
     procedure TestTryLock;
     procedure TestOffSchedulerCallerBlocks;
+    { card B2b: timed Lock parks through the scheduler's timer heap }
+    procedure TestTimedLock_RunScheduler;
+    procedure TestTimedLock_RunSchedulerMC;
+    procedure TestTimedLock_OwnPool;
   end;
 
 implementation
@@ -598,6 +604,124 @@ begin
   AssertTrue('free afterwards', GM.TryLock());
   GM.Unlock();
   GM.Free();
+end;
+
+{ --- card B2b: timed Lock in the three scheduler modes ----------------------
+  A holder keeps the mutex for 150 ms.  One fibre's Lock(30) must time out; a
+  second fibre's Lock(20000) must be handed the mutex when the holder lets go.
+  Mode 0 = RunScheduler (a stall would raise), 1 = RunSchedulerMC(4), 2 = an
+  own-threads pool.  Every spin is bounded (10 s). }
+
+var
+  GPool: TSchedPool;
+  GHeld: Int32;                 { atomic: the holder owns the mutex }
+  GGaveUp: Int32;               { atomic: a bounded spin timed out }
+
+procedure SpinHeld;
+var
+  Deadline: Int64;
+begin
+  Deadline := MonotonicNowNs() + Int64(10000000000);
+  while (_AtomicAddInt32(@GHeld, 0) = 0) and (MonotonicNowNs() < Deadline) do
+    FiberSleep(1);
+  if _AtomicAddInt32(@GHeld, 0) = 0 then
+    _AtomicAddInt32(@GGaveUp, 1);
+end;
+
+procedure TimedHolder(Arg: Pointer);
+begin
+  GM.Lock();
+  _AtomicAddInt32(@GHeld, 1);
+  FiberSleep(150);
+  GM.Unlock();
+end;
+
+procedure TimedLockShort(Arg: Pointer);
+var
+  T0: Int64;
+begin
+  SpinHeld();
+  T0 := MonotonicNowNs();
+  if GM.Lock(30) then
+  begin
+    GRes[0] := 1;
+    GM.Unlock();
+  end
+  else
+    GRes[0] := 2;
+  GRes[2] := Int32((MonotonicNowNs() - T0) div Int64(1000000));
+end;
+
+procedure TimedLockLong(Arg: Pointer);
+begin
+  SpinHeld();
+  if GM.Lock(20000) then
+  begin
+    GRes[1] := 1;
+    GM.Unlock();
+  end
+  else
+    GRes[1] := 2;
+end;
+
+procedure TMutexTests.TimedLockIn(AMode: Int);
+var
+  Deadline: Int64;
+begin
+  Reset();
+  GHeld := 0;
+  GGaveUp := 0;
+  GM := TMutex.Create();
+  if AMode = 2 then
+  begin
+    GPool := TSchedPool.Create();
+    GPool.Start(2, True);
+    GPool.Spawn(@TimedHolder, nil, 0);
+    GPool.Spawn(@TimedLockShort, nil, 0);
+    GPool.Spawn(@TimedLockLong, nil, 0);
+    Deadline := MonotonicNowNs() + Int64(15000000000);
+    while (GPool.LiveCount() > 0) and (MonotonicNowNs() < Deadline) do
+      FiberSleep(1);
+    if GPool.LiveCount() > 0 then
+      GGaveUp := GGaveUp + 1;
+    GPool.Shutdown();
+    GPool := nil;
+  end
+  else
+  begin
+    SpawnFiber(@TimedHolder, nil);
+    SpawnFiber(@TimedLockShort, nil);
+    SpawnFiber(@TimedLockLong, nil);
+    if AMode = 0 then
+    begin
+      RunScheduler();
+      ResetScheduler();
+    end
+    else
+      RunSchedulerMC(4);
+  end;
+  AssertEquals('no bounded spin gave up', 0, Int(GGaveUp));
+  AssertEquals('the short timed Lock timed out', 2, GRes[0]);
+  AssertTrue('it waited for its deadline', GRes[2] >= 25);
+  AssertEquals('the long timed Lock acquired after the release', 1, GRes[1]);
+  AssertTrue('free afterwards', GM.TryLock());
+  GM.Unlock();
+  GM.Free();
+end;
+
+procedure TMutexTests.TestTimedLock_RunScheduler;
+begin
+  Self.TimedLockIn(0);
+end;
+
+procedure TMutexTests.TestTimedLock_RunSchedulerMC;
+begin
+  Self.TimedLockIn(1);
+end;
+
+procedure TMutexTests.TestTimedLock_OwnPool;
+begin
+  Self.TimedLockIn(2);
 end;
 
 initialization
