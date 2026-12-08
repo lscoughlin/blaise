@@ -39,7 +39,7 @@ type
     procedure TestRootHandleWaitForAndDetach;
     procedure TestSelfJoinRaises;
     procedure TestFreeOnTerminateAfterStartRaises;
-    procedure TestBindUnbindNotImplemented;
+    procedure TestBindUnbindForeignHandleRaises;
   end;
 
 implementation
@@ -407,32 +407,31 @@ end;
 
 { --- Bind and Unbind ------------------------------------------------------------------ }
 
-procedure TIThreadTests.TestBindUnbindNotImplemented;
+procedure TIThreadTests.TestBindUnbindForeignHandleRaises;
 var
   H: IThread;
   N: Int;
 begin
+  { Card B5 wired Bind and Unbind (they raised ENotImplemented before).  A
+    handle that is not the caller's own raises EThreadError; the wiring for
+    the caller's own handle is tested in bind.tests. }
   N := 0;
   H := NewFiberThread(@NoopBody, nil, nil);
   try
     H.Bind();
   except
-    on E: ENotImplemented do
+    on E: EThreadError do
       N := N + 1;
   end;
   try
     H.Unbind();
   except
-    on E: ENotImplemented do
+    on E: EThreadError do
       N := N + 1;
   end;
-  try
-    CurrentThread().Bind();
-  except
-    on E: ENotImplemented do
-      N := N + 1;
-  end;
-  AssertEquals('every kind raises ENotImplemented', 3, N);
+  CurrentThread().Bind();
+  CurrentThread().Unbind();
+  AssertEquals('a foreign handle raises EThreadError', 2, N);
 end;
 
 initialization
