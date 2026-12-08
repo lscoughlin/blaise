@@ -188,10 +188,13 @@ type
     Total: Int64;
   end;
 
+{ GCurrentFiber stays unmarked: the active context pointer supersedes it.
+  [NativeTLS] GStackPool/GStackPoolCount: a per-OS-thread cache of retired fibre
+  stack mappings. }
 threadvar
   GCurrentFiber: PFiber;
-  GStackPool: PStackNode;
-  GStackPoolCount: Int;
+  [NativeTLS] GStackPool: PStackNode;
+  [NativeTLS] GStackPoolCount: Int;
 
 { ---------------------------------------------------------------------------
   The context-switch leaf.  `nostackframe` so the body owns the frame,
