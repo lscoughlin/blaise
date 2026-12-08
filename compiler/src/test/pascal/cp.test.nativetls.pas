@@ -11,15 +11,15 @@ unit cp.test.nativetls;
 { Tests for the [NativeTLS] attribute on a threadvar declaration.
 
   OWNER: card A1 (step 1: the compiler accepts, validates and carries the
-  attribute; no backend reads it, so code generation is unchanged).
+  attribute; no backend read it then).  Card A3: the x86-64 backend reads it.
 
   Pinned here:
     * the attribute parses on a threadvar (program and unit scope);
     * semantic analysis sets TVarDecl.IsNativeTLS and TSymbol.IsNativeTLS;
     * the flag survives write/read of the unit interface (.bif) and import;
     * [NativeTLS] on anything other than a threadvar is a semantic error;
-    * the assembly for a marked threadvar equals the unmarked one on both
-      ISAs. }
+    * the assembly for a marked threadvar equals the unmarked one on arm64;
+      on x86-64 it differs since card A3 (the unmarked one is fibre-local). }
 
 interface
 
@@ -41,7 +41,7 @@ type
     procedure TestError_OnPlainLocalVar;
     procedure TestError_OnPlainUnitVar;
     procedure TestError_OnClassField;
-    procedure TestCodegen_MarkedEqualsUnmarked_X86;
+    procedure TestCodegen_MarkedDiffersFromUnmarked_X86;
     procedure TestCodegen_MarkedEqualsUnmarked_Arm64;
   end;
 
@@ -276,10 +276,19 @@ begin
         'begin end.' + #10)) >= 0);
 end;
 
-procedure TNativeTlsTests.TestCodegen_MarkedEqualsUnmarked_X86;
+procedure TNativeTlsTests.TestCodegen_MarkedDiffersFromUnmarked_X86;
+var
+  Plain, Marked: string;
 begin
-  AssertEquals('same assembly', GenAsm(PROG_PLAIN, TargetX86_64),
-    GenAsm(PROG_MARKED, TargetX86_64));
+  { x86-64 reads the attribute since card A3: an unmarked threadvar is
+    fibre-local (through the active context), a marked one keeps the
+    thread-pointer access.  arm64 still ignores it (card A4). }
+  Plain := GenAsm(PROG_PLAIN, TargetX86_64);
+  Marked := GenAsm(PROG_MARKED, TargetX86_64);
+  AssertTrue('unmarked: through the active context',
+    Pos('g_active_ctx', Plain) >= 0);
+  AssertTrue('marked: thread pointer, no context', Pos('%fs:G@tpoff', Marked) >= 0);
+  AssertTrue('marked: no active context', Pos('g_active_ctx', Marked) < 0);
 end;
 
 procedure TNativeTlsTests.TestCodegen_MarkedEqualsUnmarked_Arm64;

@@ -15,7 +15,12 @@ unit blaise.codegen.native.x86_64.abi;
   toolkit supplies (docs/windows-x86_64-backend-design.adoc, "Governing rule"):
 
   * TX86BoundaryAbi -- the calling convention at the foreign-code boundary.
-  * TX86TlsModel    -- how a threadvar is addressed.
+  * TX86TlsModel    -- how a threadvar is addressed.  Two kinds of threadvar
+                       exist: a [NativeTLS] one (per OS thread, DirectOperand
+                       and EmitAddress) and every other, which is fibre-local
+                       (FibreLocalOperand and EmitFibreLocalAddress; ABI
+                       document docs/runtime-abi.adoc, "Addressing a
+                       fibre-local threadvar").
 
   The System V / ELF adapters reproduce the code the backend emitted before
   the seam existed, character for character. }
@@ -123,11 +128,27 @@ type
       AEmit; False when ALine needs nothing and was not emitted. }
     function RewriteLine(const ALine: string;
       AEmit: TX86EmitProc): Boolean; virtual; abstract;
+    { The fibre-local counterparts of DirectOperand and EmitAddress, for a
+      threadvar that is not [NativeTLS].  The defaults address it as a native
+      one: a target whose fibre-local sequence is not written yet (PE) keeps
+      the per-thread model. }
+    function FibreLocalOperand(const ASym: string): string; virtual;
+    { True when this model generates the context-relative sequence; the
+      backend then also emits the raw finaliser and arming text that names
+      the active context. }
+    function FibreLocalSupported: Boolean; virtual;
+    procedure EmitFibreLocalAddress(const ASym, ADstReg: string;
+      AEmit: TX86EmitProc); virtual;
   end;
 
   { ELF local-exec: %fs holds the thread pointer; a threadvar is at a
     negative link-time offset from it (R_X86_64_TPOFF32). }
   TElfLocalExecTls = class(TX86TlsModel)
+  private
+    FLabelSeq: Int;     { numbers the local labels of the attach sequence }
+    { The attach-checked load of the slot base into %r11: the active context
+      from native TLS, the attach stub when it is nil, then its SlotPointer. }
+    procedure EmitSlotBase(AEmit: TX86EmitProc);
   public
     function DirectOperand(const ASym: string): string; override;
     procedure EmitAddress(const ASym, ADstReg: string;
@@ -136,6 +157,32 @@ type
       segment), so it becomes thread pointer plus offset. }
     function RewriteLine(const ALine: string;
       AEmit: TX86EmitProc): Boolean; override;
+    { A fibre-local threadvar (docs/runtime-abi.adoc, "Generated access
+      sequence"): the variable is an ordinary .tdata/.tbss symbol with its
+      usual R_X86_64_TPOFF32 relocation, but the base the offset is added to
+      is the active context's SlotPointer, not the thread pointer.  The
+      operand is a marker, like the PE model's, because the base takes
+      instructions: RewriteLine expands the line that holds it to
+
+          movq  %fs:g_active_ctx@tpoff, %r11   active context (native TLS)
+          testq %r11, %r11
+          jnz   .Lflv<N>
+          callq _CtxAttachRoot                 nil: attach a root; ctx in %r11
+        .Lflv<N>:
+          movq  (%r11), %r11                   SlotPointer (offset 0)
+          <line> with  sym@tpoff(%r11)  in place of the marker
+
+      %r11 is the scratch the backend never keeps live across a global
+      variable's operand.  The attach call sits inline behind a forward jump
+      rather than out of line; the stub preserves every register but %r11 and
+      the flags, and realigns the stack itself.  The flags are clobbered, as
+      the ABI sequence's own testq does.  Nothing is written below %rsp by
+      generated code (no red zone), so the call's return address cannot
+      overwrite live data. }
+    function FibreLocalOperand(const ASym: string): string; override;
+    function FibreLocalSupported: Boolean; override;
+    procedure EmitFibreLocalAddress(const ASym, ADstReg: string;
+      AEmit: TX86EmitProc); override;
   end;
 
   { PE TLS (windows-x86_64-backend-design.adoc, "Thread-local storage"): the
@@ -164,6 +211,24 @@ type
   end;
 
 implementation
+
+{ TX86TlsModel }
+
+function TX86TlsModel.FibreLocalOperand(const ASym: string): string;
+begin
+  Result := Self.DirectOperand(ASym);
+end;
+
+function TX86TlsModel.FibreLocalSupported: Boolean;
+begin
+  Result := False;
+end;
+
+procedure TX86TlsModel.EmitFibreLocalAddress(const ASym, ADstReg: string;
+  AEmit: TX86EmitProc);
+begin
+  Self.EmitAddress(ASym, ADstReg, AEmit);
+end;
 
 { TSysVBoundaryAbi }
 
@@ -265,17 +330,104 @@ begin
   AEmit(#9'leaq ' + ASym + '@tpoff(' + ADstReg + '), ' + ADstReg);
 end;
 
+const
+  { The marker FibreLocalOperand hands out, followed by the symbol and closed
+    by FlvMarkEnd.  It never reaches the assembler: RewriteLine replaces it. }
+  FlvMark = '%flv<';
+  FlvMarkEnd = '>';
+
+procedure TElfLocalExecTls.EmitSlotBase(AEmit: TX86EmitProc);
+var
+  Lbl: string;
+begin
+  Lbl := '.Lflv' + IntToStr(FLabelSeq);
+  FLabelSeq := FLabelSeq + 1;
+  AEmit(#9'movq %fs:g_active_ctx@tpoff, %r11');
+  AEmit(#9'testq %r11, %r11');
+  AEmit(#9'jnz ' + Lbl);
+  AEmit(#9'callq _CtxAttachRoot');
+  AEmit(Lbl + ':');
+  AEmit(#9'movq (%r11), %r11');
+end;
+
+function TElfLocalExecTls.FibreLocalSupported: Boolean;
+begin
+  Result := True;
+end;
+
+function TElfLocalExecTls.FibreLocalOperand(const ASym: string): string;
+begin
+  Result := FlvMark + ASym + FlvMarkEnd;
+end;
+
+procedure TElfLocalExecTls.EmitFibreLocalAddress(const ASym, ADstReg: string;
+  AEmit: TX86EmitProc);
+begin
+  Self.EmitSlotBase(AEmit);
+  AEmit(#9'leaq ' + ASym + '@tpoff(%r11), ' + ADstReg);
+end;
+
 function TElfLocalExecTls.RewriteLine(const ALine: string;
   AEmit: TX86EmitProc): Boolean;
 var
-  P, Q: Int;
-  Dst: string;
+  P, Q, N: Int;
+  Dst, Sym, Rest, Disp: string;
 begin
+  Result := False;
+  P := Pos(FlvMark, ALine);
+  if P >= 0 then
+  begin
+    { only an instruction carries a threadvar operand; a directive or a label
+      that spells the marker -- a string literal's .ascii -- is data }
+    if (Length(ALine) < 2) or (StrAt(ALine, 0) <> 9) or
+       (StrAt(ALine, 1) = Ord('.')) then
+      Exit;
+    Rest := Copy(ALine, P + Length(FlvMark),
+      Length(ALine) - P - Length(FlvMark));
+    Q := Pos(FlvMarkEnd, Rest);
+    if Q < 0 then
+      raise Exception.Create('internal: unterminated TLS operand in [' +
+        ALine + ']');
+    Sym := Copy(Rest, 0, Q);
+    Rest := Copy(Rest, Q + 1, Length(Rest) - Q - 1);
+    { a constant displacement after the operand (a field or element at a
+      fixed offset) belongs inside the relocation expression }
+    Disp := '';
+    N := 0;
+    if (Length(Rest) > 1) and ((StrAt(Rest, 0) = Ord('+')) or
+                               (StrAt(Rest, 0) = Ord('-'))) then
+    begin
+      N := 1;
+      while (N < Length(Rest)) and (StrAt(Rest, N) >= Ord('0')) and
+            (StrAt(Rest, N) <= Ord('9')) do
+        N := N + 1;
+      if N > 1 then
+      begin
+        Disp := Copy(Rest, 0, N);
+        Rest := Copy(Rest, N, Length(Rest) - N);
+      end;
+    end;
+    Rest := Copy(ALine, 0, P) + Sym + '@tpoff' + Disp + '(%r11)' + Rest;
+    { %r11 may appear only as the destination of a load or address of the
+      operand itself, which the expansion leaves correct }
+    if ((Pos('%r11', ALine) >= 0) and
+        not (((Copy(ALine, 0, 6) = #9'leaq ') or
+              (Copy(ALine, 0, 6) = #9'movq ')) and
+             (Copy(ALine, 6, P - 6) = '') and
+             (Copy(ALine, Length(ALine) - 6, 6) = ', %r11') and
+             (Pos('%r11', Copy(ALine, 0, Length(ALine) - 6)) < 0))) or
+       (Pos(FlvMark, Rest) >= 0) then
+      raise Exception.Create('internal: a threadvar operand needs %r11 for ' +
+        'the slot base, which this line also uses: [' + ALine + ']');
+    Self.EmitSlotBase(AEmit);
+    AEmit(Rest);
+    Result := True;
+    Exit;
+  end;
   { `leaq %fs:X@tpoff, %reg` is never what a caller means: lea ignores the
     segment override, so it yields the bare TLS offset instead of the
     threadvar's address.  It arises wherever an address-of path formats a
     threadvar's operand; rewrite it to thread pointer plus offset. }
-  Result := False;
   if Copy(ALine, 0, 10) <> #9'leaq %fs:' then Exit;
   P := Pos('@tpoff', ALine);
   Q := Pos(', ', ALine);
