@@ -75,9 +75,16 @@ unit runtime.context;
   ManagedArmed yet: the managed-slot finalisers are wired by the compiler and
   runtime.mem work that follows this unit.
 
-  NOT HERE.  The fibre table and the per-thread table of the ABI (and the
-  header's Entry field, which stays nil) are published by a later change.
-  The Foreign flag is never set: nothing here can tell a thread Blaise created
+  THE FIBRE TABLE.  This unit does not publish the fibre table or the
+  per-thread table of the ABI and does not depend on the unit that does
+  (runtime.fibretable, linked only by programs that use fibres).  It offers
+  two call-outs instead, set by CtxSetRootHooks: the attach hook runs after a
+  root context is attached (the context is already active) and the detach hook
+  runs at root teardown, after the finalisers and BEFORE the context is freed.
+  Both are nil, and cost one test, in a program that never links the table's
+  unit; that unit installs them from its initialization section.  The
+  context's Entry field is the table's business, not this unit's.
+  NOT HERE.  The Foreign flag is never set: nothing here can tell a thread Blaise created
   from one it did not.  The main thread's root is torn down by the thread-exit
   list on a libc build; a static build ends the main thread with exit_group and
   never runs its list, so the program's _main reaches it through
@@ -151,6 +158,10 @@ procedure CtxInstall(ACtx: PSlotContext);
 
 { The calling thread's root context, or nil; never attaches. }
 function CtxRoot: PSlotContext;
+
+{ Call-outs for the fibre table (see THE FIBRE TABLE above).  Each hook is a
+  procedure taking the root context.  Install with nil to remove. }
+procedure CtxSetRootHooks(AAttach, ADetach: Pointer);
 
 { The attach routine behind the stub: attach (or return) this thread's root and
   make it active. }
@@ -263,6 +274,19 @@ end;
 
 procedure CtxArmHook; forward;
 procedure CtxDetachHook; forward;
+
+type
+  TCtxRootHook = procedure(ACtx: PSlotContext);
+
+var
+  GRootAttachHook: Pointer;   { runtime.fibretable: publish a new root }
+  GRootDetachHook: Pointer;   { runtime.fibretable: unpublish a root }
+
+procedure CtxSetRootHooks(AAttach, ADetach: Pointer);
+begin
+  GRootAttachHook := AAttach;
+  GRootDetachHook := ADetach;
+end;
 
 function CtxAlloc(AFlags: UInt32): PSlotContext;
 var
@@ -408,9 +432,17 @@ end;
 { Root teardown, shared by the exit hook, the FLS callback and detach.  The
   context's own thread runs it, so its threadvars are readable. }
 procedure RootTeardown(C: PSlotContext);
+var
+  H: TCtxRootHook;
 begin
   g_active_ctx := C;
   _ContextFinalise(C);
+  { Unpublish before the context is freed (the entry points at it). }
+  if GRootDetachHook <> nil then
+  begin
+    H := TCtxRootHook(GRootDetachHook);
+    H(C);
+  end;
   g_root_ctx := nil;
   CtxRelease(C);
   g_active_ctx := nil;
@@ -466,11 +498,14 @@ end;
 function _CtxAttachRootImpl: PSlotContext;
 var
   C: PSlotContext;
+  H: TCtxRootHook;
+  Fresh: Boolean;
 begin
   C := g_active_ctx;
   if C <> nil then Exit(C);
   C := g_root_ctx;
-  if C = nil then
+  Fresh := C = nil;
+  if Fresh then
   begin
     C := CtxAlloc(CTX_FLAG_ROOT);
     g_root_ctx := C;
@@ -486,6 +521,11 @@ begin
 {$ENDIF}
   end;
   g_active_ctx := C;
+  if Fresh and (GRootAttachHook <> nil) then
+  begin
+    H := TCtxRootHook(GRootAttachHook);
+    H(C);
+  end;
   Result := C;
 end;
 
