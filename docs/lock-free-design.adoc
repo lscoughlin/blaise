@@ -136,27 +136,53 @@ never-park-while-pinned rule).
 == Vyukov ring protocol (`TMpmcRing<T>`, G2)
 
 Bounded non-blocking MPMC ring, non-allocating after construction.
+Implemented in `stdlib/src/main/pascal/async.ring.pas` (card G2); the unit
+header comment states the same linearisation points, ordering assumption
+and reclamation rule again next to the code.
 
-* Capacity is a power of two (rounded up, minimum 2, maximum a stated
-  constant). Slots are `record Seq: Int64; Value: T; end` in one array;
-  `FEnqPos` / `FDeqPos` are `Int64` atomics on separate cache lines (64-byte
-  padding, stated in the code).
-* `TryEnqueue(AValue)`: load `FEnqPos` (add-zero); slot = pos masked; load
-  slot sequence (add-zero = full barrier, stands in for acquire); `diff = seq
-  - pos`; `diff = 0` → CAS `FEnqPos` pos→pos+1 (`_AtomicCASPtr` on the word);
-  on success write the value, then store `seq = pos + 1` (publish — must be
-  ordered after the value write; expressed with a barrier-atomic since no
-  release-store exists). `diff < 0` → full, return False. Else reload and retry.
-* `TryDequeue(out AValue)`: symmetric with `diff = seq - (pos + 1)`; on success
-  read the value, clear the slot (assign default so a managed value releases),
-  store `seq = pos + mask + 1` with publish ordering.
+* Capacity is a power of two (rounded up, minimum `RingMinCapacity` = 2,
+  maximum `RingMaxCapacity` = 2^20; a request rounding above the maximum
+  raises `EConcurrencyError`). Slots are `TRingSlot<T>` (`Seq: Int64`, then
+  `Value: T`) in one array; `FEnqPos` / `FDeqPos` are `Int64` atomics on
+  separate cache lines (`FPad1`/`FPad2` hold 7 `Int64` each, so each position
+  word plus its pad is 8 + 7*8 = 64 bytes, stated in the code).
+* `TryEnqueue(AValue)`: load `FEnqPos` (add-zero); slot = `(pos and FMask)`;
+  load slot sequence (add-zero = full barrier, stands in for acquire);
+  `diff = seq - pos`; `diff = 0` → CAS `FEnqPos` pos→pos+1 (`_AtomicCASPtr`
+  on the word); on success write the value, then store `seq = pos + 1` via
+  `_AtomicXchgPtr` (publish — the XCHG is a full barrier after the value
+  write; no release-store exists). `diff < 0` → full, return False. Else
+  reload and retry.
+* `TryDequeue(out AValue)`: symmetric with `diff = seq - (pos + 1)`; on
+  success read the value, clear the slot (assign the zero value so a managed
+  value releases, as in `TQueue<T>.Dequeue`), store `seq = pos + mask + 1`
+  via `_AtomicXchgPtr` with publish ordering. A `False` return leaves
+  `AValue` untouched.
+* Linearisation (see the unit header): a successful `TryEnqueue` linearises
+  at the winning `FEnqPos` CAS (the slot claim); a full return at the
+  sequence load that observed `seq - pos < 0`. A successful `TryDequeue`
+  linearises at the winning `FDeqPos` CAS; an empty return at the sequence
+  load that observed `seq - (pos + 1) < 0`. A consumer whose load lands
+  between a producer's claim CAS and its publish reports empty and linearises
+  before the claim — consistent, because the value is not published yet.
 * Managed `T` (string, interface, class): the value write happens-before the
   release-equivalent sequence store, and the read happens-after the
   acquire-equivalent sequence load, so ARC retain/release are ordered by the
-  sequence number. Leak-checked in tests.
-* `Count` (`FEnqPos - FDeqPos`, clamped) is advisory only; the header says so.
-* Destructor releases remaining values. Use-after-`Free` is a caller bug, not
-  detected.
+  sequence number. Tested with `string` round-trips and an interface
+  live-count (drain and free paths); no `*leak*` harness exists in
+  `stdlib/src/test/pascal`, so the leak check is the live-count assertion.
+* `Count` (property backed by `GetCount`: `FEnqPos - FDeqPos`, clamped to
+  `[0, Capacity]`) is advisory only; the header says so.
+* Destructor (single-threaded by contract): clears every remaining slot,
+  releasing managed values, then frees the buffer. No epoch or retire
+  mechanism exists — the buffer is fixed, so there is no reclamation rule
+  beyond this. Use-after-`Free` is a caller bug, not detected.
+* Never parks, allocates or takes a lock on the operation path, so the ring
+  is safe to call from a fibre. The slot-index arithmetic is inlined in both
+  operations: a `private` helper on the generic class is not callable from
+  generic method bodies even after F1 (F1 covers the defining unit's
+  implementation-section free routines, not class-private methods), so no
+  helper exists.
 
 == Michael-Scott queue protocol (`TLockFreeQueue<T>`, G3)
 

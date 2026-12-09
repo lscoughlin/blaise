@@ -50,6 +50,7 @@ uses
   Reactor.Tests,
   AsyncIo.Tests,
   Deque.Tests,
+  Ring.Tests,
   SchedulerMc.Tests,
   AsyncSync.Tests,
   TaskGroup.Tests,
