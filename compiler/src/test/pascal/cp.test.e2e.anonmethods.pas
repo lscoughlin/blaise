@@ -155,6 +155,12 @@ type
     procedure TestRun_GenericRefAlias_ClosureAtInteger;
     procedure TestRun_GenericRefAlias_ClosureAtString;
     procedure TestRun_GenericBody_CapturesTTypedLocal;
+    { F4: a closure created in a generic METHOD of a non-generic class,
+      capturing a managed local (plus Self).  The x86_64 backend never
+      emits the env cleanup for generic-method instances (undefined
+      _FieldCleanup___env_N at link); the same defect family as F2, whose
+      per-instantiation emission fix covers it.  arm64 passes throughout. }
+    procedure TestRun_GenericMethodClosure_CapturesManagedLocal;
     { arm64 leg 38a: a capture-free closure literal passed by value to a
       function that invokes it — the minimal closure param/arg/call shape. }
     procedure TestRun_CaptureFreeClosure_PassedAndCalled;
@@ -1933,6 +1939,44 @@ begin
     typed T and monomorphised per instantiation (value at Integer, managed
     at string). }
   AssertRunsOnAll(Src, '7' + LineEnding + 'seven' + LineEnding, 0)
+end;
+
+procedure TE2EAnonMethodTests.TestRun_GenericMethodClosure_CapturesManagedLocal;
+const Src =
+  '''
+  program P;
+  type
+    TProc = reference to procedure;
+    TBox = class
+      FCount: Int;
+      procedure Fill<T>(Value: T);
+    end;
+  procedure TBox.Fill<T>(Value: T);
+  var
+    S: string;
+    V: TProc;
+  begin
+    S := 'gen';
+    V := procedure
+      begin
+        WriteLn(FCount);
+        WriteLn(S)
+      end;
+    V()
+  end;
+  var B: TBox;
+  begin
+    B := TBox.Create();
+    B.FCount := 5;
+    B.Fill<Int>(42);
+    B.Free()
+  end.
+  ''';
+begin
+  { F4 trigger, fixed by F2: the managed local S lives in the generic
+    method's instantiation env.  Links and runs on arm64; on x86_64 the
+    link leaves _FieldCleanup___env_N undefined until F2's fix lands. }
+  AssertRunsOnAll(Src, '5' + LineEnding + 'gen' + LineEnding, 0)
 end;
 
 
