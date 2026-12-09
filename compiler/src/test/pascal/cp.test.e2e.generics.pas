@@ -111,6 +111,11 @@ type
       interface — class(IVal) on a generic template must wire AddImplements. }
     procedure TestRun_GenericClassImplementsInterface;
     procedure TestRun_GenericClassImplementsInterface_MethodArgs;
+    { Properties of a generic interface resolve on the instance: read,
+      write, indexed and default properties bind to the interface's method
+      slots with substituted types (F3: P.Done on IPromise<Int> failed
+      with "has no method or property"). }
+    procedure TestRun_GenericInterface_Properties;
     { Interface constraint <T: IShape>: the instance calls the interface's
       methods through T, for a direct implementor, an implementor through an
       ancestor class, an implementor of a derived interface, and the
@@ -536,6 +541,61 @@ procedure TE2EGenericsTests.TestRun_GenericClassImplementsInterface_MethodArgs;
 begin
   if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
   AssertRunsOnAll(SrcGenericImplementsIntfArgs, '42' + LE, 0);
+end;
+
+const
+  SrcGenericInterfaceProperties = '''
+    program Prog;
+    type
+      IBox<T> = interface
+        function GetValue(): T;
+        procedure SetValue(AValue: T);
+        function GetItem(I: Int): T;
+        procedure SetItem(I: Int; AValue: T);
+        property Value: T read GetValue write SetValue;
+        property Items[I: Int]: T read GetItem write SetItem; default;
+      end;
+      TBox<T> = class(IBox<T>)
+        FValue: T;
+        FArr: array of T;
+        constructor Create();
+        function GetValue(): T;
+        procedure SetValue(AValue: T);
+        function GetItem(I: Int): T;
+        procedure SetItem(I: Int; AValue: T);
+      end;
+    constructor TBox<T>.Create();
+    begin
+      SetLength(FArr, 3);
+    end;
+    function TBox<T>.GetValue(): T; begin Result := FValue end;
+    procedure TBox<T>.SetValue(AValue: T); begin FValue := AValue end;
+    function TBox<T>.GetItem(I: Int): T; begin Result := FArr[I] end;
+    procedure TBox<T>.SetItem(I: Int; AValue: T); begin FArr[I] := AValue end;
+    var
+      B: TBox<Int>; I: IBox<Int>; S: TBox<string>; SI: IBox<string>;
+    begin
+      B := TBox<Int>.Create(); I := B;
+      I.Value := 42;
+      WriteLn(I.Value);
+      I.Items[1] := 7;
+      WriteLn(I.Items[1]);
+      I[0] := 9;
+      WriteLn(I[0]);
+      S := TBox<string>.Create(); SI := S;
+      SI.Value := 'hi';
+      WriteLn(SI.Value);
+      SI[1] := 'yo';
+      WriteLn(SI[1]);
+      I := nil; SI := nil
+    end.
+    ''';
+
+procedure TE2EGenericsTests.TestRun_GenericInterface_Properties;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertRunsOnAll(SrcGenericInterfaceProperties,
+    '42' + LE + '7' + LE + '9' + LE + 'hi' + LE + 'yo' + LE, 0);
 end;
 
 const

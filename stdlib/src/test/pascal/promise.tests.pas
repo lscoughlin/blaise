@@ -43,6 +43,7 @@ type
     procedure TestCancel_RememberedUntilHookInstalled;
     procedure TestCancel_GetRaisesEPromiseCancelled;
     procedure TestCancel_AfterCompletionIsNoOp;
+    procedure TestInterface_DoneAndCancelledThroughIPromise;
     procedure TestCompletion_VisibleToManyProducersAndConsumers;
     procedure TestGet_CancelledWaiterLeavesPromiseUsable;
   end;
@@ -379,6 +380,32 @@ begin
   V := P.Get();
   AssertEquals('value kept after a late Cancel', 3, V);
   P.Free();
+end;
+
+{ F3: Done and Cancelled read through the IPromise<Int> interface, before
+  and after completion, and after Cancel.  The instantiated generic
+  interface used to drop its properties, so P.Done failed to compile. }
+procedure TPromiseTests.TestInterface_DoneAndCancelledThroughIPromise;
+var
+  Q: TPromise<Int32>;
+  P: IPromise<Int32>;
+begin
+  Q := TPromise<Int32>.Create();
+  P := Q;
+  AssertFalse('not done before completion (interface)', P.Done);
+  AssertFalse('not cancelled before completion (interface)', P.Cancelled);
+  Q.SetResult(7);
+  AssertTrue('done after SetResult (interface)', P.Done);
+  AssertFalse('not cancelled after SetResult (interface)', P.Cancelled);
+  P := nil;
+  Q.Free();
+  Q := TPromise<Int32>.Create();
+  P := Q;
+  Q.Cancel();
+  AssertTrue('cancelled after Cancel (interface)', P.Cancelled);
+  AssertFalse('Cancel alone does not complete the promise (interface)', P.Done);
+  P := nil;
+  Q.Free();
 end;
 
 { --- visibility: many producers, many consumers ----------------------------- }

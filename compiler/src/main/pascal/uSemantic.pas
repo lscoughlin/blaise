@@ -8280,6 +8280,9 @@ var
   VarFlags:    string;
   ParentName:  string;
   ParentDesc:  TTypeDesc;
+  PropDecl:    TPropertyDecl;
+  PropInfo:    TPropertyInfo;
+  SubstName:   string;
 begin
   Result := nil;
 
@@ -8362,6 +8365,58 @@ begin
       Result.AddMethod(MDecl.Name,
         SubstTypeParam(MDecl.ReturnTypeName, Templ.ParamNames, Args),
         VarFlags, IntfParamInfosFor(MDecl, Templ.ParamNames, Args));
+    end;
+
+    { Register the template's own properties with substituted types.  The
+      instantiation used to copy only methods, so any property of a generic
+      interface (P.Done on IPromise<Int>) failed lookup with 'has no method
+      or property'.  Parent properties need no copy: FindProperty walks the
+      Result.Parent chain.  Accessors must be methods of the instance (same
+      check as the non-generic path); interfaces have no fields, so
+      field-backed accessors cannot exist.  Properties are compile-time
+      sugar over their accessors: they occupy no itab slots and change no
+      method-table layout. }
+    for I := 0 to Templ.IntfDef.Properties.Count - 1 do
+    begin
+      PropDecl := TPropertyDecl(Templ.IntfDef.Properties.Items[I]);
+      if Result.FindProperty(PropDecl.Name) <> nil then Continue;
+      if (PropDecl.ReadName <> '') and
+         not Result.HasMethod(PropDecl.ReadName) then
+        SemanticError(Format(
+          'Interface property ''%s.%s'': read accessor ''%s'' is not a method of the interface',
+          [ATypeName, PropDecl.Name, PropDecl.ReadName]), 0, 0);
+      if (PropDecl.WriteName <> '') and
+         not Result.HasMethod(PropDecl.WriteName) then
+        SemanticError(Format(
+          'Interface property ''%s.%s'': write accessor ''%s'' is not a method of the interface',
+          [ATypeName, PropDecl.Name, PropDecl.WriteName]), 0, 0);
+      PropInfo := TPropertyInfo.Create();
+      PropInfo.Name := PropDecl.Name;
+      SubstName := SubstTypeParam(PropDecl.TypeName, Templ.ParamNames, Args);
+      PropInfo.TypeDesc := FindTypeOrInstantiate(SubstName);
+      if PropInfo.TypeDesc = nil then
+      begin
+        PropInfo.Free();
+        SemanticError(Format(
+          'Unknown type ''%s'' for interface property ''%s.%s''',
+          [SubstName, ATypeName, PropDecl.Name]), 0, 0);
+      end;
+      { Canonical method casing — link-time symbols are case-sensitive. }
+      if PropDecl.ReadName <> '' then
+        PropInfo.ReadMethod :=
+          Result.MethodName(Result.MethodIndex(PropDecl.ReadName));
+      if PropDecl.WriteName <> '' then
+        PropInfo.WriteMethod :=
+          Result.MethodName(Result.MethodIndex(PropDecl.WriteName));
+      PropInfo.IndexParamName := PropDecl.IndexParamName;
+      if PropDecl.IndexTypeName <> '' then
+      begin
+        SubstName := SubstTypeParam(PropDecl.IndexTypeName,
+          Templ.ParamNames, Args);
+        PropInfo.IndexTypeDesc := FindTypeOrInstantiate(SubstName);
+      end;
+      PropInfo.IsDefault := PropDecl.IsDefault;
+      Result.AddProperty(PropInfo);
     end;
 
     { Register the instantiation for codegen }
