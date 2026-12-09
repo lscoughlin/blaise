@@ -5,7 +5,7 @@
 Decision record for lane G (cards G1-G6). Card G0 owns this document; G1-G5
 extend their own sections. No code is written in G0: every routine named here
 was read, not assumed. Where the plan and this document disagree, the plan's
-contract documents win (see `lsc/plan/conventions.adoc`); disagreements are
+contract documents win; disagreements are
 reported to the coordinator, not resolved here.
 
 == Atomics audit (read 2026-12-09, branch `concurrency` tip `8717a8b9`)

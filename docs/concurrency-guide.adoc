@@ -277,10 +277,9 @@ instants), unlike the lock-based point-in-time copy.  `Count` is the
 advisory link-minus-mark count.  The value comparer runs under the epoch
 pin on the replace/remove paths, so it must be bounded and must not park,
 by the same rule that forbids parking while pinned.
-The dictionary arrives in a later card and extends this section with its
-type, constructor and advisory-`Count` rule.  Until then the lock-based
-dictionary above stays the default, and the lock-based queue stays the
-default queue.
+The table never resizes: it is one chain that grows without bound, so many
+keys stay correct but slow.  The lock-based dictionary above stays the
+default, and the lock-based queue stays the default queue.
 
 == HTTP server under overload (`net.http.server`) [[http]]
 
