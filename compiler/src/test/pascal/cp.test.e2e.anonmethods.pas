@@ -51,6 +51,19 @@ type
     procedure TestRun_CapturedLocalRecord_SharedWithDeclaringRoutine;
     procedure TestRun_ClosureResult_FieldStoreAndImmediateCall;
     procedure TestRun_NestedSelfCapture_AndGenericClosurePerInstance;
+    { F2: a closure inside a generic free routine captured the T-typed
+      parameter.  The x86-64 backend referenced _FieldCleanup_<env> but never
+      emitted it for generic-function instances (undefined symbol at link). }
+    procedure TestRun_ClosureInGenericFreeRoutine_CapturesTParam;
+    { F2: the same shape with a managed capture and two instantiations in one
+      program: each instantiation gets its own env and its own cleanup. }
+    procedure TestRun_ClosureInGenericFreeRoutine_ManagedDoubleInstantiation;
+    { F2: a closure inside a method-level generic instance (a method with its
+      own <T>) had the same missing-cleanup gap as a generic free routine. }
+    procedure TestRun_ClosureInGenericMethodInstance;
+    { F2: the generic free routine lives in a unit, instantiated from the
+      program: the cleanup must be emitted in the instantiating unit. }
+    procedure TestRun_ClosureInGenericFreeRoutine_CrossUnit;
     { moved from cp.test.anonmethods, where they ran through a private
       GenIR -> qbe -> link pipeline (QBE only) }
     procedure TestRun_CaptureFreeLiteral_AssignAndCall;
@@ -4916,6 +4929,116 @@ begin
   if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
   AssertRunsOnAll(Src, 'closure tag' + LineEnding + 'inner 1' + LineEnding +
     '22' + LineEnding + 'nested 8' + LineEnding + '3' + LineEnding, 0);
+end;
+
+procedure TE2EAnonMethodTests.TestRun_ClosureInGenericFreeRoutine_CapturesTParam;
+const
+  Src =
+    '''
+    program P;
+    type
+      TFuncOfT<T> = reference to function(): T;
+    function Apply<T>(X: T): T;
+    var F: TFuncOfT<T>;
+    begin
+      F := function(): T begin Result := X end;
+      Result := F()
+    end;
+    begin
+      WriteLn(Apply<Int>(41 + 1))
+    end.
+    ''';
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertRunsOnAll(Src, '42' + LineEnding, 0);
+end;
+
+procedure TE2EAnonMethodTests.TestRun_ClosureInGenericFreeRoutine_ManagedDoubleInstantiation;
+const
+  Src =
+    '''
+    program P;
+    type
+      TFuncOfT<T> = reference to function(): T;
+    function Apply<T>(X: T): T;
+    var
+      S: string;
+      F: TFuncOfT<T>;
+    begin
+      S := 'seen';
+      F := function(): T begin WriteLn(S, '=', X); Result := X end;
+      Result := F()
+    end;
+    begin
+      WriteLn(Apply<Int>(1));
+      WriteLn(Apply<string>('two'))
+    end.
+    ''';
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertRunsOnAll(Src, 'seen=1' + LineEnding + '1' + LineEnding +
+    'seen=two' + LineEnding + 'two' + LineEnding, 0);
+end;
+
+procedure TE2EAnonMethodTests.TestRun_ClosureInGenericMethodInstance;
+const
+  Src =
+    '''
+    program P;
+    type
+      TFuncOfT<T> = reference to function(): T;
+      THelper = class
+        function Apply<T>(X: T): T;
+      end;
+    function THelper.Apply<T>(X: T): T;
+    var F: TFuncOfT<T>;
+    begin
+      F := function(): T begin Result := X end;
+      Result := F()
+    end;
+    var H: THelper;
+    begin
+      H := THelper.Create();
+      WriteLn(H.Apply<Int>(9));
+      H.Free()
+    end.
+    ''';
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertRunsOnAll(Src, '9' + LineEnding, 0);
+end;
+
+procedure TE2EAnonMethodTests.TestRun_ClosureInGenericFreeRoutine_CrossUnit;
+var
+  UnitSrc, ProgSrc, Output: string;
+  RCode: Int;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  UnitSrc := '''
+    unit genwrap;
+    interface
+    type
+      TFuncOfT<T> = reference to function(): T;
+    function Apply<T>(X: T): T;
+    implementation
+    function Apply<T>(X: T): T;
+    var F: TFuncOfT<T>;
+    begin
+      F := function(): T begin Result := X end;
+      Result := F()
+    end;
+    end.
+    ''';
+  ProgSrc := '''
+    program M;
+    uses genwrap;
+    begin
+      WriteLn(Apply<Int>(41 + 1))
+    end.
+    ''';
+  AssertTrue('compile+run', CompileAndRunWithUnitNative('genwrap', UnitSrc, ProgSrc, Output, RCode));
+  AssertEquals('exit code 0', 0, RCode);
+  AssertEquals('42' + LineEnding, Output);
 end;
 
 initialization
