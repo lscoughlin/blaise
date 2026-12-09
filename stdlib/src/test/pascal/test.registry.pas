@@ -94,6 +94,7 @@ uses
   Lfqueue.Tests,
   Lfblockingqueue.Tests,
   Lfdict.Tests,
+  LockFreeSoak.Tests,
   HttpOverload.Tests;
 
 implementation
