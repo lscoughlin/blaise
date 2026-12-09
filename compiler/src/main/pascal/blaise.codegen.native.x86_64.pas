@@ -4087,6 +4087,10 @@ begin
     if not Self.ClaimGenericFuncEmit(GFI.MethodDecl) then Continue;
     FLeakSiteUnit := GFI.DefUnitName;
     Self.EmitFunctionDef(GFI.MethodDecl, True);
+    { Closures inside the instance body reference _FieldCleanup_<env>; the
+      template walk never sees instance envs, so emit them here, in the same
+      unit as the instance body, under the same claim. }
+    Self.EmitEnvCleanupDefsForMethod(GFI.MethodDecl);
   end;
   FLeakSiteUnit := '';
 end;
@@ -6568,7 +6572,12 @@ begin
   begin
     GMI := TGenericMethodInstance(AGenericMethodInstances.Items[I]);
     if GMI.MethodDecl.Body <> nil then
+    begin
       Self.EmitFunctionDef(GMI.MethodDecl, True);
+      { Same gap as generic free-function instances above: a closure in a
+        method-level instance body needs its env cleanup in this unit. }
+      Self.EmitEnvCleanupDefsForMethod(GMI.MethodDecl);
+    end;
   end;
 end;
 

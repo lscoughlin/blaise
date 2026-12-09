@@ -933,6 +933,16 @@ Blaise generics are *reified / monomorphised* (`uSemantic.pas`
   generation, which runs *after* substitution. A `reference to function: T`
   monomorphised at a managed `T` (e.g. `string`) gets a cleanup that releases
   the field; at `T = Integer` the cleanup is a no-op.
+* *Where the environment cleanup is emitted*: a closure inside a generic free
+  routine (or a method-level generic instance) gets a fresh environment type
+  per instantiation (`__env_<n>` from the semantic-pass counter, so the name
+  is instantiation-unique). The x86-64 backend emits the corresponding
+  `_FieldCleanup_<env>` definition in the same compilation unit as the
+  instance body — `EmitGenericFuncInstances` and the generic-method-instance
+  loop of `EmitClassMethods` each call `EmitEnvCleanupDefsForMethod` under
+  the same emission claim — as a `.weak` symbol so duplicate instantiations
+  across units collapse. The arm64 backend instead emits the cleanup at the
+  end of every `EmitFunctionDef`, which already covers instances.
 * Generic *bodies are serialised as templates* in `.bif`
   (`uSemanticExport.pas` `ExportGenericBodies`): an anonymous literal inside a
   generic body travels as part of the cloned `TBlock`, with `TAnonMethodExpr`
