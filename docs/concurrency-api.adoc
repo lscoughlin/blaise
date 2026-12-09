@@ -234,6 +234,7 @@ type
 * `GetWithin` returns True with the value, or False on timeout with `AValue` unchanged.  It raises as `Get` does for failure and cancellation.
 * A caller that obtains the value sees every write the producer made before completing.
 * `Cancel` is cooperative: it calls the hook once.  A `Cancel` made before the hook is installed is remembered and calls the hook when `SetCancelHook` installs it.
+* `Done` is True once a value, a failure or a cancellation is recorded; `Cancelled` is True once `Cancel` has been called.  Read both as properties (`P.Done`, `P.Cancelled`), including through `IPromise<T>`.
 * A promise cancelled before it completed stays cancelled: `Get` and `GetWithin` raise `EPromiseCancelled` even if the producer completes it afterwards.  The first completion wins; a later `SetResult` or `SetFailure` is ignored.
 * `TPromise<T>` is the producer side.  The executor creates one per submission, installs the hook, and calls exactly one of `SetResult` or `SetFailure` when the task ends.  Completion publishes the value before waking waiters.
 
