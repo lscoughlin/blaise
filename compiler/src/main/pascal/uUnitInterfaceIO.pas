@@ -13,16 +13,16 @@
   needs a stable, parser-free way to materialise a TUnitInterface
   from a byte sequence.  This unit owns that mapping.
 
-  Format (v1):
+  Format (v42 — see IFACE_VERSION below for the per-version changelog):
     Magic + version on a single line, then length-prefixed string
     records.  Lengths are decimal ASCII followed by ':' and the
     raw bytes (no escaping needed since lengths drive consumption).
 
-    BLAISE-IFACE 1\n
+    BLAISE-IFACE 42\n
     <unit-name lpstr>
-    CONST <count>\n
-      <name lpstr><typeref lpstr><int64><strval lpstr><flags byte>
-    END\n
+    META / TYPE / CONST / VAR / ROUT /
+    IMPLROUT / IMPLVAR / IMPLCONST /
+    GENROUT / INLINE, each closed by END\n
 
   Where:
     <lpstr>     = "<decimal-len>:" followed by <len> raw bytes
@@ -33,11 +33,13 @@
   TypeRef is rendered as "UnitName.TypeName" — '$builtin.Integer',
   '<thisunit>.TFoo', or '.<empty>' for untyped consts.
 
-  Scope of this commit: unit name + const records only.  Vars,
-  types, routines, and class/generic bodies land in follow-up
-  commits.  The plumbing — magic header, length-prefixed strings,
-  cursor-based reader — is the load-bearing part; extending it to
-  more record types is mechanical.
+  IMPLROUT / IMPLVAR / IMPLCONST carry the implementation-section
+  free routines, vars and consts a generic body instantiated in
+  another unit may name (same per-entry payloads as ROUT / VAR /
+  CONST under their own tags; impl-only generic free routines travel
+  as GENROUT templates instead).  Membership in those lists IS the
+  impl marker — the interface Define paths never see them.  Full
+  contract: docs/bif-format.adoc.
 
   Why text and not binary: easier to diff and inspect during
   development, no endianness concerns, no bit-twiddling.  Once the

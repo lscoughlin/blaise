@@ -7,7 +7,11 @@
 }
 
 { TUnitInterface — self-contained, post-semantic description of a unit's
-  interface section.
+  interface section, plus the implementation-section free routines, vars
+  and consts a generic body instantiated in another unit may name
+  (ImplRoutines / ImplVars / ImplConsts — the warm-cache parity
+  carriage; membership in these lists IS the impl marker, so the
+  interface Define paths and HasSymbol never see them).
 
   Purpose: separate compilation.  After AnalyseUnitForExport returns a
   TUnitInterface for unit U, downstream compilation (semantic + codegen
@@ -32,10 +36,10 @@
     * Immutable after AnalyseUnitForExport returns.  Threading later
       assumes reader-side concurrency over a frozen interface.
 
-  Not in scope yet (Phase 5+):
-    * SourceHash / CompilerVersion are reserved fields, populated as
-      empty strings for now.  Used for .bpu staleness + schema checks
-      once binary serialisation lands. }
+  Staleness keying (populated, not reserved): SourceFile / SourceHash /
+  CompilerId / SourceModTime travel in META (see uUnitInterfaceIO and
+  docs/bif-format.adoc); uUnitLoader.ValidateIface decides source-hash
+  vs CompilerId match. }
 
 unit uUnitInterface;
 

@@ -18,18 +18,26 @@
   Both end with the same TSymbolTable state for downstream consumers
   (semantic of the main unit, then codegen).
 
-  Scope of this commit (6c-A):
+  Scope (current) — mirrors the interface-section side-effects above,
+  plus the warm-cache parity carriage (none of these is Defined into
+  any scope, so impl entries never leak into foreign units' scopes):
     * Constants — IntVal/StrVal already evaluated, just register.
     * Variables — interface-section global vars (IsGlobal=True).
     * Enumeration types — and their members as skConstant.
     * Set types over enum bases.
     * Type aliases (simple name → existing type).
     * Free routines — skFunction/skProcedure with resolved params/return.
+    * Generic routines — templates registered for instantiation.
+    * Impl routines — synthesised via SynthesiseMethodDecl, flagged
+      IsImplOnly with OwningUnit, into FProcIndex.
+    * Impl vars — into the analyser's FImplVarIndex (nil ResolvedType
+      simply misses at lookup).
+    * Impl consts — detached copies into FImplConstIndex (array/set
+      consts still skipped at lookup, as on the source path).
 
-  Out of scope (deferred to 6c-B/C):
+  Out of scope:
     * Class & record types — vtable, parent, fields, interface impls.
     * Procedural types.
-    * Generics.
     * Inline-body wiring (codegen still walks bodies). }
 
 unit uSemanticImport;
