@@ -37,6 +37,9 @@ Every routine below is implemented in the unit named for it.  The Deviations sec
 |`async.collections`
 |`IBlockingQueue<T>`, `TBlockingQueue<T>`, `TLockFreeBlockingQueue<T>`, `IConcurrentDictionary<K,V>`, `TConcurrentDictionary<K,V>`
 
+|`async.lfdict`
+|`TLockFreeDictionary<K,V>` (implements `IConcurrentDictionary<K,V>` with a lock-free data path)
+
 |`async.sync`
 |`TFiberMutex`, `TFiberEvent`, `TFiberWaitGroup`, `TChannel<T>`, `TTaskGroup`.  These are not part of the frozen declarations above; they are described in the concurrency guide.
 
@@ -343,6 +346,14 @@ type
     destructor Destroy; override;
     { the IConcurrentDictionary<K,V> methods }
   end;
+
+  { Unit async.lfdict: the same contract with a lock-free data path. }
+  TLockFreeDictionary<K, V> = class(IConcurrentDictionary<K, V>)
+  public
+    constructor Create(AValueComparer: IEqualityComparer<V>);
+    destructor Destroy; override;
+    { the IConcurrentDictionary<K,V> methods }
+  end;
 ----
 
 Queue:
@@ -369,6 +380,12 @@ Dictionary:
 * The `['key']` form is the default property: `D['k']` reads through `GetItem` and `D['k'] := v` writes through `SetItem`, on the class and through an `IConcurrentDictionary<K,V>` variable.
 * An absent key and a key whose value is the default are indistinguishable through `GetItem` (a stored default still counts as present); callers that care use `TryGet`.  The result is a copy taken under the dictionary's lock.  `Count` is advisory: entries may be added or removed while it is read.
 * `Snapshot` returns a copy of the contents at one instant; the caller owns it.  Iteration is over that snapshot.
+
+`TLockFreeDictionary<K,V>` (unit `async.lfdict`) implements the same `IConcurrentDictionary<K,V>` contract:
+
+* The data path is lock-free (a Harris-Michael sorted list with immutable value-cells, reclaimed through epochs); no operation ever blocks, waits, or parks, so none is a cancellation point.  Keys are compared with `=` and hashed by `GCHashOf`, exactly as the lock-based side hashes them.
+* Every other member behaves as on `TConcurrentDictionary<K,V>`: the same `AValueComparer` rules for `TryReplace`/`TryRemove`, the same unconditional last-writer-wins `SetItem`, the same `GetItem` default and the same advisory `Count`.
+* `Snapshot` is weakly consistent rather than a point-in-time copy: it is gathered under one epoch pin and entries may come from different instants.  Every entry it shows is still an exact key/value pair (values per key never change except by replacement, and a replacement shows either the old or the new pair), but the set of keys is not necessarily the set at any one instant.  Iteration is over that snapshot.
 
 == Test units
 
