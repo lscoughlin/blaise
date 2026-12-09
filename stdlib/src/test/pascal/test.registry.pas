@@ -92,6 +92,7 @@ uses
   ConcDict.Tests,
   Reclaim.Tests,
   Lfqueue.Tests,
+  Lfblockingqueue.Tests,
   HttpOverload.Tests;
 
 implementation
