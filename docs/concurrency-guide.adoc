@@ -267,7 +267,9 @@ sorted list (sorted by the `Int64` key hash) whose nodes point at immutable
 heap value-cells, reclaimed through epochs (see
 `docs/lock-free-design.adoc`, "Harris-Michael list").  A replace allocates
 a new pre-filled cell and swings the node's cell pointer; a remove marks
-the node (the linearisation point) and unlinks it best-effort.  `TryGet`
+the node (the linearisation point) and unlinks it — inline, else a later
+traversal unlinks it, and the node is retired only once unlinked.
+`TryGet`
 copies the cell contents under one pin; `Snapshot` copies every unmarked
 node's key and cell contents under one pin into a caller-owned
 `TDictionary<K,V>` — weakly consistent (entries may come from different
