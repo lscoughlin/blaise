@@ -667,11 +667,24 @@ begin
     begin
       Rem := Deadline - MonotonicNowNs();
       if Rem <= 0 then
+      begin
+        { The budget is spent, but an item may have landed after the fast
+          path missed: retry the ring before reporting the timeout. }
+        if Self.FRing.TryDequeue(V) then
+        begin
+          AItem := V;
+          _AtomicAddInt64(@Self.FTakeSeq, 1);
+          if _AtomicAddInt64(@Self.FFullWaiters, 0) > 0 then
+            Self.FNotFull.WakeOne();
+          Exit(1);
+        end;
         Exit(0);
+      end;
     end;
     Ticket := _AtomicAddInt64(@Self.FPutSeq, 0);
-    if _AtomicAddInt64(@Self.FClosed, 0) <> 0 then
-      Exit(2);
+    { Ring before closed (as on the fast path above): an enqueue that
+      landed after the fast path missed must drain even when Close has
+      already been called. }
     if Self.FRing.TryDequeue(V) then
     begin
       AItem := V;
@@ -680,19 +693,27 @@ begin
         Self.FNotFull.WakeOne();
       Exit(1);
     end;
+    if _AtomicAddInt64(@Self.FClosed, 0) <> 0 then
+      Exit(2);
     if _AtomicAddInt64(@Self.FPutSeq, 0) <> Ticket then
       Continue;
+    { One more ring retry: an enqueue may have landed after the re-check
+      above while Close landed just after it. }
+    if Self.FRing.TryDequeue(V) then
+    begin
+      AItem := V;
+      _AtomicAddInt64(@Self.FTakeSeq, 1);
+      if _AtomicAddInt64(@Self.FFullWaiters, 0) > 0 then
+        Self.FNotFull.WakeOne();
+      Exit(1);
+    end;
     if _AtomicAddInt64(@Self.FClosed, 0) <> 0 then
       Exit(2);
     W := Self.FNotEmpty.Enqueue();
     _AtomicAddInt64(@Self.FEmptyWaiters, 1);
     try
-      if _AtomicAddInt64(@Self.FClosed, 0) <> 0 then
-      begin
-        if W.Wait(0) = wrWoken then
-          Self.FNotEmpty.WakeOne();
-        Exit(2);
-      end;
+      { Ring before closed under registration too: an item that landed
+        just before Close still drains instead of stranding. }
       if Self.FRing.TryDequeue(V) then
       begin
         if W.Wait(0) = wrWoken then
@@ -703,11 +724,29 @@ begin
           Self.FNotFull.WakeOne();
         Exit(1);
       end;
+      if _AtomicAddInt64(@Self.FClosed, 0) <> 0 then
+      begin
+        if W.Wait(0) = wrWoken then
+          Self.FNotEmpty.WakeOne();
+        Exit(2);
+      end;
       if _AtomicAddInt64(@Self.FPutSeq, 0) <> Ticket then
       begin
         if W.Wait(0) = wrWoken then
           Self.FNotEmpty.WakeOne();
         Continue;
+      end;
+      { One more ring retry before the park: an enqueue may have landed
+        after the re-check above while Close landed just after it. }
+      if Self.FRing.TryDequeue(V) then
+      begin
+        if W.Wait(0) = wrWoken then
+          Self.FNotEmpty.WakeOne();
+        AItem := V;
+        _AtomicAddInt64(@Self.FTakeSeq, 1);
+        if _AtomicAddInt64(@Self.FFullWaiters, 0) > 0 then
+          Self.FNotFull.WakeOne();
+        Exit(1);
       end;
       if _AtomicAddInt64(@Self.FClosed, 0) <> 0 then
       begin
