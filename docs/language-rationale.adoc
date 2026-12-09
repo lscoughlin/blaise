@@ -9416,6 +9416,25 @@ therefore does not need the generic's dependencies in its own `uses` clause,
 and its own declarations cannot replace the ones the generic was written
 against.
 
+A generic body also sees the free routines its own unit declares in the
+`implementation` section. Such a routine stays unit-private — no other unit's
+code can name it — but the generic was written against it, so an
+instantiation from another unit resolves it in the declaring unit's scope,
+ahead of the declaring unit's `uses` chain, the same order the declaring
+unit's own bodies use. Overload resolution prefers the declaring unit's
+routine the same way: a same-named implementation routine of another unit is
+not a candidate and cannot make the call ambiguous. A `private` method of
+the generic class keeps the rule it already had: it is reachable from the
+class's own methods however the class is instantiated.
+
+The instantiated body is emitted into the instantiating program, while the
+implementation routine itself is emitted once, in its own unit's object,
+under its unit-prefixed link name; the instantiator links that object as for
+any other cross-unit call. A consumer that loads the unit only from its
+cached interface (`.bif`) cannot resolve such a call: the interface carries
+no implementation-section declarations. That path needs new `.bif` content
+and is left out here.
+
 A type argument keeps the meaning it has where the instantiation is written.
 In `TBox<TRec>`, `TRec` is the instantiating program's type, even when the
 generic's declaring unit can also see a `TRec`. A type argument is subject to

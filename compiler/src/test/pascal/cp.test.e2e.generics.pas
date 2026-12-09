@@ -2619,10 +2619,21 @@ begin
   if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
   WriteScratchUnit(UA);
   WriteScratchUnit(UB);
+  { Start cold even on a rerun: leftover unit objects from an earlier run
+    would put this compile on the warm path (see below). }
+  DeleteScratchFile('f1impla.o');
+  DeleteScratchFile('f1implb.o');
   Ok := CompileAndRunInScratch(PSrc, Output, RCode);
   AssertTrue('compile+run: ' + Output, Ok);
   AssertEquals('exit code', 0, RCode);
   AssertEquals('impl-routine calls from generic bodies', Expected, Output);
+  { Drop the cached unit objects so the --debug build also compiles the
+    units from source.  A warm build loads the units from their cached
+    .bif, which carries no implementation-section routine declarations,
+    so the generic bodies cannot resolve them there — that path needs a
+    .bif format change (F1 STOP, reported; not implemented here). }
+  DeleteScratchFile('f1impla.o');
+  DeleteScratchFile('f1implb.o');
   Ok := CompileAndRunInScratchDebug(PSrc, Output, RCode);
   AssertTrue('--debug compile+run: ' + Output, Ok);
   AssertEquals('--debug exit code (output: ' + Output + ')', 0, RCode);

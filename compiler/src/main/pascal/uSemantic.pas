@@ -402,6 +402,14 @@ type
     function  IsHiddenUnitQualifier(const AQualifier: string): Boolean;
     { The unit-chain walk LookupViaUsesChain does, over AChain. }
     function  LookupInChain(AChain: TStringList; const AName: string): TSymbol;
+    { An implementation-section free routine of the unit whose generic is
+      being viewed (F1): impl-only routines live in the defining unit's
+      popped implementation scope, so neither the global scope nor the
+      uses chain sees them once another unit instantiates the generic.
+      Found by scanning FProcIndex for the view's declaring unit; the
+      synthesised symbol is pinned to the innermost view frame (freed at
+      LeaveGenericView) so it never leaks into other units' lookups. }
+    function  LookupDefiningUnitImplRoutine(const AName: string): TSymbol;
     { Generic procedural-type instantiation: resolves 'TGetter<Integer>' on
       demand from a TGenericProcDef template.  Pure type metadata — defines a
       TProceduralTypeDesc symbol, emits nothing. }
@@ -5175,7 +5183,63 @@ end;
 
 function TSemanticAnalyser.LookupViaUsesChain(const AName: string): TSymbol;
 begin
+  { Inside a generic view the defining unit's own implementation scope
+    resolves before its uses chain — as it does for that unit's own
+    bodies, where the pushed implementation scope (layer 1) precedes the
+    chain (layer 4).  Outside a view this changes nothing. }
+  if (FGenericViews.Count > 0) and (FTable <> nil) and
+     (FTable.GenericViewUnit <> '') then
+  begin
+    Result := LookupDefiningUnitImplRoutine(AName);
+    if Result <> nil then Exit;
+  end;
   Result := LookupInChain(FCurrentUsesChain, AName);
+end;
+
+function TSemanticAnalyser.LookupDefiningUnitImplRoutine(
+  const AName: string): TSymbol;
+var
+  I, PIdx: Int;
+  MDecl: TMethodDecl;
+  F: TGenericViewFrame;
+  Sym: TSymbol;
+begin
+  Result := nil;
+  if (FGenericViews.Count = 0) or (FTable = nil) then Exit;
+  if FTable.GenericViewUnit = '' then Exit;
+  F := TGenericViewFrame(FGenericViews.Items[FGenericViews.Count - 1]);
+  { A symbol synthesised for this view already. }
+  PIdx := F.Pins.IndexOf(AName);
+  if PIdx >= 0 then
+  begin
+    Result := TSymbol(F.Pins.Objects[PIdx]);
+    Exit;
+  end;
+  for I := 0 to FProcIndex.Count - 1 do
+  begin
+    if not SameText(FProcIndex.Strings[I], AName) then Continue;
+    MDecl := TMethodDecl(FProcIndex.Objects[I]);
+    { Only the view's declaring unit answers here, and only with routines
+      no interface advertises: interface routines of that unit already
+      resolve through the global scope and the uses chain.  Every overload
+      is registered, so the first match stands for the name; argument
+      matching runs later in ResolveStandaloneOverload. }
+    if (MDecl = nil) or not MDecl.IsImplOnly then Continue;
+    if not SameText(MDecl.OwningUnit, FTable.GenericViewUnit) then Continue;
+    Sym := TSymbol.Create(MDecl.Name, skProcedure, nil);
+    if MDecl.ReturnTypeName <> '' then
+    begin
+      Sym.Kind := skFunction;
+      Sym.TypeDesc := MDecl.ResolvedReturnType;
+    end;
+    Sym.Decl := MDecl;
+    Sym.OwningUnit := MDecl.OwningUnit;
+    Sym.IsOverload := MDecl.IsOverload;
+    F.PinSyms.Add(Sym);
+    F.Pins.AddObject(AName, Sym);
+    Result := Sym;
+    Exit;
+  end;
 end;
 
 function TSemanticAnalyser.LookupViaOuterChains(const AName: string): TSymbol;
@@ -20530,10 +20594,18 @@ var
   FixedN:      Int;
   DefaultedN:  Int;
   WinUnit:     string;
+  EffUnit:     string;
 begin
   Result    := nil;
   TotalCnt  := 0;
   WinUnit := AWinUnit;
+  { Inside a generic view an implementation-section routine of the VIEWED
+    unit is visible (F1): the view analyses the declaring unit's bodies,
+    so its unit is the "current" one for the privacy check below. }
+  EffUnit := FCurrentUnitName;
+  if (FGenericViews.Count > 0) and (FTable <> nil) and
+     (FTable.GenericViewUnit <> '') then
+    EffUnit := FTable.GenericViewUnit;
   ArityMatch := TObjectList.Create(False);
   try
     Grp := AGrp;
@@ -20549,8 +20621,8 @@ begin
           ambiguity.  Routines exported from an interface (IsImplOnly=False)
           remain globally visible as before. }
         if Cand.IsImplOnly and (Cand.OwningUnit <> '') and
-           (FCurrentUnitName <> '') and
-           not SameText(Cand.OwningUnit, FCurrentUnitName) then
+           (EffUnit <> '') and
+           not SameText(Cand.OwningUnit, EffUnit) then
           Continue;
         if (WinUnit <> '') and not SameText(Cand.OwningUnit, WinUnit) then
           Continue;
