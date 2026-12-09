@@ -219,10 +219,11 @@ and reclamation rule again next to the code.
 Unbounded non-blocking MPMC queue; nodes reclaimed through epochs.
 
 * Node: `record Next: Pointer; Value: T; end`, allocated with the record
-  allocation routine the stdlib uses (G3 verifies first which one;
-  `_BlaiseGetMem`/`_BlaiseFreeMem` per `docs/concurrent-allocator-design.adoc`
-  is the starting point — confirm before relying on it). Queue holds `FHead`
-  and `FTail` (pointer words) and starts with a dummy node.
+  allocation routine the stdlib uses (verify-first, CONFIRMED:
+  `async.ring` and `async.deque` both use plain `GetMem`/`FreeMem`, so the
+  queue does too; `_BlaiseGetMem`/`_BlaiseFreeMem` are the RTL-internal
+  entry points, not stdlib calls). Queue holds `FHead` and `FTail`
+  (pointer words) and starts with a dummy node.
 * `Enqueue(AValue)`: allocate node, store value, pin; loop: read tail, read
   `tail.Next` (add-zero reads); if tail moved, retry; if `Next` is nil, CAS
   `tail.Next` nil→node, then best-effort swing `FTail` to node; else help by
@@ -241,6 +242,43 @@ Unbounded non-blocking MPMC queue; nodes reclaimed through epochs.
   nodes carry no owner and are left to the epoch scheme (`EpochCollect` may be
   called). Memory test: `EpochPendingCount` returns to a small bound after a
   large run plus explicit collects.
+
+As implemented (`stdlib/src/main/pascal/async.lfqueue.pas`, card G3 — this
+list is normative for the code; the bullets above stay the design record):
+
+* Allocation is `GetMem`/`FreeMem`, and every node is `ZeroMem`'d
+  immediately after `GetMem` (same reason `async.ring` zeroes its slot
+  buffer: `GetMem` does not zero memory, so a node holding a managed `T`
+  would otherwise start with a wild `Value` whose first assignment releases
+  a garbage reference — found as an intermittent `EXC_BAD_ACCESS` in
+  `_AtomicSubInt32` from the queue constructor, fixed by the zeroing).
+* Word access: `FHead`, `FTail` and every node `Next` are read with the
+  add-zero idiom and changed only through `_AtomicCASPtr`. A generic
+  routine cannot be named as a procedural value (verified: `F := @Free<T>`
+  and `F := Free<T>` both fail to parse), so the retire free proc is the
+  non-generic `FreeLFQNode` (plain `FreeMem`): sound because a retired node
+  is always a dummy whose `Value` was cleared when it became head (the
+  initial dummy starts cleared), hence holds no live managed reference —
+  the unit header records this invariant next to the code.
+* The dequeue copy-then-CAS ordering is as designed: `Tmp := Next^.Value`
+  under the pin, `AValue := Tmp` only after the winning `FHead` CAS, then
+  `Next^.Value := Empty` to clear the new dummy, then
+  `EpochRetire(head)`. A `False` return leaves the `out` value untouched.
+* `IsEmpty` pins, loads head and `head.Next` (add-zero), and reports
+  `Next = nil`; advisory, as designed.
+* Tests (`STDT/lfqueue.tests.pas`, registered in `test.registry.pas` like
+  its siblings): FIFO order single-threaded; empty returns `False` and
+  leaves the `out` value untouched; `IsEmpty` ends of the contract while
+  quiescent; `string` round-trip of heap-built strings; an interface
+  live-count proving drained and freed queues release every reference (no
+  `*leak*` harness exists in `STDT`, so the live count is the leak check,
+  as in G2); 4 producers + 4 consumers on OS threads and on a `TFiberPool`
+  with unique-set and per-producer-order checks; a single-threaded
+  two-million-operation run asserting the peak retired-but-unfreed count
+  stays below 8192 and drains to zero. Dequeue racing with destruction is
+  not tested (contract). Every wait is deadline-bounded. No valgrind or
+  ASan-like leak harness exists for the stdlib suite (only instruction
+  counts in `tools/performance/run-benchmarks.sh`), so none is run.
 
 == Harris-Michael list (dictionary chains, G5)
 
