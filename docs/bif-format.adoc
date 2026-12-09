@@ -11,7 +11,11 @@
 A `.bif` ("Blaise Interface File") is the serialised form of a unit's
 **interface section** — every type, const, var, routine, generic body,
 and inlinable body that the compiler needs in order to consume the unit
-*without re-parsing the source*.
+*without re-parsing the source* — plus the **implementation-section**
+free routines, `var`s, and `const`s a generic body instantiated from
+another unit may name (`IMPLROUT` / `IMPLVAR` / `IMPLCONST`, v42; see
+<<impl-sections>>). Foreign code still cannot see those entries: they
+resolve only for generic views of the defining unit.
 
 It is the Blaise equivalent of FPC's `.ppu` or C/C++'s precompiled
 header: a stable wire format the compiler can read at unit-resolve time
@@ -80,6 +84,15 @@ END
 ROUT <count>
   <routine-line> × count
 END
+IMPLROUT <count>
+  <impl-routine-line> × count
+END
+IMPLVAR <count>
+  <impl-var-line> × count
+END
+IMPLCONST <count>
+  <impl-const-line> × count
+END
 GENROUT <count>
   <generic-routine-line> × count
 END
@@ -88,10 +101,11 @@ INLINE <count>
 END
 ----
 
-Section order is fixed in the writer (`WriteUnitInterface` at
-`uUnitInterfaceIO.pas:895`). The reader uses `ReadTag` to dispatch and
-will accept sections in any order, but does not skip unknown tags —
-they raise `EIfaceFormatError`.
+Section order is fixed in the writer (`WriteUnitInterface` in
+`uUnitInterfaceIO.pas`: META, TYPE, CONST, VAR, ROUT, IMPLROUT,
+IMPLVAR, IMPLCONST, GENROUT, INLINE). The reader uses `ReadTag` to
+dispatch and will accept sections in any order, but does not skip
+unknown tags — they raise `EIfaceFormatError`.
 
 === Magic + Version
 
@@ -329,6 +343,94 @@ Param flags (`EncodeParamFlags`):
 * bit 1 = `IsConstParam`
 * bit 2 = `IsOpenArray`
 
+[#impl-sections]
+== Sections: IMPLROUT, IMPLVAR, IMPLCONST
+
+Added in v42. These carry the defining unit's implementation-section
+declarations that a generic body instantiated from another unit may
+name, so a consumer that loads the unit only from its cached interface
+resolves them exactly as from source. Membership in these lists — not a
+flag on the entry — is the impl marker: the interface `Define` paths
+walk only `Consts` / `Vars` / `Routines`, so an impl entry can never
+leak into a foreign unit's scope, and `HasSymbol` (public visibility)
+ignores them too.
+
+Harvest rules (`uSemanticExport.pas`): only entries a generic view
+could name are recorded. Skipped are the compiler's synthetic
+`ImplBlock` residents — lifted `'__closure_N'` thunks, `'__attr_'`
+thunks, `'__unitinit_'` / `'__unitfinal_'` section thunks and any
+`'__'`-prefixed name (never exported through the `.bif`), class/record
+method implementations (their interface signatures already travel in
+the TYPE block), hidden var slots (`'_tcN_'` try/except temps,
+`'__anonv_'` closure slots, or any entry with no type spelling), and
+matched forwards (only `IsImplOnly` decls need carriage — a forward's
+signature already travels in ROUT/GENROUT). Generic free routines
+declared only in the implementation section are skipped here and travel
+instead as GENROUT templates (see below), like interface-declared
+generic routines do.
+
+Import side (`uSemanticImport.pas`): each list is synthesised back
+into the same per-unit index shapes the source path fills —
+`FProcIndex` (routines, via the interface path's
+`SynthesiseMethodDecl`, flagged `IsImplOnly` with `OwningUnit`), the
+analyser's `FImplVarIndex` / `FImplConstIndex` (vars / consts). None is
+`Define`d into any scope, so encapsulation holds on the warm path
+exactly as on the cold one.
+
+=== IMPLROUT
+
+----
+IMPLROUT <count>\n
+<name lpstr><is-function lpstr><return-type qualref>
+  <param-count lpstr>
+  (<param-name><param-type><param-flags><default-value expr>) × param-count
+  <calling-conv lpstr><resolved-emit-name lpstr>
+  <is-external bool><external-name lpstr><is-varargs bool>
+  (× count)
+END\n
+----
+
+Same per-entry payload as ROUT, under its own tag: the link name
+round-trips in `<resolved-emit-name>` (or falls back to `Unit_Name`),
+and overload / external / varargs flags carry. The reader
+(`ReadImplRoutines`) consumes the fields in exactly this order and
+raises `EIfaceFormatError` on a missing `END`.
+
+=== IMPLVAR
+
+----
+IMPLVAR <count>\n
+<name lpstr><type qualref><is-threadvar><is-typed-const><is-native-tls>
+  (× count)
+END\n
+----
+
+Same shape as VAR. No link name is stored: the consumer re-derives the
+owner-prefixed link name with `ContestedVarEmitName` at lookup time
+(`LookupDefiningUnitImplVar`), the same treatment a same-named variable
+of two units gets. A var whose type the importer cannot resolve (e.g. a
+type private to the defining unit's implementation section) carries a
+nil `ResolvedType` and simply misses in that lookup, which skips nil
+entries.
+
+=== IMPLCONST
+
+----
+IMPLCONST <count>\n
+<name lpstr><type qualref><int-value Int64><str-value lpstr><flags>
+  [<is-array-const bool><resolved-array-type lpstr>
+   <resolved-emit-name lpstr><elements stringlist>]
+  (× count)
+END\n
+----
+
+Same shape as CONST, plus the array-const tail
+(`EncodeArrayConstTail`) when present. The consumer takes a detached
+copy and registers it in `FImplConstIndex`. Array and set consts are
+storage-backed (their data blob lives in the defining unit's object),
+so `LookupDefiningUnitImplConst` still skips them exactly as the source
+path does — carrying the bytes does not make them resolvable.
+
 == Section: GENROUT
 
 ----
@@ -344,6 +446,13 @@ to clone-substitute the body locally. `<block>` is a serialised
 
 Generic *type* bodies (e.g. `TList<T>`) are skipped here — they ride
 along inside their owning class's `generic-class` TYPE record.
+
+A generic *free* routine declared only in the implementation section
+travels here too (`ExportImplGenericRoutines`, v42): the source path
+registers it in the global bare-name template index, so the cached path
+needs the same template. An interface-paired generic is skipped — the
+interface declaration already emitted it, and a second entry would
+collide on import.
 
 == Section: INLINE
 
@@ -535,6 +644,28 @@ gates compatibility on three checks, in order:
 * Cosmetic changes to non-content (whitespace between sections is
   consumed and ignored).
 
+**Format history** (the `IFACE_VERSION` declaration in
+`uUnitInterfaceIO.pas` is the authority and carries the per-version
+changelog; this list only orients the reader):
+
+* v42 — new `IMPLROUT` / `IMPLVAR` / `IMPLCONST` sections carrying a
+  unit's implementation-section free routines, vars, and consts, plus
+  impl-only generic free routines as `GENROUT` templates, so a generic
+  body instantiated from a cached interface resolves them exactly as
+  from source.
+* v41 — a VAR entry carries `IsNativeTLS` after `IsTypedConst`, so a
+  `[NativeTLS]` threadvar keeps the flag through a cached interface.
+
+**Trust rule** (unchanged by v42 — this lane adds no new invalidation
+logic). Cache entries are used only when the unit source is skipped;
+the existing staleness keying decides (`uUnitLoader.ValidateIface`):
+source on the search path → the FNV-1a hash (covering the source bytes
+and every `{$EMBED}` asset) must match, else the unit recompiles from
+source; source unavailable → the embedded `CompilerId` must match this
+compiler's, else the build fails. A `.bif` whose version differs from
+`IFACE_VERSION` is rejected loudly (`EIfaceFormatError`) on either
+path — never silently.
+
 == Failure Modes & Diagnostics
 
 `EIfaceFormatError` is the single error type. It's raised by
@@ -570,9 +701,9 @@ is 'blaise-0.9.0-dev+6c-N'); source unavailable to rebuild
 
 `ReadUnitInterface(WriteUnitInterface(I))` is structurally equal to
 `I` for every field the format encodes. **Fields the format does not
-encode** (mostly implementation-section state — initialisation blocks,
-private types, finalization order) are not part of the iface contract
-and are not carried.
+encode** (initialisation blocks, private types, finalization order, and
+the implementation-section declarations no generic view can name) are
+not part of the iface contract and are not carried.
 
 The "fields encoded" list is exactly:
 
@@ -580,8 +711,10 @@ The "fields encoded" list is exactly:
 * `Consts`, `Vars`
 * `Types` where `TypeEntryKind <> ''` (i.e. except untaggable kinds)
 * `Routines` (free routine signatures)
+* `ImplRoutines`, `ImplVars`, `ImplConsts` (v42: implementation-section
+  declarations a generic view may name; see <<impl-sections>>)
 * `GenericBodies` where `not G.IsType` (generic free routines with
-  bodies)
+  bodies — including impl-only ones since v42)
 * `InlineBodies` (inline-eligible routine bodies)
 * META: `SourceFile`, `SourceHash`, `CompilerId`, `SourceModTime`
 

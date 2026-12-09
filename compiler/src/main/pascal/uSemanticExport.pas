@@ -18,17 +18,24 @@
   returned TUnitInterface is self-contained.  See uUnitInterface
   unit header for the full discipline.
 
-  Phase 2 scope (current): structural carry-over.
+  Scope (current): structural carry-over.
     - Name / SourceFile / UsedUnits
     - Interface-section type declarations  → TTypeEntry (Def cloned)
     - Interface-section const declarations → TConstEntry
     - Interface-section free routines      → TRoutineSig
-
-  Phase 3+ scope (not yet):
-    - InstanceSize / VTableLayout / class-method export
+    - Implementation-section free routines → ImplRoutines (IsImplOnly
+      only; synthetics, method impls and generic routines skipped)
+    - Implementation-section vars          → ImplVars (typed, unhidden
+      names only)
+    - Implementation-section consts        → ImplConsts
+    - Impl-only generic free routines      → GenericBodies templates
+      (interface-paired ones already travelled with the interface)
     - Inline-body extraction (impl-side body paired with intf sig)
-    - Generic-body extraction
+    - Generic-body extraction (incl. impl-only generic routines)
     - Cross-unit type-ref resolution against ADeps
+
+  Scope (not yet):
+    - InstanceSize / VTableLayout / class-method export
     - Forward-declared class impl-side completion }
 
 unit uSemanticExport;

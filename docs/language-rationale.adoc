@@ -9457,9 +9457,21 @@ The instantiated body is emitted into the instantiating program, while the
 implementation routine or variable itself is emitted once, in its own unit's
 object, under its unit-prefixed link name; the instantiator links that
 object as for any other cross-unit call. A consumer that loads the unit
-only from its cached interface (`.bif`) cannot resolve such a reference:
-the interface carries no implementation-section declarations. That path
-needs new `.bif` content and is left out here.
+only from its cached interface (`.bif`, v42) resolves such a reference
+exactly as from source: the interface carries the implementation-section
+free routines (`IMPLROUT`), `var`s (`IMPLVAR`), and `const`s
+(`IMPLCONST`) a generic view may name, in the same lookup order the
+source path uses — declaring unit ahead of its `uses` chain, same-named
+declarations of other units never candidates. Warm-cache proof, one per
+statement: `TestGenericImplRoutine_RoundTrip_WithoutSource`,
+`TestGenericImplVar_RoundTrip_WithoutSource`, and
+`TestGenericImplConst_RoundTrip_WithoutSource` (all in
+`TSepCompileTests`, each asserting cold output byte-identical to warm
+output). Direct access from another unit stays rejected on the warm path
+too — bare and unit-qualified implementation names do not resolve abroad
+(`TestGenericImplForeignAccess_RejectedWarm`). Array and set constants
+remain the exception: they are storage-backed, so they still do not
+resolve under a generic view, from source or from cache alike.
 
 A type argument keeps the meaning it has where the instantiation is written.
 In `TBox<TRec>`, `TRec` is the instantiating program's type, even when the
