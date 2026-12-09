@@ -1715,6 +1715,91 @@ begin
   end;
 end;
 
+{ ----- Implementation-section registration (B1) -------------------
+
+  A cached unit's impl-section entries are synthesised back into the same
+  per-unit index shapes the source path fills, so the F1/F1b/F1c generic-view
+  lookups (LookupDefiningUnitImplRoutine/Var/Const) find cache-loaded entries
+  exactly as source-loaded ones.  Critically, NONE of these Define into the
+  global (or any unit) scope: RegisterRoutines / RegisterVars /
+  RegisterConsts above walk only AIface.Routines / Vars / Consts, and the
+  lists below are separate fields, so impl entries never leak into foreign
+  units' scopes — encapsulation holds on the warm path exactly as on the
+  cold one. }
+
+procedure RegisterImplRoutines(AIface: TUnitInterface; ATable: TSymbolTable;
+                               ASemantic: TSemanticAnalyser);
+var
+  I: Int;
+  Sig: TRoutineSig;
+  MDecl: TMethodDecl;
+begin
+  if ASemantic = nil then Exit;
+  for I := 0 to AIface.ImplRoutines.Count - 1 do
+  begin
+    Sig := TRoutineSig(AIface.ImplRoutines.Items[I]);
+    { Reuse the interface path's synthesis: ResolvedEmitName round-trips the
+      link name (or falls back to Unit_Name), overload/external/varargs
+      flags carry.  IsImplOnly + OwningUnit admit exactly the defining
+      unit's generic views (and exclude every other caller via the
+      overload filter), mirroring the source path. }
+    MDecl := SynthesiseMethodDecl(Sig, AIface.Name, ATable, ASemantic);
+    MDecl.IsImplOnly := True;
+    ATable.OwnImportedDecl(MDecl);
+    ASemantic.RegisterImportedRoutine(Sig.Name, MDecl);
+  end;
+end;
+
+procedure RegisterImplVars(AIface: TUnitInterface; ATable: TSymbolTable;
+                           ASemantic: TSemanticAnalyser);
+var
+  I: Int;
+  Entry: TVarEntry;
+  VDecl: TVarDecl;
+begin
+  if ASemantic = nil then Exit;
+  for I := 0 to AIface.ImplVars.Count - 1 do
+  begin
+    Entry := TVarEntry(AIface.ImplVars.Items[I]);
+    VDecl := TVarDecl.Create();
+    VDecl.Names.Add(Entry.Name);
+    VDecl.TypeName := Entry.TypeRef.TypeName;
+    { Nil-tolerant, unlike RegisterVars: an impl var whose type the
+      importer cannot resolve (e.g. a type private to the defining
+      unit's implementation section) simply misses in
+      LookupDefiningUnitImplVar, which skips nil ResolvedType entries. }
+    VDecl.ResolvedType := ResolveImportTypeName(Entry.TypeRef.TypeName,
+      ATable, ASemantic);
+    VDecl.IsGlobal    := True;
+    VDecl.IsThreadVar := Entry.IsThreadVar;
+    VDecl.IsTypedConst := Entry.IsTypedConst;
+    VDecl.IsNativeTLS := Entry.IsNativeTLS;
+    ATable.OwnImportedDecl(VDecl);
+    ASemantic.RegisterImportedImplVar(AIface.Name, Entry.Name, VDecl);
+  end;
+end;
+
+procedure RegisterImplConsts(AIface: TUnitInterface; ATable: TSymbolTable;
+                             ASemantic: TSemanticAnalyser);
+var
+  I: Int;
+  Entry: TConstEntry;
+  CD: TConstDecl;
+begin
+  if ASemantic = nil then Exit;
+  for I := 0 to AIface.ImplConsts.Count - 1 do
+  begin
+    Entry := TConstEntry(AIface.ImplConsts.Items[I]);
+    { A full detached copy: the lookup reads Name/TypeName/IntVal/StrVal
+      and the literal-kind flags, and must see the same IsArrayConst /
+      IsSet skip behaviour as the source path.  Owned by the table (the
+      iface's own entry stays owned by the loader cache). }
+    CD := CloneConstDecl(Entry.Decl);
+    ATable.OwnImportedDecl(CD);
+    ASemantic.RegisterImportedImplConst(AIface.Name, CD.Name, CD);
+  end;
+end;
+
 { ----- Top-level ------------------------------------------------ }
 
 { The visibility a cached unit recorded for generic method AMethod of type
@@ -1791,6 +1876,9 @@ begin
     RegisterConsts (AIface, ATable, ASemantic);
     RegisterVars   (AIface, ATable, ASemantic);
     RegisterRoutines(AIface, ATable, ASemantic);
+    RegisterImplRoutines(AIface, ATable, ASemantic);
+    RegisterImplVars    (AIface, ATable, ASemantic);
+    RegisterImplConsts  (AIface, ATable, ASemantic);
     RegisterGenericRoutines(AIface, ATable, ASemantic);
   finally
     ATable.DefineOwningUnit := Saved;
