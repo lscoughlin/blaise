@@ -438,7 +438,7 @@ begin
   AssertTrue('the failing submission fails its own promise', Raised);
   AssertTrue('the message carries the original text',
     Pos('boom', Msg) > 0);
-  AssertFalse('the sibling is still running, not cancelled', PSib.GetDone());
+  AssertFalse('the sibling is still running, not cancelled', PSib.Done);
   _AtomicAddInt32(@GFlag, 1);
   AssertEquals('the sibling finished normally', 9, GetI32(PSib));
   FLater := function: Int32
@@ -699,7 +699,7 @@ begin
   P := Submit<Int32>(Pool, Func);          { queued behind the blocker }
   AssertFalse('the queue is full', Pool.TrySubmit(Work));
   P.Cancel();
-  AssertTrue('cancelling a queued submission ends its promise', P.GetDone());
+  AssertTrue('cancelling a queued submission ends its promise', P.Done);
   Raised := False;
   try
     V := GetI32(P);
@@ -1244,7 +1244,7 @@ begin
   P := Submit<Int32>(Pool, Func);          { queued behind the blocker }
   AssertFalse('the queue is full', Pool.TrySubmit(Work));
   P.Cancel();
-  AssertTrue('cancelling a queued submission ends its promise', P.GetDone());
+  AssertTrue('cancelling a queued submission ends its promise', P.Done);
   Raised := False;
   try
     V := GetI32(P);
