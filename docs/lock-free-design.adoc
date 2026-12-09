@@ -126,6 +126,36 @@ the code must match.
 * Process shutdown (`finalization`): free everything still retired (no thread
   can be pinned then).
 
+As implemented (`STD/async.reclaim.pas`, card G1 — this list is normative for
+the code; the bullets above stay the design record):
+
+* Word access: the global epoch, every participant `Epoch`, the participant
+  stack head and the orphan stack head are 64-bit words read with the
+  add-zero idiom and mutated only through `_AtomicCASPtr` / `_AtomicXchgPtr` /
+  `_AtomicAddInt64`. No plain read or write ever touches a shared word.
+* Sentinel: `UNPINNED_EPOCH = -1`; epochs start at 0 and only grow.
+* Collect cadence: every 64th retire on a thread calls `EpochCollect`
+  (`RETIRE_COLLECT_MASK = 63`).
+* Advance: one best-effort step — scan (every pinned record must hold the
+  loaded epoch), then a single `CAS(Cur -> Cur + 1)`. Whether the CAS succeeds
+  or another thread advanced first, the collector reloads `R` and frees its
+  own nodes plus adopted orphans tagged at or below `R - 2` (nothing freed
+  while `R < 2`). A node retired in `E` is therefore freed only after the
+  epoch has moved at least twice past `E`.
+* Participant record: `[NativeTLS] GTLParticipant: PParticipant` (one lazy
+  `GetMem` per OS thread, never freed); global stack is a Treiber push, never
+  unlinked. The steady-state pin path is TLS read, add-zero read, store,
+  barrier-atomic — no allocation, no mutex, no park.
+* Thread exit: `_BlaiseThreadAtExit` from runtime.mem (declared locally with
+  `external name`; the binding async.thread and runtime.fibretable already
+  use, so no RTL change). The hook runs on the exiting thread, marks its
+  record unpinned unconditionally, and Treiber-pushes the whole retire chain
+  onto the orphan stack with tags preserved; the next collector adopts it via
+  `XCHG(nil)`. If registration fails, the record stays linked and its
+  leftovers are freed at process exit. The main thread has no exit hook (see
+  the async.thread header note kept above); its retired nodes are freed by
+  unit finalization with everything else.
+
 Safety argument (what G6 re-checks per operation): a retired node is freed
 only after every participant that could have observed it has unpinned at least
 once since its retire epoch — i.e. after two epoch advances past its tag with

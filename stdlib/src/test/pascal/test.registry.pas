@@ -89,6 +89,7 @@ uses
   DefaultPool.Tests,
   BlockingQueue.Tests,
   ConcDict.Tests,
+  Reclaim.Tests,
   HttpOverload.Tests;
 
 implementation
