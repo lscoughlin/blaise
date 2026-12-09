@@ -35,7 +35,7 @@ Every routine below is implemented in the unit named for it.  The Deviations sec
 |`IExecutor`, `ISubmission`, `Submit<T>`, `TThreadPool`, `TFiberPool`
 
 |`async.collections`
-|`IBlockingQueue<T>`, `TBlockingQueue<T>`, `IConcurrentDictionary<K,V>`, `TConcurrentDictionary<K,V>`
+|`IBlockingQueue<T>`, `TBlockingQueue<T>`, `TLockFreeBlockingQueue<T>`, `IConcurrentDictionary<K,V>`, `TConcurrentDictionary<K,V>`
 
 |`async.sync`
 |`TFiberMutex`, `TFiberEvent`, `TFiberWaitGroup`, `TChannel<T>`, `TTaskGroup`.  These are not part of the frozen declarations above; they are described in the concurrency guide.
@@ -316,6 +316,13 @@ type
     { the IBlockingQueue<T> methods }
   end;
 
+  TLockFreeBlockingQueue<T> = class(IBlockingQueue<T>)
+  public
+    constructor Create(ACapacity: Int32);
+    destructor Destroy; override;
+    { the IBlockingQueue<T> methods }
+  end;
+
   IConcurrentDictionary<K, V> = interface
     function PutIfAbsent(const AKey: K; const AValue: V): Boolean;
     function TryReplace(const AKey: K; const AExpected: V;
@@ -345,6 +352,13 @@ Queue:
 * `Take` waits for an item; `TakeWithin` returns False on timeout or when the queue is closed and drained; `TryTake` returns False when empty.
 * `Close` ends admission and wakes every waiter; consumers drain what remains.  `Put` and `PutWithin` on a closed queue raise `EQueueClosed`; `Take` on a queue that is closed and drained raises `EQueueClosed`.
 * `Put`, `Take` and their timed forms are cancellation points; a cancelled waiter is removed from the wait.
+
+`TLockFreeBlockingQueue<T>` implements the same `IBlockingQueue<T>` contract:
+
+* `ACapacity` is greater than zero and is the bound, except that the effective bound is rounded up to a power of two (minimum 2, the ring's `RingMinCapacity`): a capacity of 1 behaves as 2.
+* The data path is lock-free; a full or empty queue still parks the caller through the caller-aware wait queue (a fibre parks and frees its worker, an OS-thread context blocks it, a bound fibre resumes on its bound thread), and `Close` wakes every waiter.
+* `Count` is advisory: the ring's clamped enqueue/dequeue position difference, exact when quiescent and possibly stale under concurrency.
+* Every other member behaves as on `TBlockingQueue<T>`: `Put`/`PutWithin` on a closed queue raise `EQueueClosed`; a closed queue drains before `Take` raises `EQueueClosed` and `TakeWithin` returns `False`; the waits are cancellation points with the same wakeup hand-on.
 
 Dictionary:
 

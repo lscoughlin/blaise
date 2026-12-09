@@ -37,6 +37,53 @@
   barging caller has already used is harmless.  A cancelled waiter leaves its
   queue; a wakeup it had consumed is passed on.
 
+  TLockFreeBlockingQueue<T> implements the same IBlockingQueue<T> contract
+  with a lock-free data path: the items live in a TMpmcRing<T> (async.ring),
+  so no mutex is ever taken on the fast path.  Parking still goes through
+  two TWaitQueues (not-empty, not-full) with an eventcount protocol: a
+  waiter takes a ticket (reads the counterpart's sequence counter), re-checks
+  TryEnqueue/TryDequeue, and registers-and-parks only while the ticket is
+  still current; the counterpart bumps its counter after every successful
+  ring operation and wakes one waiter of the helped side (a waiter-count
+  check first skips the wake call when nobody is registered, so the common
+  case does no wake call at all).  A waiter whose ticket is already stale
+  never parks, and a waiter that registers re-checks once more and aborts
+  the wait (W.Wait(0) unregisters without parking) when the state moved, so
+  no wakeup is lost without a mutex on the fast path.  The TWaitQueue itself
+  takes a pthread mutex around its waiter list; that mutex is held only for
+  O(1) list operations, never across a park.  Close sets an atomic closed
+  flag, bumps both counters, then wakes every waiter on both queues; as in
+  TBlockingQueue, a closed queue drains its remaining items before Take
+  reports EQueueClosed, and a cancelled waiter passes a consumed wakeup on.
+  The effective bound is the ring capacity: the constructor argument rounds
+  up to a power of two (minimum RingMinCapacity), exactly as TMpmcRing
+  documents.
+
+  LINEARISATION POINTS (TLockFreeBlockingQueue<T>).  A successful Put
+  (TryEnqueue winning inside Offer) linearises at the ring's winning
+  FEnqPos CAS; a successful Take linearises at the ring's winning FDeqPos
+  CAS — the wait-queue traffic around them performs no linearising step.
+  A False TryPut/TryTake linearises at the ring sequence load that observed
+  full/empty.  Close linearises at the atomic closed-flag store; items
+  enqueued before it stay visible and drain first, exactly as in
+  TBlockingQueue.
+
+  ORDERING.  Only runtime.atomic routines are used (lane decision: no inline
+  asm); every shared word (FClosed, FPutSeq, FTakeSeq, the waiter counts)
+  is read with the add-zero idiom and changed only through full-barrier
+  atomics, strictly stronger than the acquire/release the protocol needs.
+  The value handoff itself is ordered by the ring's sequence protocol, so an
+  ARC retain/release on a managed T is ordered by the sequence numbers, as
+  TMpmcRing documents.
+
+  RECLAMATION RULE.  There is none to run beyond the ring's own: no node is
+  ever allocated or retired on this class's path (the buffer is fixed, slots
+  are reused in place), so no epoch pin exists here and parking while
+  registered is safe.  The destructor is single-threaded by contract: no
+  concurrent Put/Take while it runs; it frees the wait queues and the ring,
+  which releases the remaining managed values.  Using the queue after Free
+  is a caller bug and is not detected.
+
   Visibility: a taker sees a producer's writes made before Put, because the
   producer releases the TMutex after enqueueing and the taker acquires it
   before dequeueing.
@@ -58,7 +105,7 @@ interface
 
 uses
   SysUtils, async.errors, generics.collections, generics.defaults,
-  async.mutex, async.wait;
+  async.mutex, async.wait, async.ring;
 
 type
   IBlockingQueue<T> = interface
@@ -100,6 +147,48 @@ type
     function Poll(out AItem: T; ATimeoutMs: Int64): Int;
   public
     { ACapacity > 0 is the bound; zero or less raises EConcurrencyError. }
+    constructor Create(ACapacity: Int32);
+    destructor Destroy; override;
+    procedure Put(const AItem: T);
+    function PutWithin(const AItem: T; ATimeoutMs: Int32): Boolean;
+    function TryPut(const AItem: T): Boolean;
+    function Take: T;
+    function TakeWithin(ATimeoutMs: Int32; out AItem: T): Boolean;
+    function TryTake(out AItem: T): Boolean;
+    procedure Close;
+    function GetClosed: Boolean;
+    function GetCount: Int32;
+    property Closed: Boolean read GetClosed;
+    property Count: Int32 read GetCount;
+  end;
+
+  { The IBlockingQueue<T> contract with a lock-free data path.  See the unit
+    header above for the eventcount protocol, the linearisation points, the
+    ordering argument and the reclamation rule.  The constructor argument is
+    the bound as in TBlockingQueue<T>, except that the effective bound is
+    rounded up to a power of two (minimum RingMinCapacity): a capacity of 1
+    behaves as 2.  Count is advisory (the ring's clamped EnqPos - DeqPos):
+    exact when quiescent, stale the moment it returns under concurrency. }
+  TLockFreeBlockingQueue<T> = class(IBlockingQueue<T>)
+  private
+    FRing: TMpmcRing<T>;   { the items; shared words touched only by atomics }
+    FClosed: Int64;        { atomic flag: 0 open, 1 closed }
+    FNotEmpty: TWaitQueue;  { takers parked for an item }
+    FNotFull: TWaitQueue;   { putters parked for room }
+    FPutSeq: Int64;        { eventcount: bumped after every successful enqueue }
+    FTakeSeq: Int64;       { eventcount: bumped after every successful dequeue }
+    FEmptyWaiters: Int64;  { registered takers (atomic; skips the wake call) }
+    FFullWaiters: Int64;   { registered putters (atomic; skips the wake call) }
+  protected
+    { Add AItem, waiting up to ATimeoutMs (-1: no limit, 0: poll).  Returns
+      1 added, 0 no room in time, 2 closed. }
+    function Offer(const AItem: T; ATimeoutMs: Int64): Int;
+    { Remove an item into AItem, waiting up to ATimeoutMs (as Offer).
+      Returns 1 taken, 0 nothing in time, 2 closed and drained. }
+    function Poll(out AItem: T; ATimeoutMs: Int64): Int;
+  public
+    { ACapacity > 0 is the bound (rounded up to a power of two, minimum 2);
+      zero or less raises EConcurrencyError. }
     constructor Create(ACapacity: Int32);
     destructor Destroy; override;
     procedure Put(const AItem: T);
@@ -171,7 +260,7 @@ type
 implementation
 
 uses
-  async.fibers;
+  async.fibers, runtime.atomic;
 
 constructor TBlockingQueue<T>.Create(ACapacity: Int32);
 begin
@@ -408,6 +497,319 @@ begin
   finally
     Self.FLock.Unlock();
   end;
+end;
+
+{ TLockFreeBlockingQueue<T>: the data path is the ring (never a lock); the
+  two wait queues only park.  Offer parks on FNotFull with tickets from
+  FTakeSeq; Poll parks on FNotEmpty with tickets from FPutSeq. }
+
+constructor TLockFreeBlockingQueue<T>.Create(ACapacity: Int32);
+begin
+  if ACapacity <= 0 then
+    raise EConcurrencyError.Create(
+      'TLockFreeBlockingQueue.Create: the capacity must be greater than zero');
+  inherited Create();
+  Self.FRing := TMpmcRing<T>.Create(Int64(ACapacity));
+  Self.FClosed := 0;
+  Self.FPutSeq := 0;
+  Self.FTakeSeq := 0;
+  Self.FEmptyWaiters := 0;
+  Self.FFullWaiters := 0;
+  Self.FNotEmpty := TWaitQueue.Create();
+  Self.FNotFull := TWaitQueue.Create();
+end;
+
+destructor TLockFreeBlockingQueue<T>.Destroy;
+begin
+  Self.FNotFull.Free();
+  Self.FNotEmpty.Free();
+  Self.FRing.Free();
+  inherited Destroy();
+end;
+
+{ The loop: try the ring; when it is full, take a ticket and re-check, and
+  register-and-park only while the ticket is still current.  A dequeue that
+  lands at any point before the park bumps FTakeSeq, so the re-checks after
+  registration catch it and abort the wait instead of losing the wakeup. }
+function TLockFreeBlockingQueue<T>.Offer(const AItem: T;
+  ATimeoutMs: Int64): Int;
+var
+  W: TWaiter;
+  Deadline, Rem: Int64;
+  Ticket: Int64;
+begin
+  Result := 0;
+  Deadline := 0;
+  if ATimeoutMs > 0 then
+    Deadline := MonotonicNowNs() + ATimeoutMs * Int64(1000000);
+  while True do
+  begin
+    { Closed wins over room, as in TBlockingQueue.Offer. }
+    if _AtomicAddInt64(@Self.FClosed, 0) <> 0 then
+      Exit(2);
+    if Self.FRing.TryEnqueue(AItem) then
+    begin
+      _AtomicAddInt64(@Self.FPutSeq, 1);
+      if _AtomicAddInt64(@Self.FEmptyWaiters, 0) > 0 then
+        Self.FNotEmpty.WakeOne();
+      Exit(1);
+    end;
+    if _AtomicAddInt64(@Self.FClosed, 0) <> 0 then
+      Exit(2);
+    if ATimeoutMs = 0 then
+      Exit(0);
+    Rem := 0;
+    if ATimeoutMs > 0 then
+    begin
+      Rem := Deadline - MonotonicNowNs();
+      if Rem <= 0 then
+        Exit(0);
+    end;
+    Ticket := _AtomicAddInt64(@Self.FTakeSeq, 0);
+    { Re-check before registering: a dequeue that landed after the fast
+      path must not be missed. }
+    if _AtomicAddInt64(@Self.FClosed, 0) <> 0 then
+      Exit(2);
+    if Self.FRing.TryEnqueue(AItem) then
+    begin
+      _AtomicAddInt64(@Self.FPutSeq, 1);
+      if _AtomicAddInt64(@Self.FEmptyWaiters, 0) > 0 then
+        Self.FNotEmpty.WakeOne();
+      Exit(1);
+    end;
+    if _AtomicAddInt64(@Self.FTakeSeq, 0) <> Ticket then
+      Continue;
+    if _AtomicAddInt64(@Self.FClosed, 0) <> 0 then
+      Exit(2);
+    W := Self.FNotFull.Enqueue();
+    _AtomicAddInt64(@Self.FFullWaiters, 1);
+    try
+      { Re-check under registration: W.Wait(0) unregisters without parking
+        when the state moved, so the counterpart's wakeup is never lost.  A
+        consumed wakeup (wrWoken) is passed on to the next putter. }
+      if _AtomicAddInt64(@Self.FClosed, 0) <> 0 then
+      begin
+        if W.Wait(0) = wrWoken then
+          Self.FNotFull.WakeOne();
+        Exit(2);
+      end;
+      if Self.FRing.TryEnqueue(AItem) then
+      begin
+        if W.Wait(0) = wrWoken then
+          Self.FNotFull.WakeOne();
+        _AtomicAddInt64(@Self.FPutSeq, 1);
+        if _AtomicAddInt64(@Self.FEmptyWaiters, 0) > 0 then
+          Self.FNotEmpty.WakeOne();
+        Exit(1);
+      end;
+      if _AtomicAddInt64(@Self.FTakeSeq, 0) <> Ticket then
+      begin
+        if W.Wait(0) = wrWoken then
+          Self.FNotFull.WakeOne();
+        Continue;
+      end;
+      if _AtomicAddInt64(@Self.FClosed, 0) <> 0 then
+      begin
+        if W.Wait(0) = wrWoken then
+          Self.FNotFull.WakeOne();
+        Exit(2);
+      end;
+      try
+        if ATimeoutMs < 0 then
+          W.Wait(-1)
+        else
+          W.Wait((Rem + Int64(999999)) div Int64(1000000));
+      except
+        on E: EFiberCancelled do
+        begin
+          { A wakeup this waiter may have consumed goes on to the next putter. }
+          Self.FNotFull.WakeOne();
+          raise;
+        end;
+      end;
+    finally
+      _AtomicAddInt64(@Self.FFullWaiters, -1);
+    end;
+  end;
+end;
+
+{ As Offer, for takers.  The ring is tried before the closed flag is read,
+  so a closed queue drains the items accepted before Close; only a closed
+  and drained queue reports 2. }
+function TLockFreeBlockingQueue<T>.Poll(out AItem: T;
+  ATimeoutMs: Int64): Int;
+var
+  W: TWaiter;
+  Deadline, Rem: Int64;
+  Ticket: Int64;
+  V: T;
+begin
+  Result := 0;
+  Deadline := 0;
+  if ATimeoutMs > 0 then
+    Deadline := MonotonicNowNs() + ATimeoutMs * Int64(1000000);
+  while True do
+  begin
+    if Self.FRing.TryDequeue(V) then
+    begin
+      AItem := V;
+      _AtomicAddInt64(@Self.FTakeSeq, 1);
+      if _AtomicAddInt64(@Self.FFullWaiters, 0) > 0 then
+        Self.FNotFull.WakeOne();
+      Exit(1);
+    end;
+    if _AtomicAddInt64(@Self.FClosed, 0) <> 0 then
+      Exit(2);
+    if ATimeoutMs = 0 then
+      Exit(0);
+    Rem := 0;
+    if ATimeoutMs > 0 then
+    begin
+      Rem := Deadline - MonotonicNowNs();
+      if Rem <= 0 then
+        Exit(0);
+    end;
+    Ticket := _AtomicAddInt64(@Self.FPutSeq, 0);
+    if _AtomicAddInt64(@Self.FClosed, 0) <> 0 then
+      Exit(2);
+    if Self.FRing.TryDequeue(V) then
+    begin
+      AItem := V;
+      _AtomicAddInt64(@Self.FTakeSeq, 1);
+      if _AtomicAddInt64(@Self.FFullWaiters, 0) > 0 then
+        Self.FNotFull.WakeOne();
+      Exit(1);
+    end;
+    if _AtomicAddInt64(@Self.FPutSeq, 0) <> Ticket then
+      Continue;
+    if _AtomicAddInt64(@Self.FClosed, 0) <> 0 then
+      Exit(2);
+    W := Self.FNotEmpty.Enqueue();
+    _AtomicAddInt64(@Self.FEmptyWaiters, 1);
+    try
+      if _AtomicAddInt64(@Self.FClosed, 0) <> 0 then
+      begin
+        if W.Wait(0) = wrWoken then
+          Self.FNotEmpty.WakeOne();
+        Exit(2);
+      end;
+      if Self.FRing.TryDequeue(V) then
+      begin
+        if W.Wait(0) = wrWoken then
+          Self.FNotEmpty.WakeOne();
+        AItem := V;
+        _AtomicAddInt64(@Self.FTakeSeq, 1);
+        if _AtomicAddInt64(@Self.FFullWaiters, 0) > 0 then
+          Self.FNotFull.WakeOne();
+        Exit(1);
+      end;
+      if _AtomicAddInt64(@Self.FPutSeq, 0) <> Ticket then
+      begin
+        if W.Wait(0) = wrWoken then
+          Self.FNotEmpty.WakeOne();
+        Continue;
+      end;
+      if _AtomicAddInt64(@Self.FClosed, 0) <> 0 then
+      begin
+        if W.Wait(0) = wrWoken then
+          Self.FNotEmpty.WakeOne();
+        Exit(2);
+      end;
+      try
+        if ATimeoutMs < 0 then
+          W.Wait(-1)
+        else
+          W.Wait((Rem + Int64(999999)) div Int64(1000000));
+      except
+        on E: EFiberCancelled do
+        begin
+          { A wakeup this waiter may have consumed goes on to the next taker. }
+          Self.FNotEmpty.WakeOne();
+          raise;
+        end;
+      end;
+    finally
+      _AtomicAddInt64(@Self.FEmptyWaiters, -1);
+    end;
+  end;
+end;
+
+procedure TLockFreeBlockingQueue<T>.Put(const AItem: T);
+begin
+  if Self.Offer(AItem, -1) = 2 then
+    raise EQueueClosed.Create('TLockFreeBlockingQueue.Put: the queue is closed');
+end;
+
+function TLockFreeBlockingQueue<T>.PutWithin(const AItem: T;
+  ATimeoutMs: Int32): Boolean;
+var
+  Budget: Int64;
+  R: Int;
+begin
+  Budget := ATimeoutMs;
+  if Budget < 0 then
+    Budget := 0;
+  R := Self.Offer(AItem, Budget);
+  if R = 2 then
+    raise EQueueClosed.Create(
+      'TLockFreeBlockingQueue.PutWithin: the queue is closed');
+  Result := (R = 1);
+end;
+
+function TLockFreeBlockingQueue<T>.TryPut(const AItem: T): Boolean;
+begin
+  Result := (Self.Offer(AItem, 0) = 1);
+end;
+
+function TLockFreeBlockingQueue<T>.Take: T;
+var
+  V: T;
+  R: Int;
+begin
+  R := Self.Poll(V, -1);
+  if R = 2 then
+    raise EQueueClosed.Create(
+      'TLockFreeBlockingQueue.Take: the queue is closed and drained');
+  Result := V;
+end;
+
+function TLockFreeBlockingQueue<T>.TakeWithin(ATimeoutMs: Int32;
+  out AItem: T): Boolean;
+var
+  Budget: Int64;
+begin
+  Budget := ATimeoutMs;
+  if Budget < 0 then
+    Budget := 0;
+  Result := (Self.Poll(AItem, Budget) = 1);
+end;
+
+function TLockFreeBlockingQueue<T>.TryTake(out AItem: T): Boolean;
+begin
+  Result := (Self.Poll(AItem, 0) = 1);
+end;
+
+procedure TLockFreeBlockingQueue<T>.Close;
+begin
+  { No wait happens below, so a pending cancellation cannot be delivered
+    mid-Close: Close is not a cancellation point.  TBlockingQueue needs
+    NonCancellable here only because it takes its state lock; this class
+    takes no lock at all. }
+  _AtomicXchgPtr(@Self.FClosed, Pointer(1));
+  _AtomicAddInt64(@Self.FPutSeq, 1);
+  _AtomicAddInt64(@Self.FTakeSeq, 1);
+  Self.FNotEmpty.WakeAll();
+  Self.FNotFull.WakeAll();
+end;
+
+function TLockFreeBlockingQueue<T>.GetClosed: Boolean;
+begin
+  Result := (_AtomicAddInt64(@Self.FClosed, 0) <> 0);
+end;
+
+function TLockFreeBlockingQueue<T>.GetCount: Int32;
+begin
+  Result := Int32(Self.FRing.GetCount());
 end;
 
 { Every operation takes FLock for an O(1) (or, for Snapshot, O(n) copy)

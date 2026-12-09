@@ -378,6 +378,56 @@ lock-free. `Close` sets an atomic closed flag, then wakes every waiter on both
 queues; drain-then-`EQueueClosed` semantics copy `TBlockingQueue<T>` test by
 test (G4 reads `async.collections.pas` and its tests first).
 
+As implemented (`STD/async.collections.pas`, card G4 — this list is
+normative for the code; the bullets above stay the design record):
+
+* State: `FRing: TMpmcRing<T>` (capacity from the constructor, rounded up
+  to a power of two, minimum `RingMinCapacity`); an atomic closed flag
+  (`FClosed`, 0/1); two eventcounts (`FPutSeq` bumped after every
+  successful enqueue, `FTakeSeq` after every dequeue); two atomic waiter
+  counts (`FEmptyWaiters`, `FFullWaiters`). Every shared word is read with
+  the add-zero idiom and changed only through `_AtomicCASPtr` /
+  `_AtomicXchgPtr` / `_AtomicAddInt64` — no plain access, no inline asm.
+* `Offer` (put side): closed (add-zero read) wins over room; on a
+  successful `TryEnqueue` bump `FPutSeq` and `WakeOne` the not-empty queue
+  only when `FEmptyWaiters > 0`. Else take a ticket (read `FTakeSeq`),
+  re-check `TryEnqueue` and the closed flag, skip the park when the ticket
+  is already stale, and only then `Enqueue` + bump `FFullWaiters`. Under
+  registration re-check once more (closed, `TryEnqueue`, ticket): each
+  changed outcome aborts through `W.Wait(0)`, which unregisters without
+  parking, and a consumed wakeup (`wrWoken`) is handed on with `WakeOne`
+  before returning or retrying. Only a still-current ticket reaches the
+  real park (`W.Wait`, timed or not); the `finally` drops the waiter count.
+  Cancellation (`EFiberCancelled` from the park) hands a consumed wakeup on
+  and re-raises, exactly as `TBlockingQueue<T>` does.
+* `Poll` (take side): symmetric, with the ticket from `FPutSeq`,
+  registration on the not-empty queue, and the ring tried before the
+  closed flag is read, so a closed queue drains before it reports 2.
+* Linearisation: a successful put/take at the ring's winning
+  `FEnqPos`/`FDeqPos` CAS (the wait-queue traffic performs no linearising
+  step); a `False` non-waiting return at the ring sequence load that
+  observed full/empty; `Close` at the closed-flag store. Publication
+  ordering is the ring sequence protocol's (full-barrier CAS/XCHG), so ARC
+  retain/release on a managed `T` is ordered by the sequence numbers.
+* Fibres: no epoch pin exists anywhere on this class's path (nothing is
+  ever retired — the buffer is fixed, slots are reused in place), so
+  parking while registered is safe and the never-park-while-pinned rule is
+  satisfied trivially. `Close` performs no wait at all (flag store, two
+  counter bumps, two `WakeAll`s), so it is not a cancellation point without
+  needing `NonCancellable` (that wrapper exists in `TBlockingQueue.Close`
+  only because the state lock itself can wait).
+* The destructor is single-threaded by contract and frees the two wait
+  queues and the ring (which releases the remaining managed values).
+* Tests (`STDT/lfblockingqueue.tests.pas`, registered in
+  `test.registry.pas`): every `blockingqueue.tests.pas` scenario runs
+  unchanged against both implementations through an `IBlockingQueue<Int>`
+  factory (capacity 2 where the original used 1, because the effective
+  bound rounds up; the assertions are identical); plus `Close` with three
+  takers and two putters parked at once, a parked timed wait expiring on
+  each side, an OS-thread putter cancelled through its token, an
+  8-producer/8-consumer conservation run, a `string` round-trip, and a
+  bad-capacity constructor check. Every wait is deadline-bounded.
+
 == Stop-and-report states owned by this card
 
 * The RTL has no atomic with acquire/release semantics on arm64 — read as
