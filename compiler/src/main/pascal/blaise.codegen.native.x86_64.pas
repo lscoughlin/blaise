@@ -29767,7 +29767,12 @@ begin
     class definition and emitted above), generic templates, forward decls, and
     externals.  In monolithic mode, only interface-exported functions need
     .globl — implementation-only helpers stay local to avoid collisions with
-    the same symbols in the RTL archive. }
+    the same symbols in the RTL archive.  In a per-unit object (separate
+    compilation), implementation-only helpers need .globl too: a generic body
+    instantiated in another unit references them by their unit-prefixed link
+    name (F1), so a local definition leaves an undefined reference at link
+    time.  Unit-prefixed names cannot collide across units; RTL-owned routines
+    still bind weak through EmitFunctionCore's unmangled-unit rule. }
   IntfNames := TStringList.Create();
   { Pascal identifiers are case-insensitive: 'procedure capitalized' in the
     implementation IS the interface's 'Capitalized' (GH #269) }
@@ -29782,7 +29787,8 @@ begin
       if ImplDecl.TypeParams <> nil then Continue;
       if ImplDecl.Body = nil then Continue;
       if ImplDecl.IsExternal then Continue;
-      Self.EmitFunctionDef(ImplDecl, IntfNames.IndexOf(ImplDecl.Name) >= 0);
+      Self.EmitFunctionDef(ImplDecl,
+        FSeparateCompile or (IntfNames.IndexOf(ImplDecl.Name) >= 0));
     end;
   finally
     IntfNames.Free();
