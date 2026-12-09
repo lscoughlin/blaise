@@ -20,6 +20,13 @@
   with a plain Lock, so a fibre waiting on FLock is a cancellation point; a
   cancelled waiter has changed nothing.
 
+  GetItem returns a copy taken under the lock and never raises: a missing
+  key reads as the zero value of V, so an absent key is indistinguishable
+  from a stored default value (callers that care use TryGet).  SetItem is an
+  unconditional last-writer-wins upsert that ignores the value comparer.
+  Count is advisory under concurrency: entries may be added or removed
+  while it is read, so it can be stale the moment it is returned.
+
   TBlockingQueue<T> is lock-based on one TMutex (the state lock, held only for
   O(1) sections that never wait) and waits through two TWaitQueues, one of
   takers and one of putters (async.wait).  A waiter registers under the state
@@ -119,13 +126,27 @@ type
     function TryRemove(const AKey: K; const AExpected: V): Boolean;
     { Read the value of AKey; False when absent. }
     function TryGet(const AKey: K; out AValue: V): Boolean;
+    { The value of AKey, or the zero value of V when AKey is absent
+      (nil for a reference type, zero or False for a value type).  Never
+      raises for a missing key: an absent key and a key whose value is the
+      default are indistinguishable here, so callers that care use TryGet.
+      The result is a copy taken under the dictionary's lock. }
+    function GetItem(const AKey: K): V;
+    { Unconditional last-writer-wins upsert: inserts AValue when AKey is
+      absent, replaces the stored value when present.  Ignores the value
+      comparer (that comparer is only for TryReplace and TryRemove) and
+      releases the replaced managed value.  Removal stays TryRemove. }
+    procedure SetItem(const AKey: K; const AValue: V);
     { A copy of the contents at one instant; the caller owns it. }
     function Snapshot: TDictionary<K, V>;
     function GetCount: Int32;
     property Count: Int32 read GetCount;
+    { Default indexed access: D['k'] reads (GetItem) and writes (SetItem). }
+    property Items[const AKey: K]: V read GetItem write SetItem; default;
   end;
 
-  { AValueComparer decides "equals" for TryReplace and TryRemove. }
+  { AValueComparer decides "equals" for TryReplace and TryRemove; SetItem
+    never consults it. }
   TConcurrentDictionary<K, V> = class(IConcurrentDictionary<K, V>)
   private
     FLock: TMutex;               { guards FMap; never held across a wait }
@@ -139,9 +160,12 @@ type
       const ANewValue: V): Boolean;
     function TryRemove(const AKey: K; const AExpected: V): Boolean;
     function TryGet(const AKey: K; out AValue: V): Boolean;
+    function GetItem(const AKey: K): V;
+    procedure SetItem(const AKey: K; const AValue: V);
     function Snapshot: TDictionary<K, V>;
     function GetCount: Int32;
     property Count: Int32 read GetCount;
+    property Items[const AKey: K]: V read GetItem write SetItem; default;
   end;
 
 implementation
@@ -472,6 +496,35 @@ begin
   Self.FLock.Lock();
   try
     Result := Self.FMap.TryGetValue(AKey, AValue);
+  finally
+    Self.FLock.Unlock();
+  end;
+end;
+
+{ TryGet clears the out value on a miss (see TDictionary.TryGetValue), so
+  Result already holds the zero value of V below.  The explicit fallback
+  uses a zero-initialised local — the language's spelling of the default
+  value of a generic V (there is no Default(V) intrinsic) — with normal
+  ARC release semantics for a managed V.  This never raises: unlike
+  TDictionary.GetItem, a missing key is not an error here. }
+function TConcurrentDictionary<K, V>.GetItem(const AKey: K): V;
+var
+  Zero: V;
+begin
+  if not Self.TryGet(AKey, Result) then
+    Result := Zero;
+end;
+
+{ Upsert through TDictionary's own setter (Add replaces in place), which
+  releases the replaced managed value.  The value comparer is not
+  consulted: this is last-writer-wins, and the conditional operations stay
+  the way to do compare-and-set. }
+procedure TConcurrentDictionary<K, V>.SetItem(const AKey: K;
+  const AValue: V);
+begin
+  Self.FLock.Lock();
+  try
+    Self.FMap[AKey] := AValue;
   finally
     Self.FLock.Unlock();
   end;

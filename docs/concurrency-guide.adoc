@@ -223,7 +223,9 @@ An exception that leaves a submission's procedure is caught on its worker.  For 
 
 * `PutIfAbsent` inserts when the key is absent.
 * `TryReplace` and `TryRemove` act only when the stored value equals the expected value under the comparer.
-* `TryGet` reads a value; `Count` gives the number of entries.
+* `TryGet` reads a value; `GetItem` reads too but returns the default value of `V` (`nil` for reference types) instead of reporting a miss, and never raises — unlike `TDictionary<K,V>.GetItem`, which raises for an absent key.
+* `SetItem` (`D['k'] := v`) unconditionally inserts or replaces, last-writer-wins, ignoring the comparer.
+* `Count` gives the number of entries but is advisory under concurrency; an absent key and a stored default value look the same through `GetItem`, so use `TryGet` when that matters.
 * `Snapshot` returns a copy taken at one instant that the caller owns.
 
 Both are lock-based.  Each keeps its state under a brief lock that is never held across a wait.  Neither is lock-free.
