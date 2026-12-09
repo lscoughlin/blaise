@@ -1419,6 +1419,18 @@ type
                                       ADecl: TMethodDecl);
     procedure RegisterImportedMethod(const ATypeName: string;
                                      ADecl: TMethodDecl);
+    { Push a cache-loaded implementation-section variable / constant into
+      FImplVarIndex / FImplConstIndex — the warm-path twin of the
+      source-path registration in AnalyseUnitImplPart.  AVarName /
+      AConstName is the bare entry name; the key is 'Unit'#1'Name' like
+      the source path builds.  ADecl is owned by the caller
+      (uSemanticImport via OwnImportedDecl); the index keeps a raw
+      pointer, like FProcIndex.  Never Define'd: impl entries must not
+      leak into foreign units' scopes (B1). }
+    procedure RegisterImportedImplVar(const AUnitName, AVarName: string;
+                                      ADecl: TVarDecl);
+    procedure RegisterImportedImplConst(const AUnitName, AConstName: string;
+                                        ADecl: TConstDecl);
 
     { Public entry to the on-demand type resolver used by the source
       compile path.  uSemanticImport calls this to resolve a cached
@@ -5080,6 +5092,18 @@ begin
     FCurrentUnitName since the analyser may not be mid-analysis. }
   FProcIndex.AddObject(AName, ADecl);
   AddGroupEntry(FProcGroups, AName, ADecl);
+end;
+
+procedure TSemanticAnalyser.RegisterImportedImplVar(const AUnitName, AVarName: string;
+                                                    ADecl: TVarDecl);
+begin
+  FImplVarIndex.AddObject(AUnitName + #1 + AVarName, ADecl);
+end;
+
+procedure TSemanticAnalyser.RegisterImportedImplConst(const AUnitName, AConstName: string;
+                                                      ADecl: TConstDecl);
+begin
+  FImplConstIndex.AddObject(AUnitName + #1 + AConstName, ADecl);
 end;
 
 procedure TSemanticAnalyser.RegisterImportedMethod(const ATypeName: string;

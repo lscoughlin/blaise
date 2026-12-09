@@ -635,6 +635,87 @@ begin
   end;
 end;
 
+{ Implementation-section declarations needed by generic bodies
+  instantiated in other units (B1 warm-cache parity with the F1/F1b/F1c
+  source path).  Only entries a generic view could name are harvested —
+  the compiler's synthetic ImplBlock residents are skipped: lifted
+  '__closure_N' thunks (IsAnonThunk), '__attr_' attribute thunks and
+  '__unitinit_/__unitfinal_' section thunks ('__' prefix, documented as
+  never exported through the BIF), class/record method implementations
+  (their interface signatures already travel in the TYPE block), and
+  hidden var slots ('_tcN_' try/except temps, '__anonv_' closure slots,
+  or any entry with no type spelling).  Matched forwards are skipped
+  too — only IsImplOnly decls (no interface forward) need carriage,
+  since the forward's signature already travels in ROUT/GENROUT. }
+
+procedure ExportImplRoutines(AUnit:       TUnit;
+                             AIface:      TUnitInterface;
+                             ADeps: TObjectList);
+var
+  I:    Int;
+  Decl: TMethodDecl;
+begin
+  if AUnit.ImplBlock = nil then Exit;
+  for I := 0 to AUnit.ImplBlock.ProcDecls.Count - 1 do
+  begin
+    Decl := TMethodDecl(AUnit.ImplBlock.ProcDecls.Items[I]);
+    if not Decl.IsImplOnly then Continue;
+    if Decl.OwnerTypeName <> '' then Continue;
+    if Decl.IsAnonThunk then Continue;
+    if Decl.IsUnitSection then Continue;
+    if Copy(Decl.Name, 0, 2) = '__' then Continue;
+    { Generic impl-only routines travel as GENROUT templates (see
+      ExportImplGenericRoutines), like interface-declared ones do. }
+    if Decl.TypeParams <> nil then Continue;
+    AIface.AddImplRoutine(BuildRoutineSig(Decl, AIface, ADeps));
+  end;
+end;
+
+procedure ExportImplVars(AUnit:  TUnit;
+                         AIface: TUnitInterface;
+                         ADeps:  TObjectList);
+var
+  I, J:  Int;
+  Decl:  TVarDecl;
+  Entry: TVarEntry;
+begin
+  if AUnit.ImplBlock = nil then Exit;
+  for I := 0 to AUnit.ImplBlock.Decls.Count - 1 do
+  begin
+    Decl := TVarDecl(AUnit.ImplBlock.Decls.Items[I]);
+    { A synthetic slot has no type spelling to export; hidden slots are
+      unnameable from a generic body anyway. }
+    if Decl.TypeName = '' then Continue;
+    for J := 0 to Decl.Names.Count - 1 do
+    begin
+      if Copy(Decl.Names.Strings[J], 0, 1) = '_' then Continue;
+      Entry := TVarEntry.Create();
+      Entry.Name        := Decl.Names.Strings[J];
+      Entry.TypeRef     := ResolveTypeRef(
+        ExportTypeSpelling(Decl.TypeName, Decl.ResolvedType), AIface, ADeps);
+      Entry.IsThreadVar := Decl.IsThreadVar;
+      Entry.IsTypedConst := Decl.IsTypedConst;
+      Entry.IsNativeTLS  := Decl.IsNativeTLS;
+      AIface.AddImplVar(Entry);
+    end;
+  end;
+end;
+
+procedure ExportImplConsts(AUnit:       TUnit;
+                           AIface:      TUnitInterface;
+                           ADeps: TObjectList);
+var
+  I:    Int;
+  Decl: TConstDecl;
+begin
+  if AUnit.ImplBlock = nil then Exit;
+  for I := 0 to AUnit.ImplBlock.ConstDecls.Count - 1 do
+  begin
+    Decl := TConstDecl(AUnit.ImplBlock.ConstDecls.Items[I]);
+    AIface.AddImplConst(BuildConstEntry(Decl, AIface, ADeps));
+  end;
+end;
+
 { Pair interface-section inline routines with their impl-side body
   and stash the cloned Block as a TInlineBody. }
 procedure ExportInlineBodies(AUnit: TUnit; AIface: TUnitInterface);
@@ -765,6 +846,64 @@ begin
   end;
 end;
 
+{ Generic free routines declared ONLY in the implementation section.
+  The source path registers these in FGenericFuncTemplates (a global,
+  bare-name template index), so a same-unit generic body instantiates
+  them; the cached path needs the same template, which travels in
+  GENROUT exactly like an interface-declared generic routine's does.
+  An interface-paired generic is skipped — ExportGenericBodies already
+  emitted it, and a second entry would collide on import. }
+procedure ExportImplGenericRoutines(AUnit: TUnit; AIface: TUnitInterface);
+var
+  I, J:   Int;
+  Decl:    TMethodDecl;
+  Intf:    TMethodDecl;
+  GBody:   TGenericBody;
+  Paired:  Boolean;
+begin
+  if AUnit.ImplBlock = nil then Exit;
+  for I := 0 to AUnit.ImplBlock.ProcDecls.Count - 1 do
+  begin
+    Decl := TMethodDecl(AUnit.ImplBlock.ProcDecls.Items[I]);
+    { No IsImplOnly test here: generic impl decls Continue into
+      RegisterGenericFuncTemplate before that flag is assigned, so the
+      flag is False for every generic here, paired or not.  The
+      interface-pairing check below is the filter instead. }
+    if Decl.OwnerTypeName <> '' then Continue;
+    if Decl.IsAnonThunk then Continue;
+    if Decl.IsUnitSection then Continue;
+    if Copy(Decl.Name, 0, 2) = '__' then Continue;
+    if (Decl.TypeParams = nil) or (Decl.Body = nil) then Continue;
+    Paired := False;
+    if AUnit.IntfBlock <> nil then
+      for J := 0 to AUnit.IntfBlock.ProcDecls.Count - 1 do
+      begin
+        Intf := TMethodDecl(AUnit.IntfBlock.ProcDecls.Items[J]);
+        if (Intf.TypeParams <> nil) and SameText(Intf.Name, Decl.Name) then
+        begin
+          Paired := True;
+          Break;
+        end;
+      end;
+    if Paired then Continue;
+    GBody := TGenericBody.Create();
+    GBody.Name       := Decl.Name;
+    GBody.IsType     := False;
+    GBody.RoutineSig := BuildRoutineSig(Decl, AIface, nil);
+    GBody.Body       := CloneBlock(Decl.Body);
+    GBody.MethodDecl := CloneMethodDecl(Decl);
+    for J := 0 to Decl.TypeParams.Count - 1 do
+    begin
+      GBody.TypeParams.Add(Decl.TypeParams.Strings[J]);
+      if Decl.TypeParamConstraints <> nil then
+        GBody.Constraints.Add(Decl.TypeParamConstraints.Strings[J])
+      else
+        GBody.Constraints.Add('');
+    end;
+    AIface.AddGenericBody(GBody);
+  end;
+end;
+
 procedure CopyUsedUnits(AUnit: TUnit; AIface: TUnitInterface);
 var
   I: Int;
@@ -845,9 +984,13 @@ begin
   ExportConsts  (AUnit, Result, ADeps);
   ExportVars    (AUnit, Result, ADeps);
   ExportRoutines(AUnit, Result, ADeps);
+  ExportImplRoutines(AUnit, Result, ADeps);
+  ExportImplVars    (AUnit, Result, ADeps);
+  ExportImplConsts  (AUnit, Result, ADeps);
 
   ExportInlineBodies (AUnit, Result);
   ExportGenericBodies(AUnit, Result);
+  ExportImplGenericRoutines(AUnit, Result);
 end;
 
 end.
