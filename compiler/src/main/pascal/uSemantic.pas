@@ -46,6 +46,9 @@ type
     constructor Create(AThunk: TMethodDecl);
   end;
 
+  { FImplVarIndex keys join unit and var name with #1 (which cannot
+    appear in an identifier): 'Unit'#1'Var'.  The same separator joins
+    the leaked-dependency pairs. }
   TSemanticAnalyser = class(TUsesChainProvider)
   private
     FTable:                TSymbolTable;
@@ -68,6 +71,14 @@ type
       AddGroupEntry is also added here, which retains it for the analyser's
       lifetime; the destructor frees this list, releasing the groups. }
     FGroupKeepAlive:       TObjectList;
+    { Implementation-section variables (F1b): 'Unit'#1'Var' → TVarDecl,
+      global across all compiled units like FProcIndex.  Impl vars live
+      in the defining unit's popped implementation scope, so the global
+      scope loses them once the unit's analysis ends; the index lets a
+      generic view of that unit resolve them anyway.  TVarDecls are not
+      owned here (the unit block owns them), exactly like FProcIndex's
+      TMethodDecls. }
+    FImplVarIndex:         TStringList;
     { Generic instances created while no program/unit is being analysed —
       i.e. when ImportUnitInterface triggers FindTypeOrInstantiate to resolve
       a cached iface's generic-instance field type (e.g. 'TList<TFoo>') before
@@ -410,6 +421,14 @@ type
       synthesised symbol is pinned to the innermost view frame (freed at
       LeaveGenericView) so it never leaks into other units' lookups. }
     function  LookupDefiningUnitImplRoutine(const AName: string): TSymbol;
+    { An implementation-section variable of the unit whose generic is
+      being viewed (F1b): impl vars live in the defining unit's popped
+      implementation scope, so neither the global scope nor the uses
+      chain sees them once another unit instantiates the generic.  Found
+      by scanning FImplVarIndex for the view's declaring unit; the
+      synthesised symbol is pinned to the innermost view frame (freed at
+      LeaveGenericView) so it never leaks into other units' lookups. }
+    function  LookupDefiningUnitImplVar(const AName: string): TSymbol;
     { Generic procedural-type instantiation: resolves 'TGetter<Integer>' on
       demand from a TGenericProcDef template.  Pure type metadata — defines a
       TProceduralTypeDesc symbol, emits nothing. }
@@ -1949,6 +1968,8 @@ begin
   FMethodIndex.CaseSensitive := False;
   FProcIndex            := TStringList.Create();
   FProcIndex.CaseSensitive := False;
+  FImplVarIndex         := TStringList.Create();
+  FImplVarIndex.CaseSensitive := False;
   FProcGroups           := TStringList.Create();
   FProcGroups.CaseSensitive := False;
   FMethodGroups         := TStringList.Create();
@@ -2061,6 +2082,9 @@ begin
   FEnumMemberIndex.Free();
   FProcGroups.Free();
   FMethodGroups.Free();
+  { TVarDecls are owned by the unit blocks — the index holds raw
+    pointers, like FProcIndex. }
+  FImplVarIndex.Free();
   FProcIndex.Free();
   FMethodIndex.Free();
   FTable.Free();
@@ -4817,6 +4841,15 @@ begin
           Sym.Free();
           SemanticError(Format('Duplicate identifier ''%s''', [VDecl.Names.Strings[J]]), VDecl.Line, VDecl.Col);
         end;
+        { F1b: record the impl-section variable for generic views of this
+          unit.  The pushed scope is popped at the end of the unit, so the
+          symbol above is invisible to other units' instantiations; the
+          index (like FProcIndex for impl-only routines) lets
+          LookupDefiningUnitImplVar find it again under the view.  The
+          decl stays owned by the unit block — the index keeps a raw
+          pointer, like FProcIndex. }
+        FImplVarIndex.AddObject(
+          FCurrentUnitName + #1 + VDecl.Names.Strings[J], VDecl);
       end;
       if VDecl.InitConst <> nil then
         Self.AnalyseVarInitializer(VDecl);
@@ -5192,6 +5225,11 @@ begin
   begin
     Result := LookupDefiningUnitImplRoutine(AName);
     if Result <> nil then Exit;
+    { F1b: the view's own implementation-section variables resolve the
+      same way, after the routines — as in the unit's own bodies, where
+      the pushed implementation scope precedes the chain for both. }
+    Result := LookupDefiningUnitImplVar(AName);
+    if Result <> nil then Exit;
   end;
   Result := LookupInChain(FCurrentUsesChain, AName);
 end;
@@ -5235,6 +5273,60 @@ begin
     Sym.Decl := MDecl;
     Sym.OwningUnit := MDecl.OwningUnit;
     Sym.IsOverload := MDecl.IsOverload;
+    F.PinSyms.Add(Sym);
+    F.Pins.AddObject(AName, Sym);
+    Result := Sym;
+    Exit;
+  end;
+end;
+
+function TSemanticAnalyser.LookupDefiningUnitImplVar(
+  const AName: string): TSymbol;
+var
+  I, PIdx, Sep: Int;
+  F: TGenericViewFrame;
+  Key: string;
+  VDecl: TVarDecl;
+  Sym: TSymbol;
+begin
+  Result := nil;
+  if (FGenericViews.Count = 0) or (FTable = nil) then Exit;
+  if FTable.GenericViewUnit = '' then Exit;
+  F := TGenericViewFrame(FGenericViews.Items[FGenericViews.Count - 1]);
+  { A symbol synthesised for this view already (a type argument pin wins
+    over a same-named variable, as it does for routines). }
+  PIdx := F.Pins.IndexOf(AName);
+  if PIdx >= 0 then
+  begin
+    Result := TSymbol(F.Pins.Objects[PIdx]);
+    Exit;
+  end;
+  for I := 0 to FImplVarIndex.Count - 1 do
+  begin
+    { Only the view's declaring unit answers here; an interface variable
+      of that unit already resolves through the global scope and the
+      uses chain. }
+    Key := FImplVarIndex.Strings[I];
+    Sep := StrPos(#1, Key);
+    if Sep < 0 then Continue;
+    if not SameText(Copy(Key, 0, Sep), FTable.GenericViewUnit) then Continue;
+    if not SameText(StrCopyTail(Key, Sep + 1), AName) then Continue;
+    VDecl := TVarDecl(FImplVarIndex.Objects[I]);
+    if (VDecl = nil) or (VDecl.ResolvedType = nil) then Continue;
+    Sym := TSymbol.Create(StrCopyTail(Key, Sep + 1), skVariable,
+      VDecl.ResolvedType);
+    Sym.IsGlobal    := True;
+    Sym.IsThreadVar := VDecl.IsThreadVar;
+    Sym.IsTypedConst := VDecl.IsTypedConst;
+    Sym.IsNativeTLS := VDecl.IsNativeTLS;
+    Sym.IsWeak      := VDecl.IsWeak;
+    Sym.IsUnretained := VDecl.IsUnretained;
+    Sym.OwningUnit  := FTable.GenericViewUnit;
+    { An implementation-section variable: ContestedVarEmitName gives it
+      the owner-prefixed link name (see below), the same treatment a
+      same-named variable of two units gets. }
+    Sym.IsImplPrivate := True;
+    Sym.Decl := VDecl;
     F.PinSyms.Add(Sym);
     F.Pins.AddObject(AName, Sym);
     Result := Sym;
@@ -5519,7 +5611,19 @@ function TSemanticAnalyser.MemberVisibleTo(AVisibility: TMemberVisibility;
                                            AFromClass: TRecordTypeDesc): Boolean;
 var
   C: TRecordTypeDesc;
+  EffUnit: string;
 begin
+  { F1b: a generic body analysed under its declaring unit's view runs with
+    that unit's privacy context — the body was written against it, and F1
+    already treats the view's unit as current for impl-routine overload
+    filtering.  Only members the viewed unit declares get this; foreign
+    code (no view, or a view of another unit) keeps the old rule, so a
+    bare or unit-qualified access from another unit stays rejected. }
+  EffUnit := AFromUnit;
+  if (FGenericViews.Count > 0) and (FTable <> nil)
+     and (FTable.GenericViewUnit <> '')
+     and SameText(ADeclaringUnit, FTable.GenericViewUnit) then
+    EffUnit := ADeclaringUnit;
   case AVisibility of
     mvPublic, mvPublished:
       Result := True;
@@ -5528,12 +5632,12 @@ begin
       { Unit-scoped: visible to any code in the declaring unit.  A member
         whose declaring unit is unknown (empty) is treated as same-unit —
         program-scope types and pre-visibility imports must not be locked out. }
-      Result := (ADeclaringUnit = '') or SameText(ADeclaringUnit, AFromUnit);
+      Result := (ADeclaringUnit = '') or SameText(ADeclaringUnit, EffUnit);
 
     mvProtected:
       begin
         { Same unit OR AFromClass is the declaring type or a descendant of it. }
-        Result := (ADeclaringUnit = '') or SameText(ADeclaringUnit, AFromUnit);
+        Result := (ADeclaringUnit = '') or SameText(ADeclaringUnit, EffUnit);
         if not Result then
         begin
           C := AFromClass;
@@ -11000,7 +11104,19 @@ begin
   if (ASym = nil) or not ASym.IsGlobal or (ASym.Kind <> skVariable) or
      ASym.IsClassVar or (ASym.OwningUnit = '') then
     Exit;
-  if not AQualified and (FContestedGlobals.IndexOf(ASym.Name) < 0) then
+  { F1b: an implementation-section variable of the unit whose generic is
+    being viewed is never addressable by its bare name outside that unit
+    (its scope is popped; the uses chain never sees it), so the analysed
+    node takes the owner-prefixed link name up front — the same rewrite a
+    contested global gets.  The definition side already emits that name
+    (GlobalSymName), so the cross-unit reference links.  Interface
+    globals keep the old path: they still resolve through the table at
+    codegen time. }
+  if not AQualified and (FContestedGlobals.IndexOf(ASym.Name) < 0)
+     and not ((FGenericViews.Count > 0) and (FTable <> nil)
+       and ASym.IsImplPrivate
+       and (FTable.GenericViewUnit <> '')
+       and SameText(ASym.OwningUnit, FTable.GenericViewUnit)) then
     Exit;
   { an unmangled RTL unit's var keeps its bare symbol }
   if MangleUnitPrefix(ASym.OwningUnit) = '' then

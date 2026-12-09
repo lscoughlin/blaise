@@ -63,6 +63,20 @@ type
       overloaded implementation routine resolves, and a private method of
       the generic class stays callable from its other methods (F1) }
     procedure TestRun_GenericBodyCallsDefiningUnitImplRoutine;
+    { a generic method (Self-qualified) and a generic free routine of the
+      same unit can call the generic class's own private/protected
+      members when instantiated from another unit; a strict-private
+      member stays reachable from its own type's methods (F1b) }
+    procedure TestRun_GenericBodyPrivateMembersReachable;
+    { a generic method and a generic free routine can read and write the
+      defining unit's implementation-section variables when instantiated
+      from another unit; two units with the same variable name do not
+      clash (F1b) }
+    procedure TestRun_GenericBodyImplVarsVisible;
+    { foreign code still cannot reach them: a bare implementation-section
+      variable or routine, a unit-qualified implementation variable, and
+      a private member through an instance stay rejected (F1b) }
+    procedure TestRun_GenericBodyForeignAccessRejected;
     { A constraint violation on a template declared in a unit is reported
       at the program's line, in the program -- not at that line "in" the
       template's unit (BUG-20261120-constraint-error-no-location) }
@@ -2698,6 +2712,226 @@ begin
   AssertTrue('--debug compile+run: ' + Output, Ok);
   AssertEquals('--debug exit code (output: ' + Output + ')', 0, RCode);
   AssertTrue('--debug no leak report, got: ' + Output, Pos('leak', Output) < 0);
+end;
+
+procedure TE2EGenericsTests.TestRun_GenericBodyPrivateMembersReachable;
+const
+  UA = '''
+    unit f1bpriv;
+    interface
+    type TBox<T> = class
+      strict private
+        FS: Int;
+        procedure SPriv(X: Int);
+      private
+        FVal: Int;
+        procedure Priv(X: Int);
+      protected
+        procedure Prot(X: Int);
+      public
+        procedure Run(X: T);
+        function Total: Int;
+    end;
+    function BoxTouch<T>(B: TBox<T>): Int;
+    implementation
+    procedure TBox<T>.Priv(X: Int);
+    begin FVal := FVal + X; end;
+    procedure TBox<T>.SPriv(X: Int);
+    begin FS := FS + X; end;
+    procedure TBox<T>.Prot(X: Int);
+    begin FVal := FVal + X * 2; end;
+    procedure TBox<T>.Run(X: T);
+    begin Self.Priv(1); Self.SPriv(10); Self.Prot(1); end;
+    function TBox<T>.Total: Int;
+    begin Result := FVal + FS; end;
+    function BoxTouch<T>(B: TBox<T>): Int;
+    begin B.Priv(3); Result := B.Total(); end;
+    end.
+    ''';
+  PSrc = '''
+    program P;
+    uses f1bpriv;
+    var B: TBox<Int>;
+    begin
+      B := TBox<Int>.Create();
+      B.Run(0);
+      WriteLn(B.Total());
+      WriteLn(BoxTouch<Int>(B));
+      B.Free()
+    end.
+    ''';
+  Expected = '13' + LE + '16' + LE;
+var
+  Output: string;
+  RCode: Int;
+  Ok: Boolean;
+begin
+  { Run is 1 + 10 + 2 = 13; the free routine adds 3 more through the
+    private method, so the second total is 16.  A bare call from the
+    class's own method already worked (F1); the Self-qualified and
+    free-routine forms are the F1b half. }
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  WriteScratchUnit(UA);
+  DeleteScratchFile('f1bpriv.o');
+  Ok := CompileAndRunInScratch(PSrc, Output, RCode);
+  AssertTrue('compile+run: ' + Output, Ok);
+  AssertEquals('exit code', 0, RCode);
+  AssertEquals('private members from generic bodies', Expected, Output);
+  DeleteScratchFile('f1bpriv.o');
+  Ok := CompileAndRunInScratchDebug(PSrc, Output, RCode);
+  AssertTrue('--debug compile+run: ' + Output, Ok);
+  AssertEquals('--debug exit code (output: ' + Output + ')', 0, RCode);
+  AssertTrue('--debug no leak report, got: ' + Output, Pos('leak', Output) < 0);
+end;
+
+procedure TE2EGenericsTests.TestRun_GenericBodyImplVarsVisible;
+const
+  UA = '''
+    unit f1bvara;
+    interface
+    type TBox<T> = class
+      procedure Run(X: T);
+      function Sum: Int;
+    end;
+    function BoxBump<T>(B: TBox<T>): Int;
+    implementation
+    var Counter: Int = 10;
+    var Tag: string = 'a';
+    procedure TBox<T>.Run(X: T);
+    begin Counter := Counter + 1; WriteLn(Tag); end;
+    function TBox<T>.Sum: Int;
+    begin Result := Counter; end;
+    function BoxBump<T>(B: TBox<T>): Int;
+    begin Counter := Counter + 100; Result := B.Sum(); end;
+    end.
+    ''';
+  UB = '''
+    unit f1bvarb;
+    interface
+    type TOther<T> = class
+      procedure Go(X: T);
+    end;
+    implementation
+    var Counter: Int = 1000;
+    procedure TOther<T>.Go(X: T);
+    begin WriteLn(Counter); end;
+    end.
+    ''';
+  PSrc = '''
+    program P;
+    uses f1bvara, f1bvarb;
+    var B: TBox<Int>; O: TOther<Int>;
+    begin
+      B := TBox<Int>.Create();
+      B.Run(0);
+      WriteLn(B.Sum());
+      WriteLn(BoxBump<Int>(B));
+      WriteLn(B.Sum());
+      O := TOther<Int>.Create();
+      O.Go(0);
+      B.Free(); O.Free()
+    end.
+    ''';
+  Expected = 'a' + LE + '11' + LE + '111' + LE + '111' + LE + '1000' + LE;
+var
+  Output: string;
+  RCode: Int;
+  Ok: Boolean;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  WriteScratchUnit(UA);
+  WriteScratchUnit(UB);
+  { Start cold even on a rerun: a warm build loads the units from their
+    cached .bif, which carries no implementation-section variables, so
+    the generic bodies cannot resolve them there — the same .bif
+    limitation F1 documents for implementation routines. }
+  DeleteScratchFile('f1bvara.o');
+  DeleteScratchFile('f1bvarb.o');
+  Ok := CompileAndRunInScratch(PSrc, Output, RCode);
+  AssertTrue('compile+run: ' + Output, Ok);
+  AssertEquals('exit code', 0, RCode);
+  AssertEquals('impl-section vars from generic bodies', Expected, Output);
+  DeleteScratchFile('f1bvara.o');
+  DeleteScratchFile('f1bvarb.o');
+  Ok := CompileAndRunInScratchDebug(PSrc, Output, RCode);
+  AssertTrue('--debug compile+run: ' + Output, Ok);
+  AssertEquals('--debug exit code (output: ' + Output + ')', 0, RCode);
+  AssertTrue('--debug no leak report, got: ' + Output, Pos('leak', Output) < 0);
+end;
+
+procedure TE2EGenericsTests.TestRun_GenericBodyForeignAccessRejected;
+const
+  UA = '''
+    unit f1bfore;
+    interface
+    type TBox<T> = class
+      private
+        procedure VPriv(X: Int);
+      public
+        procedure Run(X: T);
+    end;
+    implementation
+    var VCounter: Int = 1;
+    procedure VHelper(X: Int);
+    begin WriteLn(X); end;
+    procedure TBox<T>.VPriv(X: Int);
+    begin VCounter := VCounter + X; end;
+    procedure TBox<T>.Run(X: T);
+    begin VHelper(9); Self.VPriv(1); end;
+    end.
+    ''';
+  PBareVar = '''
+    program P;
+    uses f1bfore;
+    begin WriteLn(VCounter); end.
+    ''';
+  PBareRoutine = '''
+    program P;
+    uses f1bfore;
+    begin VHelper(1); end.
+    ''';
+  PQualifiedVar = '''
+    program P;
+    uses f1bfore;
+    begin WriteLn(f1bfore.VCounter); end.
+    ''';
+  PForeignPriv = '''
+    program P;
+    uses f1bfore;
+    var B: TBox<Int>;
+    begin
+      B := TBox<Int>.Create();
+      B.VPriv(1);
+      B.Free()
+    end.
+    ''';
+var
+  Output: string;
+  RCode: Int;
+  Ok: Boolean;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  WriteScratchUnit(UA);
+  DeleteScratchFile('f1bfore.o');
+  Ok := CompileAndRunInScratch(PBareVar, Output, RCode);
+  AssertFalse('a bare impl-section variable must not resolve abroad', Ok);
+  AssertTrue('the diagnostic names the variable, got: ' + Output,
+             Pos('''VCounter''', Output) >= 0);
+  DeleteScratchFile('f1bfore.o');
+  Ok := CompileAndRunInScratch(PBareRoutine, Output, RCode);
+  AssertFalse('a bare impl-section routine must not resolve abroad', Ok);
+  AssertTrue('the diagnostic names the routine, got: ' + Output,
+             Pos('VHelper', Output) >= 0);
+  DeleteScratchFile('f1bfore.o');
+  Ok := CompileAndRunInScratch(PQualifiedVar, Output, RCode);
+  AssertFalse('a unit-qualified impl-section variable must not resolve', Ok);
+  AssertTrue('the diagnostic names the variable, got: ' + Output,
+             Pos('''VCounter''', Output) >= 0);
+  DeleteScratchFile('f1bfore.o');
+  Ok := CompileAndRunInScratch(PForeignPriv, Output, RCode);
+  AssertFalse('a private method must not be callable abroad', Ok);
+  AssertTrue('the diagnostic names the access violation, got: ' + Output,
+             Pos('''VPriv'' is not accessible', Output) >= 0);
 end;
 
 initialization
