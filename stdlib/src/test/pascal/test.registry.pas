@@ -91,6 +91,7 @@ uses
   BlockingQueue.Tests,
   ConcDict.Tests,
   Reclaim.Tests,
+  Lfqueue.Tests,
   HttpOverload.Tests;
 
 implementation
