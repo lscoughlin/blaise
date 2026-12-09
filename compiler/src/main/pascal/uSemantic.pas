@@ -79,6 +79,16 @@ type
       owned here (the unit block owns them), exactly like FProcIndex's
       TMethodDecls. }
     FImplVarIndex:         TStringList;
+    { Implementation-section constants (F1c): 'Unit'#1'Const' → TConstDecl,
+      global across all compiled units like FImplVarIndex.  Impl consts
+      live in the defining unit's popped implementation scope, so the
+      global scope loses them once the unit's analysis ends; the index
+      lets a generic view of that unit resolve them anyway.  Scalar
+      consts substitute at the use site (no storage, no link name), so —
+      unlike vars — they need no owner-prefixed emit name.  TConstDecls
+      are not owned here (the unit block owns them), exactly like
+      FImplVarIndex's TVarDecls. }
+    FImplConstIndex:       TStringList;
     { Generic instances created while no program/unit is being analysed —
       i.e. when ImportUnitInterface triggers FindTypeOrInstantiate to resolve
       a cached iface's generic-instance field type (e.g. 'TList<TFoo>') before
@@ -429,6 +439,18 @@ type
       synthesised symbol is pinned to the innermost view frame (freed at
       LeaveGenericView) so it never leaks into other units' lookups. }
     function  LookupDefiningUnitImplVar(const AName: string): TSymbol;
+    { An implementation-section scalar constant of the unit whose generic
+      is being viewed (F1c): impl consts live in the defining unit's
+      popped implementation scope, so neither the global scope nor the
+      uses chain sees them once another unit instantiates the generic.
+      Found by scanning FImplConstIndex for the view's declaring unit;
+      the synthesised skConstant is pinned to the innermost view frame
+      (freed at LeaveGenericView) so it never leaks into other units'
+      lookups.  Only scalar consts answer here: they substitute at the
+      use site, exactly as in the unit's own bodies.  Array and set
+      consts need their data blob's label and canonical type rebuilt, and
+      are left out (the lookup misses, as before this change). }
+    function  LookupDefiningUnitImplConst(const AName: string): TSymbol;
     { Generic procedural-type instantiation: resolves 'TGetter<Integer>' on
       demand from a TGenericProcDef template.  Pure type metadata — defines a
       TProceduralTypeDesc symbol, emits nothing. }
@@ -1970,6 +1992,8 @@ begin
   FProcIndex.CaseSensitive := False;
   FImplVarIndex         := TStringList.Create();
   FImplVarIndex.CaseSensitive := False;
+  FImplConstIndex        := TStringList.Create();
+  FImplConstIndex.CaseSensitive := False;
   FProcGroups           := TStringList.Create();
   FProcGroups.CaseSensitive := False;
   FMethodGroups         := TStringList.Create();
@@ -2085,6 +2109,9 @@ begin
   { TVarDecls are owned by the unit blocks — the index holds raw
     pointers, like FProcIndex. }
   FImplVarIndex.Free();
+  { TConstDecls are owned by the unit blocks — the index holds raw
+    pointers, like FImplVarIndex. }
+  FImplConstIndex.Free();
   FProcIndex.Free();
   FMethodIndex.Free();
   FTable.Free();
@@ -4748,6 +4775,7 @@ var
   ParType:  TTypeDesc;
   Sym:      TSymbol;
   VDecl:    TVarDecl;
+  CD:       TConstDecl;
 begin
   { Register impl-section TYPE declarations BEFORE linking class method bodies,
     so a class declared in the implementation section has its methods registered
@@ -4819,6 +4847,20 @@ begin
     { Global variables are marked IsGlobal so codegen emits them as
       data-segment slots. }
     AnalyseArrayConstDecls(AUnit.ImplBlock);
+    { F1c: record the impl-section constants for generic views of this
+      unit.  The pushed scope is popped at the end of the unit, so the
+      symbols above are invisible to other units' instantiations; the
+      index (like FImplVarIndex for impl-only vars) lets
+      LookupDefiningUnitImplConst find them again under the view.  This
+      runs after AnalyseArrayConstDecls so deferred, set and array consts
+      are folded; the decls stay owned by the unit block — the index
+      keeps raw pointers, like FProcIndex. }
+    for I := 0 to AUnit.ImplBlock.ConstDecls.Count - 1 do
+    begin
+      CD := TConstDecl(AUnit.ImplBlock.ConstDecls.Items[I]);
+      FImplConstIndex.AddObject(
+        FCurrentUnitName + #1 + CD.Name, CD);
+    end;
     for I := 0 to AUnit.ImplBlock.Decls.Count - 1 do
     begin
       VDecl := TVarDecl(AUnit.ImplBlock.Decls.Items[I]);
@@ -5230,6 +5272,12 @@ begin
       the pushed implementation scope precedes the chain for both. }
     Result := LookupDefiningUnitImplVar(AName);
     if Result <> nil then Exit;
+    { F1c: the view's own implementation-section scalar constants resolve
+      the same way, after the variables — as in the unit's own bodies,
+      where the pushed implementation scope holds consts, vars and
+      routines alike ahead of the chain. }
+    Result := LookupDefiningUnitImplConst(AName);
+    if Result <> nil then Exit;
   end;
   Result := LookupInChain(FCurrentUsesChain, AName);
 end;
@@ -5327,6 +5375,81 @@ begin
       same-named variable of two units gets. }
     Sym.IsImplPrivate := True;
     Sym.Decl := VDecl;
+    F.PinSyms.Add(Sym);
+    F.Pins.AddObject(AName, Sym);
+    Result := Sym;
+    Exit;
+  end;
+end;
+
+function TSemanticAnalyser.LookupDefiningUnitImplConst(
+  const AName: string): TSymbol;
+var
+  I, PIdx, Sep: Int;
+  F: TGenericViewFrame;
+  Key: string;
+  CD: TConstDecl;
+  TD: TTypeDesc;
+  Sym: TSymbol;
+begin
+  Result := nil;
+  if (FGenericViews.Count = 0) or (FTable = nil) then Exit;
+  if FTable.GenericViewUnit = '' then Exit;
+  F := TGenericViewFrame(FGenericViews.Items[FGenericViews.Count - 1]);
+  { A symbol synthesised for this view already (a type-argument pin wins
+    over a same-named constant, as it does for routines and variables). }
+  PIdx := F.Pins.IndexOf(AName);
+  if PIdx >= 0 then
+  begin
+    Result := TSymbol(F.Pins.Objects[PIdx]);
+    Exit;
+  end;
+  for I := 0 to FImplConstIndex.Count - 1 do
+  begin
+    { Only the view's declaring unit answers here; an interface constant
+      of that unit already resolves through the global scope and the
+      uses chain. }
+    Key := FImplConstIndex.Strings[I];
+    Sep := StrPos(#1, Key);
+    if Sep < 0 then Continue;
+    if not SameText(Copy(Key, 0, Sep), FTable.GenericViewUnit) then Continue;
+    if not SameText(StrCopyTail(Key, Sep + 1), AName) then Continue;
+    CD := TConstDecl(FImplConstIndex.Objects[I]);
+    if CD = nil then Continue;
+    { Array and set consts are storage-backed (data blob under a mangled
+      label); rebuilding their canonical type and label here is left out
+      (see the declaration comment) — the lookup misses, as before. }
+    if CD.IsArrayConst or CD.IsSet then Continue;
+    { The folded type DefineScalarConst registers for this const: a
+      written or inferred TypeName resolves it exactly; the
+      remaining untyped kinds (string, float, integer literal) fall back
+      to their literal type, mirroring RegisterConsts on the .bif path.
+      An impl-section type of the defining unit does not resolve here, so
+      such a const keeps its folded value but may carry a literal-kind
+      type instead of the declared one. }
+    TD := nil;
+    if CD.TypeName <> '' then
+      TD := Self.LookupDeclaredType(CD.TypeName);
+    if TD = nil then
+    begin
+      if CD.IsString then
+        TD := FTable.TypeString
+      else if CD.IsFloat then
+        TD := FTable.TypeDouble
+      else if CD.IsUInt64 then
+        TD := FTable.TypeUInt64
+      else
+        TD := FTable.TypeInteger;
+    end;
+    Sym := TSymbol.Create(StrCopyTail(Key, Sep + 1), skConstant, TD);
+    Sym.ConstValue := CD.IntVal;
+    Sym.ConstString := CD.StrVal;
+    Sym.OwningUnit := FTable.GenericViewUnit;
+    { An implementation-section constant: never addressable by its bare
+      name outside that unit, so — like the F1b variable — it is pinned
+      to the view frame and never leaks into other units' lookups.  No
+      link-name treatment: scalar consts substitute at the use site. }
+    Sym.IsImplPrivate := True;
     F.PinSyms.Add(Sym);
     F.Pins.AddObject(AName, Sym);
     Result := Sym;

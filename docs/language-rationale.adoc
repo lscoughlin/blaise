@@ -9438,7 +9438,14 @@ not a candidate and cannot make the call ambiguous. The unit's
 implementation-section variables resolve the same way, for reads and writes
 alike: the generic body sees the variable its own unit declares, linked
 under the variable's unit-prefixed name, while a same-named variable of
-another unit is never a candidate. A `private` (or `protected`) member of
+another unit is never a candidate. The unit's implementation-section scalar
+constants resolve the same way: the generic body sees the constant its own
+unit declares — untyped and typed alike — substituted at the use site
+exactly as in the unit's own bodies, so no link name is needed and a
+same-named constant of another unit is never a candidate. Array and set
+constants are storage-backed (their data blob lives in the defining unit's
+object); rebuilding their type and label under a generic view is left out,
+so they still do not resolve there. A `private` (or `protected`) member of
 the generic class is reachable from the class's own methods however the
 class is instantiated — bare, `Self`-qualified, or through an instance —
 and from a generic free routine of the same unit, which is the same
