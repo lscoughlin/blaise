@@ -99,6 +99,13 @@ type
     FCancelRequested: Boolean;
     FHook: TPromiseCancelHook;
     FHookFired: Boolean;
+    { Internal helpers of Get and GetWithin.  WaitDone waits until the
+      promise is complete (True) or AMs elapses (False); AMs < 0 waits
+      without a limit, 0 only polls.  RaiseOutcome raises for a failed or
+      cancelled outcome. }
+    function WaitDone(AMs: Int64): Boolean;
+    procedure RaiseOutcome(AOutcome: TPromiseOutcome; const AClass: string;
+      const AMsg: string);
   public
     constructor Create;
     destructor Destroy; override;
@@ -111,14 +118,6 @@ type
     { AClassName and AMessage describe the exception the task raised. }
     procedure SetFailure(const AClassName: string; const AMessage: string);
     procedure SetCancelHook(AHook: TPromiseCancelHook);
-    { Internal helpers of Get and GetWithin (public only because a generic
-      method cannot call a private method of its class from another unit).
-      Callers do not use them.  WaitDone waits until the promise is complete
-      (True) or AMs elapses (False); AMs < 0 waits without a limit, 0 only
-      polls.  RaiseOutcome raises for a failed or cancelled outcome. }
-    function WaitDone(AMs: Int64): Boolean;
-    procedure RaiseOutcome(AOutcome: TPromiseOutcome; const AClass: string;
-      const AMsg: string);
     property Done: Boolean read GetDone;
     property Cancelled: Boolean read GetCancelled;
   end;

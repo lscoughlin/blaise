@@ -225,19 +225,18 @@ type
 
   { Shared by Submit<T>'s task and cancel hook: whichever claims it first
     decides whether the task runs or the promise ends as cancelled before
-    the task starts.  Public only because Submit<T> is a generic function. }
+    the task starts. }
   TSubmitBox = class
-  public
+  private
     Claim: Int32;                { atomic: 0 free, else taken }
   end;
 
   { The state of one Submit<T> call.  A class and not a closure-bearing free
     generic function, because the compiler does not emit the environment
     cleanup of a closure that a generic FREE function creates (it does for a
-    generic class's methods).  Members are public because the generic body
-    lives in the implementation section. }
+    generic class's methods). }
   TSubmitJob<T> = class
-  public
+  private
     FPromise: TPromise<T>;
     FBox: TSubmitBox;
     FFunc: TTaskFunc<T>;
