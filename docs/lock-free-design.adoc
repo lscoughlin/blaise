@@ -1,0 +1,297 @@
+= Lock-free collections: atomics and reclamation design
+:toc:
+:icons: font
+
+Decision record for lane G (cards G1-G6). Card G0 owns this document; G1-G5
+extend their own sections. No code is written in G0: every routine named here
+was read, not assumed. Where the plan and this document disagree, the plan's
+contract documents win (see `lsc/plan/conventions.adoc`); disagreements are
+reported to the coordinator, not resolved here.
+
+== Atomics audit (read 2026-12-09, branch `concurrency` tip `8717a8b9`)
+
+Source of truth: `compiler/src/main/pascal/runtime.atomic.pas`, found via
+`grep -rl "_AtomicCASPtr" runtime stdlib compiler`. It is the only RTL unit
+that exports atomic primitives to Blaise programs (via `external name`).
+`runtime.arc.pas` and `runtime.context.pas` only redeclare-and-import from it;
+`stdlib` (`async.deque.pas`, `async.wait.pas`, `async.fibers.pas`) only calls
+these five routines.
+
+There are exactly five routines. Both backends implement all five in the same
+unit (`{$IFDEF CPUARM64}` / `{$ELSE}` x86-64).
+
+=== The five routines
+
+[cols="1,2,1,2",options="header"]
+|===
+|Routine |Signature |Width |Ordering
+|`_AtomicAddInt32` |`function _AtomicAddInt32(Ptr: Pointer; Delta: Int32): Int32` — returns the *previous* value (xadd semantics) |32-bit word at `Ptr^` |Full barrier: x86-64 `lock xaddl`; arm64 `ldaddal` (AL = acquire+release, comment in source: "matching x86's locked forms")
+|`_AtomicSubInt32` |`function _AtomicSubInt32(Ptr: Pointer; Delta: Int32): Int32` — returns the *previous* value (xadd of the negated delta) |32-bit word at `Ptr^` |Full barrier: x86-64 `lock xaddl` after `negl`; arm64 `neg` + `ldaddal`
+|`_AtomicCASPtr` |`function _AtomicCASPtr(Ptr: Pointer; Expected, NewVal: Pointer): Boolean` — if `Ptr^ = Expected`, sets `Ptr^ := NewVal`, returns True; else leaves the word untouched, returns False |Pointer-sized (64-bit) word at `Ptr^` |Full barrier: x86-64 `lock cmpxchgq` ("a full barrier on x86-64", per source comment); arm64 `casal` + `cmp`/`cset` (AL = acquire+release)
+|`_AtomicXchgPtr` |`function _AtomicXchgPtr(Ptr: Pointer; NewVal: Pointer): Pointer` — stores `NewVal`, returns the previous value |Pointer-sized (64-bit) word at `Ptr^` |Full barrier: x86-64 `xchgq` with memory operand (implicit LOCK, per source comment); arm64 `swpal` (AL)
+|`_AtomicAddInt64` |`function _AtomicAddInt64(Ptr: Pointer; Delta: Int64): Int64` — returns the *previous* value |64-bit word at `Ptr^` |Full barrier: x86-64 `lock xaddq`; arm64 `ldaddal` (AL)
+|===
+
+Notes:
+
+* The unit header's register notes were read and match the bodies (System V
+  AMD64: `Ptr -> %rdi`, `Delta -> %esi`, 32-bit result in `%eax`; AAPCS64:
+  `x0/x1/x2`). `nostackframe` lets the `asm` bodies own the frame.
+* There is no "unknown" row: every routine's instruction sequence was read on
+  both backends and each is a full barrier. No routine offers weaker (pure
+  acquire / pure release / relaxed) ordering.
+* The `CAS`/`Xchg` helpers in `runtime.thread.static.linux.pas` and
+  `runtime.thread.static.freebsd.pas` (32-bit `lock cmpxchgl` / `xchgl` on
+  `Int32`) are file-local mutex helpers for the static-link leaves'
+  `pthread_mutex_*`, not exported RTL atomics. They are x86-64 `asm` only and
+  are NOT available to lane G code.
+* E2E coverage today (`compiler/src/test/pascal/cp.test.e2e.atomics.pas`)
+  pins only `_AtomicCASPtr`, `_AtomicXchgPtr`, `_AtomicAddInt64` plus the
+  Treiber push/drain protocol the allocator uses. `_AtomicAddInt32` /
+  `_AtomicSubInt32` are covered implicitly through ARC, not by that test unit.
+
+=== What the lane needs, and what is missing
+
+[cols="1,1,2",options="header"]
+|===
+|Needed operation |Available? |How / report
+|Pointer CAS |Yes |`_AtomicCASPtr`. Full barrier (stronger than needed; correct, never faster to assume weaker).
+|32-bit CAS |No — MISSING |No 32-bit compare-and-swap is exported from `runtime.atomic`. Reported to the coordinator (see below). Lane code must not need it: sequence counters that CAS must be 64-bit (`Int64` via `_AtomicCASPtr` on the word, or positions via `_AtomicAddInt64`).
+|64-bit CAS |Yes, pointer-width only |`_AtomicCASPtr` operates on a full 64-bit word. There is no separate integer-64 CAS, but a 64-bit integer word can be CASed through the same routine (pointer-sized = 64-bit on every current target). `Int64` sequence numbers and position counters use this.
+|Atomic load with acquire |No primitive — EMULATED |No load routine exists. Current code reads atomically with `_AtomicAddInt64(addr, 0)` (or `_AtomicAddInt32(addr, 0)`), which is a full barrier, e.g. `runtime.context.pas`, `async.wait.pas`, `async.fibers.pas`, `async.deque.pas`. Correct on both backends (strictly stronger than acquire), so the lane uses the add-zero idiom and never a plain read for shared words. A dedicated acquire-load does not exist: reported as missing-but-worked-around, not blocking.
+|Atomic store with release |No primitive — EMULATED |No store routine exists. Current code publishes with `_AtomicXchgPtr` (full barrier) or CAS. The lane publishes with CAS/XCHG; no plain store to a shared word. Same status as acquire-load: missing-but-worked-around, not blocking.
+|Atomic add (fetch-and-add) |Yes |`_AtomicAddInt64` (64-bit) and `_AtomicAddInt32`/`_AtomicSubInt32` (32-bit). Full barrier.
+|Full fence as a standalone operation |No — MISSING (not blocking) |No fence routine exists. Every available atomic is itself a full barrier, so sequencing is expressed by placing a CAS/XCHG/add where the fence would go (e.g. pin stores the epoch, then a barrier-atomic before node reads). A standalone fence is reported as missing; no card adds one (no inline asm per the plan).
+|===
+
+Reports to the coordinator (G0 implements nothing):
+
+1. 32-bit CAS does not exist. If any G-card design needs to CAS a 32-bit
+   word, it must use a 64-bit word instead, or the coordinator must approve a
+   new RTL primitive (out of scope for every card: no card adds inline asm).
+2. No acquire-load, release-store, or standalone fence exists. The lane works
+   around this with full-barrier add-zero reads and CAS/XCHG publishes. This
+   is correct on x86-64 (TSO + locked ops) and arm64 (AL ops), but every
+   operation pays full-barrier cost. If profiling later wants cheaper
+   acquire/release forms, that is new RTL surface for the coordinator to
+   approve.
+3. Stop-and-report condition from the card: "the RTL has no atomic with
+   acquire/release semantics on arm64" — read strictly, the AL-suffixed arm64
+   instructions (`ldaddal`, `swpal`, `casal`) ARE acquire+release per the ARM
+   ARM and per the unit's own comments, and the assembler
+   (`blaise.assembler.arm64.pas`) encodes exactly those three LSE mnemonics.
+   Pure one-sided (acquire-only / release-only, non-AL `ldadd`/`swp`/`cas`)
+   forms are NOT exposed. G0 does not stop: the lane's correctness arguments
+   need "at least acquire/release at publication points", which the AL forms
+   satisfy. The coordinator confirms this reading.
+
+== Epoch scheme (shared by the queue, G3, and the dictionary, G5)
+
+`async.reclaim` (card G1) implements this; the description here is the design
+the code must match.
+
+* One global epoch counter: an atomic `Int64`, mutated only through
+  `_AtomicAddInt64`.
+* One participant record per OS thread (NOT per fibre — see the fibre rule
+  below): allocated lazily, never freed while the process runs, linked in a
+  list the collector can scan. Each record holds a pinned flag (or equivalent:
+  a sentinel local-epoch value meaning "not pinned") plus the local epoch
+  observed at pin time, plus that thread's retire list.
+* Pin (enter a critical region): read the global epoch (add-zero idiom), store
+  it into the record, then a full barrier before any read of shared nodes
+  (expressed with a barrier-atomic, since no standalone fence exists). Nested
+  pin uses a depth counter; only the outermost pin/unpin act.
+* Unpin (leave): clear the record (release at least — full barrier in
+  practice). No call on the pin path parks, takes a mutex, or allocates.
+* Retire: the calling thread appends the pointer to its own retire list,
+  tagged with the current epoch. Every N retires (N a power of two, constant)
+  it calls `EpochCollect`.
+* Collect: if every pinned participant's local epoch equals the global epoch,
+  advance the global epoch (CAS); free the entries that are two epochs behind
+  the new epoch. A node retired in epoch E becomes freeable once the global
+  epoch has advanced past E+1 AND no participant pinned in E or earlier is
+  still pinned — hence "freed only when two epochs have passed". `EpochCollect`
+  is optional to call; `EpochPendingCount` exposes retired-but-not-freed count
+  for tests.
+* Thread exit with a non-empty retire list: the list is handed to a global
+  orphan list that the next collector drains. Hook: the `[NativeTLS]`
+  `ThreadExitFn`/`ThreadExitArg`/`ThreadExitCount` lists in the static-link
+  leaves (verified to exist — see the fibre rule), or the mechanism
+  `async.thread.pas` uses; G1 verifies first which hook it can use without
+  changing the RTL, else it documents process-exit freeing and stops per its
+  own stop condition. Caveat, read in `async.thread.pas` header: the main
+  thread gets no thread-exit hook (its root handle is finished by unit
+  `finalization`), and the hook runs from `exit()` after unit globals release
+  on macOS — G1 must read that header before relying on hook ordering.
+* Process shutdown (`finalization`): free everything still retired (no thread
+  can be pinned then).
+
+Safety argument (what G6 re-checks per operation): a retired node is freed
+only after every participant that could have observed it has unpinned at least
+once since its retire epoch — i.e. after two epoch advances past its tag with
+no stale pinned participant. The collector's scan + the pin barrier give this;
+a participant that stays pinned stalls reclamation for every thread (hence the
+never-park-while-pinned rule).
+
+== Vyukov ring protocol (`TMpmcRing<T>`, G2)
+
+Bounded non-blocking MPMC ring, non-allocating after construction.
+
+* Capacity is a power of two (rounded up, minimum 2, maximum a stated
+  constant). Slots are `record Seq: Int64; Value: T; end` in one array;
+  `FEnqPos` / `FDeqPos` are `Int64` atomics on separate cache lines (64-byte
+  padding, stated in the code).
+* `TryEnqueue(AValue)`: load `FEnqPos` (add-zero); slot = pos masked; load
+  slot sequence (add-zero = full barrier, stands in for acquire); `diff = seq
+  - pos`; `diff = 0` → CAS `FEnqPos` pos→pos+1 (`_AtomicCASPtr` on the word);
+  on success write the value, then store `seq = pos + 1` (publish — must be
+  ordered after the value write; expressed with a barrier-atomic since no
+  release-store exists). `diff < 0` → full, return False. Else reload and retry.
+* `TryDequeue(out AValue)`: symmetric with `diff = seq - (pos + 1)`; on success
+  read the value, clear the slot (assign default so a managed value releases),
+  store `seq = pos + mask + 1` with publish ordering.
+* Managed `T` (string, interface, class): the value write happens-before the
+  release-equivalent sequence store, and the read happens-after the
+  acquire-equivalent sequence load, so ARC retain/release are ordered by the
+  sequence number. Leak-checked in tests.
+* `Count` (`FEnqPos - FDeqPos`, clamped) is advisory only; the header says so.
+* Destructor releases remaining values. Use-after-`Free` is a caller bug, not
+  detected.
+
+== Michael-Scott queue protocol (`TLockFreeQueue<T>`, G3)
+
+Unbounded non-blocking MPMC queue; nodes reclaimed through epochs.
+
+* Node: `record Next: Pointer; Value: T; end`, allocated with the record
+  allocation routine the stdlib uses (G3 verifies first which one;
+  `_BlaiseGetMem`/`_BlaiseFreeMem` per `docs/concurrent-allocator-design.adoc`
+  is the starting point — confirm before relying on it). Queue holds `FHead`
+  and `FTail` (pointer words) and starts with a dummy node.
+* `Enqueue(AValue)`: allocate node, store value, pin; loop: read tail, read
+  `tail.Next` (add-zero reads); if tail moved, retry; if `Next` is nil, CAS
+  `tail.Next` nil→node, then best-effort swing `FTail` to node; else help by
+  swinging `FTail` forward. Unpin.
+* `TryDequeue(out AValue)`: pin; loop: read head, tail, `head.Next`; if head
+  moved, retry; head = tail and `Next` nil → empty, False; head = tail → help
+  swing tail; else copy the value out of `Next` first, then CAS `FHead`
+  head→`Next`; on success retire the old head (`EpochRetire` with a free proc
+  releasing the node value and the record) and clear the value now held by the
+  new dummy. Unpin. A copied managed value whose CAS fails is discarded (its
+  ARC copy released) — the header states this ordering.
+* Linearisation: `Enqueue` at the successful `tail.Next` CAS; `TryDequeue` at
+  the successful `FHead` CAS. Publication ordering comes from the CAS full
+  barrier. `Count` is not provided (cannot be exact); `IsEmpty` is advisory.
+* Destructor is single-threaded by contract: frees all nodes directly; retired
+  nodes carry no owner and are left to the epoch scheme (`EpochCollect` may be
+  called). Memory test: `EpochPendingCount` returns to a small bound after a
+  large run plus explicit collects.
+
+== Harris-Michael list (dictionary chains, G5)
+
+Fixed power-of-two bucket array (size = next pow2 at/above `hint * 2`,
+minimum 16; chains unbounded, so too-small is slow, never wrong); each bucket
+is a lock-free sorted list; nodes reclaimed through epochs. No resize
+(split-ordered incremental resize is out of scope).
+
+* Node: `record Hash: Int64; Key: K; Value: V; Next: Pointer; end`, mark bit in
+  the LOW bit of `Next` for logical deletion.
+* Pointer alignment (verify-first, confirmed): `docs/concurrent-allocator-design.adoc`
+  guarantees all returned pointers are 8-byte aligned (strengthened to 16-byte
+  in the current design), so the low bit of a node pointer is always zero and
+  free for the mark. No tag/untag helper routine exists in `runtime.atomic` or
+  the stdlib (grep for mark/tag/low-bit helpers found none) — G5 implements
+  tag/untag as plain `Pointer` arithmetic (`or 1` / `and not 1`, masked before
+  dereference) and changes the word only through `_AtomicCASPtr`. The design
+  document of G5 states which expressions tag and untag.
+* Chains sorted by hash; equal hashes ordered by insertion after the last
+  equal-hash node; key equality by the key comparer (`TDictionary<K,V>`'s
+  mechanism reused — G5 verifies first).
+* Harris search: traverse under a pin, physically unlinking marked nodes it
+  passes (predecessor CAS); skips marked nodes without unlinking on read-only
+  paths.
+* `PutIfAbsent`: search; unmarked equal key → False; else CAS predecessor
+  `Next` successor→new node; retry on failure.
+* `TryReplace`: values immutable — mark old node (CAS on `old.Next`), then CAS
+  predecessor old→new with `new.Next` preset to `old.Next`; linearises at the
+  predecessor CAS; the header proves what a concurrent `TryGet` sees, else the
+  card stops (no lock-weakening).
+* `TryRemove`: under a pin, find + compare value with `AValueComparer`; mark
+  (marking CAS is the linearisation point); then best-effort unlink; unlinkeds
+  retired through the epoch.
+* `SetItem` (upsert, last-writer-wins): search; equal key → mark-then-swing
+  replace without expected-value test; absent → `PutIfAbsent`-style insert;
+  retry on any CAS failure; linearises at the predecessor CAS. `Count` changes
+  only on fresh insert.
+* `GetItem`: `TryGet` returning default (`nil` for reference types) when
+  absent; never raises. `TryGet`: wait-free traversal under one pin, skips
+  marked nodes, copies the value before unpinning.
+* `Count`: atomic counter (increment at link, decrement at mark, via
+  `_AtomicAddInt64`/`_AtomicAddInt32`); advisory under concurrency, exact when
+  quiescent. `Snapshot` builds a `TDictionary<K,V>` under one pin: weakly
+  consistent, NOT point-in-time (differs from the lock-based dictionary —
+  stated in the guide by G5).
+* Destructor frees all nodes (single-threaded by contract).
+
+== The fibre rule (read, not assumed)
+
+A fibre pins, performs a bounded number of atomic steps, unpins, and NEVER
+parks while pinned. Parking while pinned would hold an epoch open and stall
+reclamation for every thread. Consequences stated here so G1-G5 headers repeat
+them identically:
+
+* No `FiberYield`, no wait/sleep/I-O/lock/event wait, no `TWaitQueue.Wait`,
+  no cancellation wait between `EpochPin` and `EpochUnpin`. The pin path also
+  takes no mutex and allocates nothing.
+* The participant record belongs to the OS thread, held in a `threadvar` with
+  `[NativeTLS]`. Rationale (verified): a fibre CAN migrate between OS threads
+  between two operations (`docs/runtime-abi.adoc`: fibre-local threadvars keep
+  one value "across yield, migration to another OS thread, Bind and Unbind";
+  `docs/concurrency-guide.adoc`: "a fibre keeps its value and address across
+  FiberYield, migration to another worker, and Bind/Unbind"), but it can never
+  migrate inside one pinned region — migration happens at a switch/yield/park
+  point, and a pinned region contains none. Hence the record for the current
+  thread is stable for the whole region.
+* `[NativeTLS]` (verify-first, CONFIRMED to exist): `uSemantic.pas`
+  `ResolveNativeTLS`/`HasNativeTLSAttribute` (valid only on a `threadvar`;
+  anything else is a semantic error), carried through `uAST.pas`
+  (`TVarDecl.IsNativeTLS`), `uSymbolTable.pas` (`TSymbol.IsNativeTLS`),
+  `uUnitInterface.pas`/`uUnitInterfaceIO.pas` (`TVarEntry.IsNativeTLS`,
+  interface version 41); semantics in `docs/runtime-abi.adoc` ("A threadvar
+  that must stay per OS thread is declared native ... `[NativeTLS]` ... keeps
+  today's native-TLS access") and `docs/concurrency-guide.adoc`; live uses in
+  `runtime.thread.static.linux.pas` / `runtime.thread.static.freebsd.pas`
+  (`[NativeTLS] ThreadExitFn/ThreadExitArg/ThreadExitCount`). A plain
+  `threadvar` without the attribute is fibre-local and MUST NOT hold the
+  participant record.
+* Bound fibres (`Bind` keeps a fibre on its worker; wakeups go to that
+  worker's pinned queue — `docs/concurrency-api.adoc`) change nothing about
+  this rule: bound or not, a pinned region contains no park point, so the OS
+  thread is fixed for the region.
+
+== Blocking queue parking (for G4; recorded here so the rule is fixed)
+
+`TLockFreeBlockingQueue<T>` puts the data path on `TMpmcRing<T>` and parks
+through two `TWaitQueue` objects (not-empty, not-full) with an eventcount
+protocol: take a ticket (read the epoch counter), re-check `TryDequeue` /
+`TryTryEnqueue`, register-and-park only if still empty/full; the counterpart
+increments the counter and wakes before returning. A stale ticket never parks,
+so no wakeup is lost without a mutex on the fast path. Note, read in
+`stdlib/src/main/pascal/async.wait.pas`: today's `TWaitQueue` itself takes a
+`pthread_mutex_t` (`Lock`/`Unlock` around the intrusive waiter list) — the
+"no mutex on the fast path" property comes from the waiter-count check that
+skips the wake call when nobody is registered, not from `TWaitQueue` being
+lock-free. `Close` sets an atomic closed flag, then wakes every waiter on both
+queues; drain-then-`EQueueClosed` semantics copy `TBlockingQueue<T>` test by
+test (G4 reads `async.collections.pas` and its tests first).
+
+== Stop-and-report states owned by this card
+
+* The RTL has no atomic with acquire/release semantics on arm64 — read as
+  defined above: one-sided non-AL forms do not exist, AL (full-barrier) forms
+  do, and the lane is designed for the latter. If the coordinator reads the
+  condition strictly (wants cheap one-sided ordering), G0 reports missing and
+  stops here instead; G1-G5 then wait.
+* `[NativeTLS]` was verified to exist (see above) — its stop condition does
+  not trigger.
+* Pointer 8-byte alignment was verified (`docs/concurrent-allocator-design.adoc`)
+  — the mark-bit design stands.
