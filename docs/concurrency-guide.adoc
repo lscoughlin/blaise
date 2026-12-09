@@ -228,6 +228,24 @@ An exception that leaves a submission's procedure is caught on its worker.  For 
 
 Both are lock-based.  Each keeps its state under a brief lock that is never held across a wait.  Neither is lock-free.
 
+== Lock-free collections
+
+The lock-free collections are built on epoch-based reclamation
+(`STD/async.reclaim.pas`): a thread pins the current epoch, performs a
+bounded number of atomic steps, and unpins — retired nodes are freed once the
+global epoch has advanced twice past their retire tag and no pinned
+participant holds an older epoch.  The participant record belongs to the OS
+thread (`[NativeTLS]`), and a fibre must never park while pinned: no yield,
+sleep, wait, I/O or cancellation wait between `EpochPin` and `EpochUnpin`,
+or reclamation stalls for every thread.  A thread that exits with pending
+retires hands them to a global orphan list drained by the next collector; at
+process shutdown the finalization frees everything still retired.
+
+The ring, the unbounded queue and the dictionary arrive in later cards and
+extend this section with their types, constructors and advisory-`Count`
+rules.  Until then the lock-based queue and dictionary above stay the
+default.
+
 == HTTP server under overload (`net.http.server`) [[http]]
 
 `THttpFiberServer` serves each connection as a fibre.  In this version the connection fibres run on the same scheduler as the accept loop; the server does not have a pool of its own.  See link:http-server-overload.adoc[http-server-overload.adoc] for the full rules.
