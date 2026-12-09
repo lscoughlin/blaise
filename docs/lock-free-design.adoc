@@ -442,6 +442,11 @@ normative for the code; the bullets above stay the design record):
 * `Poll` (take side): symmetric, with the ticket from `FPutSeq`,
   registration on the not-empty queue, and the ring tried before the
   closed flag is read, so a closed queue drains before it reports 2.
+  Every exit that reports closed (2) or a spent budget (0) retries the
+  ring first — on the fast path, after the ticket, after the
+  ticket-staleness check, and twice under registration — so an enqueue
+  that lands just before `Close` still drains instead of stranding
+  (the G6 799/800 conservation interleaving).
 * Linearisation: a successful put/take at the ring's winning
   `FEnqPos`/`FDeqPos` CAS (the wait-queue traffic performs no linearising
   step); a `False` non-waiting return at the ring sequence load that
@@ -464,8 +469,9 @@ normative for the code; the bullets above stay the design record):
   bound rounds up; the assertions are identical); plus `Close` with three
   takers and two putters parked at once, a parked timed wait expiring on
   each side, an OS-thread putter cancelled through its token, an
-  8-producer/8-consumer conservation run, a `string` round-trip, and a
-  bad-capacity constructor check. Every wait is deadline-bounded.
+  8-producer/8-consumer conservation run, a Close drain check (parked
+  takers, late enqueues, `Close`, drain count), a `string` round-trip, and
+  a bad-capacity constructor check. Every wait is deadline-bounded.
 
 == Stop-and-report states owned by this card
 

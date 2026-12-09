@@ -24,9 +24,10 @@
 
   NEW TESTS (lock-free side only): Close with many waiters on both sides,
   a parked timed wait expiring on each side, an OS-thread putter cancelled
-  through its token, an 8-producer/8-consumer conservation run, a string
-  round-trip (managed values through the ring), and a bad-capacity
-  constructor check.
+  through its token, an 8-producer/8-consumer conservation run, a Close
+  drain check (parked takers, late enqueues, Close, drain count — the G6
+  799/800 conservation interleaving), a string round-trip (managed values
+  through the ring), and a bad-capacity constructor check.
 
   BOUNDED WAITS.  As in blockingqueue.tests.pas: every wait in a worker is
   a timed call (PutWithin/TakeWithin with WAIT_MS), so a broken queue makes
@@ -59,6 +60,7 @@ type
     procedure TestTimedExpiry_ParkedWaits;
     procedure TestCancel_OsPutterLeavesQueue;
     procedure TestEightProducersConsumers;
+    procedure TestCloseDrain_ParkedTakerLateEnqueue;
     procedure TestString_RoundTrip;
     procedure TestCreate_BadCapacityRaises;
   end;
@@ -1249,6 +1251,119 @@ begin
   AssertEquals('every value taken exactly once', 0, Bad);
   AssertEquals('queue empty at the end', 0, E8Q.Count);
   E8Q.Free();
+end;
+
+{ --- Close drain: parked taker, late enqueue, Close, drain count ---------- }
+
+{ The G6 conservation finding: ring empty; taker C misses on TryDequeue and
+  takes its ticket; producer P enqueues item #N and bumps FPutSeq; Close
+  sets FClosed and wakes all; every path that observes closed (or times
+  out) must retry the ring before reporting drained, so C drains #N
+  instead of exiting closed-and-drained while it strands.  Shape: a
+  sustained non-parking burst (TryPut spin, never Put) keeps every taker
+  churning contended through Poll, and Close lands immediately at the end
+  of the burst while takers are mid-Poll and items are still in flight —
+  the drained total must equal what was put, every round.  Unlike the
+  parking-producer conservation runs, the burst never stalls, so takers
+  cannot settle parked before Close. }
+
+const
+  GD_ROUNDS = 100;
+  GD_TAKERS = 8;
+  GD_PRODS = 4;
+  GD_PER = 64;               { GD_PRODS * GD_PER = 256 items }
+  GD_ITEMS = 256;
+
+var
+  GDQ: TLockFreeBlockingQueue<Int>;
+  GDFails: Int32;
+  GDDrained: Int32;
+  GDProdDone: Int32;
+  GDSeen: array[0..255] of Int32;
+
+{ One share of the burst.  TryPut never parks, so all producers keep the
+  ring hot and every taker churns contended through Poll instead of
+  settling parked.  The last producer closes immediately at the end of
+  the burst, while takers are mid-Poll and items are still in flight. }
+procedure GdProducer(AArg: Pointer);
+var
+  I, P, Old, Spins: Int;
+begin
+  P := Int32(AArg);
+  for I := 0 to GD_PER - 1 do
+  begin
+    Spins := 0;
+    while not GDQ.TryPut(P * GD_PER + I) do
+    begin
+      Spins := Spins + 1;
+      if Spins > 100000000 then
+      begin
+        _AtomicAddInt32(@GDFails, 1);
+        Break;
+      end;
+    end;
+  end;
+  Old := _AtomicAddInt32(@GDProdDone, 1);
+  if Old = GD_PRODS - 1 then
+    GDQ.Close();
+end;
+
+procedure GdTaker(AArg: Pointer);
+var
+  V: Int;
+begin
+  while GDQ.TakeWithin(WAIT_MS, V) do
+  begin
+    if (V < 0) or (V >= GD_ITEMS) then
+      _AtomicAddInt32(@GDFails, 1)
+    else
+      _AtomicAddInt32(@GDSeen[V], 1);
+    _AtomicAddInt32(@GDDrained, 1);
+  end;
+  if not GDQ.Closed then
+    _AtomicAddInt32(@GDFails, 1);
+end;
+
+procedure TLFBlockingQueueTests.TestCloseDrain_ParkedTakerLateEnqueue;
+var
+  R, I, Bad, Drained, Fails, Left: Int;
+  T: array[0..7] of Int64;
+  TP: array[0..3] of Int64;
+begin
+  for R := 0 to GD_ROUNDS - 1 do
+  begin
+    GDQ := TLockFreeBlockingQueue<Int>.Create(2);
+    GDFails := 0;
+    GDDrained := 0;
+    GDProdDone := 0;
+    for I := 0 to GD_ITEMS - 1 do
+      GDSeen[I] := 0;
+    for I := 0 to GD_TAKERS - 1 do
+      T[I] := 0;
+    for I := 0 to GD_PRODS - 1 do
+      TP[I] := 0;
+    for I := 0 to GD_TAKERS - 1 do
+      pthread_create(@T[I], nil, Pointer(@GdTaker), nil);
+    for I := 0 to GD_PRODS - 1 do
+      pthread_create(@TP[I], nil, Pointer(@GdProducer), Pointer(I));
+    for I := 0 to GD_PRODS - 1 do
+      pthread_join(TP[I], nil);
+    for I := 0 to GD_TAKERS - 1 do
+      pthread_join(T[I], nil);
+    Drained := GDDrained;
+    Fails := GDFails;
+    Left := GDQ.Count;
+    GDQ.Free();
+    GDQ := nil;
+    AssertEquals('no worker expectation failed', 0, Fails);
+    AssertEquals('every put item drained after Close', GD_ITEMS, Drained);
+    AssertEquals('nothing stranded in the ring', 0, Left);
+    Bad := 0;
+    for I := 0 to GD_ITEMS - 1 do
+      if GDSeen[I] <> 1 then
+        Bad := Bad + 1;
+    AssertEquals('every item drained exactly once', 0, Bad);
+  end;
 end;
 
 initialization
