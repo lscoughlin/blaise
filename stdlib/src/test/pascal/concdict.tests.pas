@@ -49,6 +49,13 @@ type
     procedure TestSnapshot_ConsistentWhileWriting;
     procedure TestCancel_LockWaiterLeavesDictionaryUsable;
     procedure TestComparer_CaseInsensitive;
+    procedure TestGetItem_PresentAbsentAndEmpty;
+    procedure TestGetItem_ClassAndStringDefaults;
+    procedure TestSetItem_UpsertKeepsCount;
+    procedure TestSetItem_StoredDefaultStaysPresent;
+    procedure TestSetItem_ManagedReplaceReleases;
+    procedure TestDefaultProperty_ClassAndInterface;
+    procedure TestSetItem_SameKeyEightThreads;
   end;
 
   { Value comparers.  Equals is what TryReplace and TryRemove call. }
@@ -72,6 +79,22 @@ type
     function GetHashCode(Value: Int): Int32;
   end;
 
+  { Counted box for the GetItem/SetItem lifetime tests.  Destructions are
+    counted through an atomic, so SetItem's release of a replaced value and
+    the dictionary's release on Free are observable. }
+  TConcBox = class
+  public
+    FId: Int32;
+    constructor Create(AId: Int32);
+    destructor Destroy; override;
+  end;
+
+  TConcBoxCmp = class(IEqualityComparer<TConcBox>)
+  public
+    function Equals(A, B: TConcBox): Boolean;
+    function GetHashCode(Value: TConcBox): Int32;
+  end;
+
 implementation
 
 uses
@@ -88,6 +111,8 @@ const
 var
   CdDict: TConcurrentDictionary<Int, Int>;
   CdStrDict: TConcurrentDictionary<Int, string>;
+  CdBoxDict: TConcurrentDictionary<Int, TConcBox>;
+  CdBoxDestroyed: Int32;
   CdFails: Int32;
   CdPiWins: array[0..CD_NKEYS - 1] of Int32;
   CdRemWins: array[0..CD_NKEYS - 1] of Int32;
@@ -142,6 +167,34 @@ end;
 function TConcGateCmp.GetHashCode(Value: Int): Int32;
 begin
   Result := Int32(Value);
+end;
+
+constructor TConcBox.Create(AId: Int32);
+begin
+  inherited Create();
+  FId := AId;
+end;
+
+destructor TConcBox.Destroy;
+begin
+  _AtomicAddInt32(@CdBoxDestroyed, 1);
+  inherited Destroy();
+end;
+
+function TConcBoxCmp.Equals(A, B: TConcBox): Boolean;
+begin
+  if (A = nil) or (B = nil) then
+    Result := (A = nil) and (B = nil)
+  else
+    Result := A.FId = B.FId;
+end;
+
+function TConcBoxCmp.GetHashCode(Value: TConcBox): Int32;
+begin
+  if Value = nil then
+    Result := 0
+  else
+    Result := Value.FId;
 end;
 
 { Fibre wait, bounded: return once the counter at AFlag is nonzero. }
@@ -497,6 +550,163 @@ begin
     CdStrDict.TryRemove(1, 'WORLD'));
   AssertEquals('empty after the remove', 0, CdStrDict.Count);
   CdStrDict.Free();
+end;
+
+{ --- GetItem: present, absent and empty ----------------------------------- }
+
+procedure TConcDictTests.TestGetItem_PresentAbsentAndEmpty;
+var
+  D: TConcurrentDictionary<Int, Int>;
+begin
+  { GetItem on an empty dictionary never raises: it reads as zero. }
+  D := TConcurrentDictionary<Int, Int>.Create(TConcIntCmp.Create());
+  AssertEquals('empty dictionary reads as zero', 0, D.GetItem(9));
+  AssertEquals('a miss inserts nothing', 0, D.Count);
+  D.SetItem(1, 42);
+  AssertEquals('present key returns its value', 42, D.GetItem(1));
+  AssertEquals('absent key returns zero', 0, D.GetItem(2));
+  AssertEquals('the miss inserted nothing', 1, D.Count);
+  D.Free();
+end;
+
+{ --- GetItem defaults for class and string values -------------------------- }
+
+procedure TConcDictTests.TestGetItem_ClassAndStringDefaults;
+var
+  O: TConcurrentDictionary<Int, TConcBox>;
+  S: TConcurrentDictionary<Int, string>;
+begin
+  O := TConcurrentDictionary<Int, TConcBox>.Create(TConcBoxCmp.Create());
+  AssertNull('absent class value is nil', O.GetItem(5));
+  O.Free();
+  { Built at run time so it is a genuine heap string, not a constant. }
+  S := TConcurrentDictionary<Int, string>.Create(TConcCaseCmp.Create());
+  S.SetItem(1, 'a' + 'b');
+  AssertEquals('present string returns its value', 'ab', S.GetItem(1));
+  AssertEquals('absent string is empty', '', S.GetItem(2));
+  S.Free();
+end;
+
+{ --- SetItem: insert and replace ------------------------------------------- }
+
+procedure TConcDictTests.TestSetItem_UpsertKeepsCount;
+var
+  D: TConcurrentDictionary<Int, Int>;
+  V: Int;
+begin
+  D := TConcurrentDictionary<Int, Int>.Create(TConcIntCmp.Create());
+  D.SetItem(1, 10);
+  AssertEquals('insert adds one entry', 1, D.Count);
+  AssertTrue('inserted value is readable', D.TryGet(1, V) and (V = 10));
+  { The second store wins and a replace adds no entry. }
+  D.SetItem(1, 20);
+  AssertEquals('replace keeps the count', 1, D.Count);
+  AssertEquals('second store wins', 20, D.GetItem(1));
+  D.Free();
+end;
+
+{ --- SetItem: a stored default value stays present -------------------------- }
+
+procedure TConcDictTests.TestSetItem_StoredDefaultStaysPresent;
+var
+  D: TConcurrentDictionary<Int, Int>;
+  O: TConcurrentDictionary<Int, TConcBox>;
+  V: Int;
+  B: TConcBox;
+begin
+  D := TConcurrentDictionary<Int, Int>.Create(TConcIntCmp.Create());
+  D.SetItem(3, 0);
+  AssertTrue('stored zero is present', D.TryGet(3, V) and (V = 0));
+  AssertEquals('stored zero counts', 1, D.Count);
+  D.Free();
+  O := TConcurrentDictionary<Int, TConcBox>.Create(TConcBoxCmp.Create());
+  CdBoxDestroyed := 0;
+  O.SetItem(4, nil);
+  AssertTrue('stored nil is present', O.TryGet(4, B) and (B = nil));
+  AssertEquals('stored nil counts', 1, O.Count);
+  AssertEquals('stored nil destroyed nothing', 0, CdBoxDestroyed);
+  O.Free();
+  AssertEquals('freeing releases the stored nil cleanly', 0, CdBoxDestroyed);
+end;
+
+{ --- SetItem: the replaced managed value is released ------------------------ }
+
+procedure TConcDictTests.TestSetItem_ManagedReplaceReleases;
+var
+  G: TConcBox;
+begin
+  CdBoxDict := TConcurrentDictionary<Int, TConcBox>.Create(
+    TConcBoxCmp.Create());
+  CdBoxDestroyed := 0;
+  CdBoxDict.SetItem(1, TConcBox.Create(10));
+  AssertEquals('first store destroys nothing', 0, CdBoxDestroyed);
+  CdBoxDict.SetItem(1, TConcBox.Create(20));
+  AssertEquals('the replaced box is released once', 1, CdBoxDestroyed);
+  AssertEquals('one entry after the replace', 1, CdBoxDict.Count);
+  { GetItem returns the live stored object without freeing it. }
+  G := CdBoxDict.GetItem(1);
+  AssertNotNull('GetItem returns the stored object', G);
+  AssertEquals('GetItem returns the current value', 20, G.FId);
+  AssertEquals('reading frees nothing', 1, CdBoxDestroyed);
+  G := nil;
+  AssertEquals('releasing the read frees nothing stored', 1, CdBoxDestroyed);
+  CdBoxDict.Free();
+  AssertEquals('freeing the dictionary frees the stored box', 2,
+    CdBoxDestroyed);
+end;
+
+{ --- Default property, through the class and the interface ------------------ }
+
+procedure TConcDictTests.TestDefaultProperty_ClassAndInterface;
+var
+  D: TConcurrentDictionary<string, Int>;
+  I: IConcurrentDictionary<string, Int>;
+begin
+  D := TConcurrentDictionary<string, Int>.Create(TConcIntCmp.Create());
+  D['k'] := 42;
+  AssertEquals('class form reads back', 42, D['k']);
+  AssertEquals('class form absent reads as zero', 0, D['missing']);
+  AssertEquals('reads insert nothing', 1, D.Count);
+  { The interface form resolves through IConcurrentDictionary (card F3). }
+  I := D;
+  I['ik'] := 7;
+  AssertEquals('interface form reads back', 7, I['ik']);
+  AssertEquals('interface form absent reads as zero', 0, I['nope']);
+  AssertEquals('both views share one map', 2, D.Count);
+  AssertEquals('class sees the interface write', 7, D['ik']);
+  I := nil;
+  D.Free();
+end;
+
+{ --- SetItem: eight threads, one key --------------------------------------- }
+
+procedure CdSetWorker(AArg: Pointer);
+var
+  W: Int32;
+begin
+  W := Int32(AArg);
+  CdDict.SetItem(1, W);
+end;
+
+procedure TConcDictTests.TestSetItem_SameKeyEightThreads;
+var
+  TP: array[0..7] of Int64;
+  I: Int;
+  V: Int;
+  Found: Boolean;
+begin
+  CdDict := TConcurrentDictionary<Int, Int>.Create(TConcIntCmp.Create());
+  for I := 0 to 7 do
+    TP[I] := 0;
+  for I := 0 to 7 do
+    pthread_create(@TP[I], nil, Pointer(@CdSetWorker), Pointer(10 + I));
+  for I := 0 to 7 do
+    pthread_join(TP[I], nil);
+  AssertEquals('one entry for the one key', 1, CdDict.Count);
+  AssertTrue('the key is present', CdDict.TryGet(1, V));
+  Found := (V >= 10) and (V <= 17);
+  AssertTrue('the survivor is one of the stored values', Found);
+  CdDict.Free();
 end;
 
 initialization

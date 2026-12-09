@@ -321,9 +321,12 @@ type
       const ANewValue: V): Boolean;
     function TryRemove(const AKey: K; const AExpected: V): Boolean;
     function TryGet(const AKey: K; out AValue: V): Boolean;
+    function GetItem(const AKey: K): V;
+    procedure SetItem(const AKey: K; const AValue: V);
     function Snapshot: TDictionary<K, V>;
     function GetCount: Int32;
     property Count: Int32 read GetCount;
+    property Items[const AKey: K]: V read GetItem write SetItem; default;
   end;
 
   TConcurrentDictionary<K, V> = class(IConcurrentDictionary<K, V>)
@@ -346,6 +349,10 @@ Dictionary:
 
 * `PutIfAbsent` inserts when the key is absent and returns whether it inserted.
 * `TryReplace` replaces the value of `AKey` with `ANewValue` when the current value equals `AExpected`; `TryRemove` removes `AKey` when its value equals `AExpected`.  Both return whether they acted.  Equality is decided by the `AValueComparer` given to the constructor, because the language has no default equality for a generic `V`.
+* `GetItem` returns the value of `AKey`, or the default value of `V` when the key is absent: `nil` for a class, interface or string-like reference type, zero or `False` for a value type.  It never raises for a missing key.  This differs on purpose from `TDictionary<K,V>.GetItem`, which raises for an absent key.
+* `SetItem` is an unconditional upsert: it inserts the key when absent and replaces the value when present, whichever value was there, with no comparison.  It ignores the value comparer; the conditional operations stay the way to do compare-and-set.  It is last-writer-wins under concurrency.  There is no `Remove`-by-index form: removal stays `TryRemove`.
+* The `['key']` form is the default property: `D['k']` reads through `GetItem` and `D['k'] := v` writes through `SetItem`, on the class and through an `IConcurrentDictionary<K,V>` variable.
+* An absent key and a key whose value is the default are indistinguishable through `GetItem` (a stored default still counts as present); callers that care use `TryGet`.  The result is a copy taken under the dictionary's lock.  `Count` is advisory: entries may be added or removed while it is read.
 * `Snapshot` returns a copy of the contents at one instant; the caller owns it.  Iteration is over that snapshot.
 
 == Test units
