@@ -2711,9 +2711,10 @@ begin
   AssertEquals('impl-routine calls from generic bodies', Expected, Output);
   { Drop the cached unit objects so the --debug build also compiles the
     units from source.  A warm build loads the units from their cached
-    .bif, which carries no implementation-section routine declarations,
-    so the generic bodies cannot resolve them there — that path needs a
-    .bif format change (F1 STOP, reported; not implemented here). }
+    interface, which since IFACE_VERSION 42 carries the
+    implementation-section routine declarations (IMPLROUT), so the
+    generic bodies resolve there too — see
+    TestGenericImplRoutine_RoundTrip_WithoutSource. }
   DeleteScratchFile('f1impla.o');
   DeleteScratchFile('f1implb.o');
   Ok := CompileAndRunInScratchDebug(PSrc, Output, RCode);
@@ -2849,10 +2850,10 @@ begin
   if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
   WriteScratchUnit(UA);
   WriteScratchUnit(UB);
-  { Start cold even on a rerun: a warm build loads the units from their
-    cached .bif, which carries no implementation-section variables, so
-    the generic bodies cannot resolve them there — the same .bif
-    limitation F1 documents for implementation routines. }
+  { Start cold even on a rerun, so both halves compile from source.  A
+    warm build loads the units from their cached interface, which since
+    IFACE_VERSION 42 carries the implementation-section variables
+    (IMPLVAR) too — see TestGenericImplVar_RoundTrip_WithoutSource. }
   DeleteScratchFile('f1bvara.o');
   DeleteScratchFile('f1bvarb.o');
   Ok := CompileAndRunInScratch(PSrc, Output, RCode);
@@ -3000,11 +3001,10 @@ begin
   if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
   WriteScratchUnit(UA);
   WriteScratchUnit(UB);
-  { Start cold even on a rerun: a warm build loads the units from their
-    cached .bif, which carries no implementation-section constants, so
-    the generic bodies cannot resolve them there — the same .bif
-    limitation F1 documents for implementation routines (F1 STOP,
-    reported; not implemented here). }
+  { Start cold even on a rerun, so both halves compile from source.  A
+    warm build loads the units from their cached interface, which since
+    IFACE_VERSION 42 carries the implementation-section constants
+    (IMPLCONST) too — see TestGenericImplConst_RoundTrip_WithoutSource. }
   DeleteScratchFile('f1cconsa.o');
   DeleteScratchFile('f1cconsb.o');
   Ok := CompileAndRunInScratch(PSrc, Output, RCode);
