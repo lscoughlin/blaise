@@ -807,9 +807,10 @@ var
 begin
   AsmT := GenAsm(SrcFuncs, TargetArm64);
   { args are pushed left-to-right and popped last-first, so x1 fills before
-    x0; the call is a bl _to the mangled routine symbol }
-  AssertTrue('second arg popped first', Pos(#9'ldr x1, [sp], #16', AsmT) >= 0);
-  AssertTrue('first arg popped last', Pos(#9'ldr x0, [sp], #16', AsmT) >= 0);
+    x0 (the last arg, still in x0, is moved rather than pushed and popped);
+    the call is a bl _to the mangled routine symbol }
+  AssertTrue('second arg placed first, first arg popped last',
+    Pos(#9'mov x1, x0'#10#9'ldr x0, [sp], #16'#10#9'bl _Add2', AsmT) >= 0);
   AssertTrue('direct call', Pos(#9'bl _Add2', AsmT) >= 0);
 end;
 
@@ -861,10 +862,14 @@ begin
       Run()
     end.
     ''', TargetArm64);
-  { the step: truncate to 8 bits, then store the slot }
+  { the step: truncate to 8 bits, then store the counter into its slot;
+    or, when register promotion holds the counter in x24, step and wrap it
+    there }
   AssertTrue('the step wraps the Byte before the store',
-    Pos(#9'add x0, x0, #1' + LF + #9'lsl x0, x0, #56' + LF +
-      #9'lsr x0, x0, #56' + LF + #9'stur x0', AsmT) >= 0);
+    (Pos(#9'add x0, x0, #1' + LF + #9'lsl x0, x0, #56' + LF +
+      #9'lsr x0, x0, #56' + LF + #9'stur x0', AsmT) >= 0) or
+    (Pos(#9'add x24, x24, #1' + LF + #9'lsl x24, x24, #56' + LF +
+      #9'lsr x24, x24, #56' + LF, AsmT) >= 0));
 end;
 
 procedure TArm64BackendTests.TestPipeline_FunctionsAssembleToMachO;
@@ -963,7 +968,9 @@ begin
     The callee spills d0 through x9 into the param slot. }
   AssertTrue('float arg lands in d0', Pos(#9'fmov d0, x9', AsmT) >= 0);
   AssertTrue('callee spills the d0 param', Pos(#9'fmov x9, d0', AsmT) >= 0);
-  AssertTrue('int args pop into x0/x1', Pos(#9'ldr x1, [sp], #16', AsmT) >= 0);
+  AssertTrue('int args land in x0/x1',
+    (Pos(#9'movz x0, #3'#10#9'mov x1, x0', AsmT) >= 0) and
+    (Pos(#9'ldr x0, [sp], #16'#10#9'bl _Mix', AsmT) >= 0));
   AssertTrue('call emitted', Pos(#9'bl _Mix', AsmT) >= 0);
 end;
 
@@ -3539,8 +3546,10 @@ begin
     bare `sub sp, sp, #N` sitting directly between two pushes is the bug
     signature.  After the fix the reservation is bracketed by a pop and a
     re-push. }
+  { (a receiver pushed just before is moved rather than pushed and popped) }
   AssertTrue('receiver is popped before the outgoing area is reserved',
-    Pos(#9'ldr x9, [sp], #16'#10#9'sub sp, sp, #', Body) >= 0);
+    (Pos(#9'ldr x9, [sp], #16'#10#9'sub sp, sp, #', Body) >= 0) or
+    (Pos(#9'mov x9, x0'#10#9'sub sp, sp, #', Body) >= 0));
   AssertTrue('receiver is re-pushed after the reservation',
     Pos(#9'str x9, [sp, #-16]!', Body) >= 0);
 end;
@@ -4969,7 +4978,7 @@ begin
   { (setter writes are lowered to the ordinary call, whose argument path
     passes the record's two eightbytes in x2 and x3) }
   AssertTrue('two-eightbyte record value in x2/x3',
-    Pos(#9'ldr x3, [sp], #16'#10#9'ldr x2, [sp], #16'#10 +
+    Pos(#9'mov x3, x0'#10#9'ldr x2, [sp], #16'#10 +
         #9'ldr x1, [sp], #16'#10#9'ldr x0, [sp], #16'#10#9'bl _TC_PutRec',
       AsmT) >= 0);
 end;
@@ -9082,7 +9091,7 @@ begin
     Pos(#9'bl _TBox_GetItem', AsmT) >= 0);
   { the setter receives value in x2 and key in x1 (popped in that order) }
   AssertTrue('value -> x2, key -> x1 before the setter call',
-    Pos(#9'ldr x2, [sp], #16' + LF + #9'ldr x1, [sp], #16' + LF +
+    Pos(#9'mov x2, x0' + LF + #9'ldr x1, [sp], #16' + LF +
         #9'ldr x0, [sp], #16' + LF + #9'bl _TBox_SetItem', AsmT) >= 0);
   Obj := AssembleArm64ToBytes(AsmT);
   F := ParseMachO(Obj, 'arm64sip.o');

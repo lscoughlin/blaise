@@ -208,6 +208,13 @@ type
                                            (DefineRoutineLastWins): only the
                                            winner's own routines are candidates }
     FTypedConstSeq:        Int;          { numbers the hidden globals of local record constants }
+    { the counters of the counted for loops whose body is being analysed,
+      innermost last (not owned): the body may not write them }
+    FForCounters:          TObjectList;
+    { True while the 'Result := V' an Exit(V) stands for is analysed: it
+      assigns as the routine leaves, so a Result counter is never stepped
+      again and RejectForCounterWrite lets it through }
+    FInExitValue:          Boolean;
     FForInLoopVars:        TStringList;  { stack of active for-in loop-variable names (nested loops
                                            push/pop); a write to one of these is diagnosed — the
                                            mutation goes to a per-iteration copy and is discarded }
@@ -912,6 +919,10 @@ type
       the mutation writes the per-iteration copy and never reaches the
       collection element.  Call at each site that accepts a by-ref actual. }
     procedure WarnIfVarArgIsForInLoopVar(AExpr: TASTExpr);
+    { An error when ASym is the counter of an enclosing counted for loop
+      (AHow says how the body would write it). }
+    procedure RejectForCounterWrite(ASym: TSymbol; const AHow: string;
+      ALine, ACol: Int);
     { Loop bookkeeping for the shared-capture warning: LoopEnter opens a
       loop (AVarName = its control variable, '' for while / repeat) and
       returns the mark LoopLeave closes it with. }
@@ -945,6 +956,11 @@ type
       an interface call site, but the descriptor records per-param var flags,
       which is enough to enforce the lvalue constraint (types are not
       validated at interface-dispatch sites — Phase 3 limitation). }
+    { Fill a call's omitted trailing arguments from an interface method's
+      declared parameters (TIntfParamInfo); a parameter without a default
+      is an error. }
+    procedure AppendIntfDefaultArgs(AArgs, AParams: TObjectList;
+      const AName: string; ALine, ACol: Int);
     procedure ValidateIntfMethodVarArgs(AArgs: TObjectList;
       AIntf: TInterfaceTypeDesc; const AName: string; ALine, ACol: Int);
     function IntfParamInfosFor(AMethod: TMethodDecl;
@@ -1968,6 +1984,7 @@ begin
   FGenericSourceUnits.Duplicates := dupIgnore;
   FGenericSourceUnits.Sorted := True;
   FForInLoopVars        := TStringList.Create();
+  FForCounters          := TObjectList.Create(False);
   FContestedGlobals     := TStringList.Create();
   FShadowedRoutines     := TStringList.Create();
   FDeferredConsts       := TObjectList.Create(False);
@@ -2027,6 +2044,7 @@ begin
   FGenericSourceUnits.Free();
   FActiveTypeParams.Free();
   FForInLoopVars.Free();
+  FForCounters.Free();
   FLoopSharedNames.Free();
   FContestedGlobals.Free();
   FShadowedRoutines.Free();
@@ -8454,6 +8472,7 @@ var
   SavedLoopDepth: Int;
   SavedShared: TStringList;
   SavedForIn:  TStringList;
+  SavedCounters: TObjectList;
   SavedSite: TObject;
   ArgSyms: TObjectList;
   ArgSym: TSymbol;
@@ -8602,6 +8621,7 @@ begin
     SavedLoopDepth := FLoopDepth;
     SavedShared := FLoopSharedNames;
     SavedForIn := FForInLoopVars;
+    SavedCounters := FForCounters;
     SavedSite := FCurrentBlockFirstSite;
     FCurrentClass := nil;
     FCurrentMethodOwner := nil;
@@ -8614,6 +8634,7 @@ begin
     FLoopSharedNames.CaseSensitive := False;
     FForInLoopVars := TStringList.Create();
     FForInLoopVars.CaseSensitive := False;
+    FForCounters := TObjectList.Create(False);
     FTable.PushScope();
     for I := 0 to Templ.TypeParams.Count - 1 do
       FActiveTypeParams.Add(Templ.TypeParams.Strings[I]);
@@ -8648,6 +8669,8 @@ begin
       FLoopSharedNames := SavedShared;
       FForInLoopVars.Free();
       FForInLoopVars := SavedForIn;
+      FForCounters.Free();
+      FForCounters := SavedCounters;
       FLoopDepth := SavedLoopDepth;
       FInNestedOfMethod := SavedNested;
       FCurrentEnclosingDecl := SavedEncl;
@@ -14364,6 +14387,9 @@ begin
         Sym.IsUnretained := TRecordTypeDesc(ADecl.EnvType).FindField(
           ADecl.EnvCaptured.Strings[I]).IsUnretained;
         FTable.Define(Sym);
+        if (ADecl.ForCounterNames <> nil) and
+           (ADecl.ForCounterNames.IndexOf(Sym.Name) >= 0) then
+          FForCounters.Add(Sym);
       end;
 
     if ADecl.IsVarArgs and not ADecl.IsExternal then
@@ -16395,16 +16421,22 @@ begin
       Self.WarnIfNarrowing(VarSym.TypeDesc, ForS.EndExpr, ForS.Line, ForS.Col);
     end;
     Self.WarnIfUnsignedDowntoZero(ForS, VarSym.TypeDesc);
+    Self.RejectForCounterWrite(VarSym, 'reuse it as a for loop''s counter',
+      ForS.Line, ForS.Col);
     LoopMark := Self.LoopEnter(ForS.VarName);
+    FForCounters.Add(VarSym);
     try
       AnalyseStmt(ForS.Body);
     finally
+      FForCounters.Delete(FForCounters.Count - 1);
       Self.LoopLeave(LoopMark);
     end;
   end
   else if AStmt is TForInStmt then
   begin
     ForInS := TForInStmt(AStmt);
+    Self.RejectForCounterWrite(FTable.Lookup(ForInS.VarName),
+      'reuse it as a for-in loop''s variable', ForInS.Line, ForInS.Col);
     { an unanalysed copy, for an enumerator loop that is lowered }
     CollClone := CloneExpr(ForInS.CollExpr);
 
@@ -16598,7 +16630,24 @@ begin
         SynthDecl.ResolvedType := FTable.TypeInt64;
         SynthDecl.IsGlobal    := False;
         FCurrentLocalBlock.Decls.Add(SynthDecl);
-      end;
+
+        { the string the loop iterates: the collection's value when the
+          loop begins, held in a managed local, so a body that appends to
+          or replaces the variable neither changes what is iterated nor
+          frees it underneath the loop (a body appending to S never
+          ended), and Exit or a raise from inside the loop releases it
+          with the routine's other locals }
+        ForInS.CollVarName := '__ficoll_' + IntToStr(FForInCounter);
+        Inc(FForInCounter);
+        SynthDecl := TVarDecl.Create();
+        SynthDecl.Names.Add(ForInS.CollVarName);
+        SynthDecl.TypeName    := 'string';
+        SynthDecl.ResolvedType := CollType;
+        SynthDecl.IsGlobal    := False;
+        FCurrentLocalBlock.Decls.Add(SynthDecl);
+      end
+      else
+        ForInS.CollVarName := '';
       if ForInS.IsCodePointIter then
       begin
         ForInS.AdvVarName := '__adv_' + IntToStr(FForInCounter - 1);
@@ -16822,7 +16871,12 @@ begin
       ExitAssign.IsSynthetic := True;
       ExitAssign.Expr := TExitStmt(AStmt).Value;
       TExitStmt(AStmt).Value := nil;   { ownership moves into the assignment }
-      AnalyseStmt(ExitAssign);          { fills ResolvedLhsType + checks types }
+      FInExitValue := True;
+      try
+        AnalyseStmt(ExitAssign);        { fills ResolvedLhsType + checks types }
+      finally
+        FInExitValue := False;
+      end;
       TExitStmt(AStmt).ResultAssign := ExitAssign;
     end;
   end
@@ -17604,7 +17658,12 @@ var
   PropInfo: TPropertyInfo;
   ExprType: TTypeDesc;
   EmitName: string;
+  ExitValue: Boolean;
 begin
+  { this assignment is the one an Exit(V) stands for; nothing analysed
+    inside it (a closure in V) is }
+  ExitValue := FInExitValue;
+  FInExitValue := False;
   { 'Unit.Var := ...' resolves against that unit's own exports, as a
     qualified read does; a bare target goes through the uses chain. }
   if AAssign.QualifierUnit <> '' then
@@ -17621,6 +17680,10 @@ begin
       NoteNameXref(AAssign.Line, AAssign.Col, AAssign.Name, VarSym, False);
   end;
   Self.NoteLoopAssigned(VarSym);
+  { Exit(V) assigns Result as the routine leaves: the loop never steps
+    again, so a Result counter may take it }
+  if not ExitValue then
+    Self.RejectForCounterWrite(VarSym, 'assign to it', AAssign.Line, AAssign.Col);
   { BUG-001: assigning to a for-in loop variable writes a per-iteration COPY
     that never reaches the collection element — almost always a mistake.
     Standard Pascal (FPC/Delphi) treats for-in as read-only, so the behaviour
@@ -18056,11 +18119,30 @@ begin
   end;
 end;
 
+procedure TSemanticAnalyser.RejectForCounterWrite(ASym: TSymbol;
+  const AHow: string; ALine, ACol: Int);
+begin
+  { The counter changes only by the loop's own step: the loop ends when it
+    equals the end value, and what it holds afterwards is defined
+    (docs/language-rationale.adoc, "The Counted for Loop's Counter").  A
+    write in the body could step over the end value, and the loop would not
+    end. }
+  if (ASym <> nil) and (FForCounters.IndexOf(ASym) >= 0) then
+    SemanticError(
+      Format('''%s'' is the counter of the enclosing for loop: the loop body '
+        + 'cannot %s (only the loop steps it; use a while loop to change it '
+        + 'freely)', [ASym.Name, AHow]), ALine, ACol);
+end;
+
 procedure TSemanticAnalyser.WarnIfVarArgIsForInLoopVar(AExpr: TASTExpr);
 var
   Sym:  TSymbol;
   Root: string;
 begin
+  { a var or out argument, Inc/Dec, or @: each can write the variable }
+  if AExpr is TIdentExpr then
+    Self.RejectForCounterWrite(FTable.Lookup(TIdentExpr(AExpr).Name),
+      'pass it by reference', AExpr.Line, AExpr.Col);
   { BUG-001, by-ref arm: passing a for-in loop variable to a var/out parameter
     (or a mutating built-in such as Inc/SetLength) writes the per-iteration
     copy, so the mutation never reaches the collection element.  Mirrors the
@@ -18268,6 +18350,8 @@ begin
     Info.IsVar := Par.IsVarParam;
     Info.IsConst := Par.IsConstParam;
     Info.IsOpenArray := Par.IsOpenArray;
+    if (Par.DefaultValue <> nil) or Par.HasDefault then
+      Info.DefaultParam := Par;
     if (not Info.IsOpenArray) and (StrPos('<', Info.TypeName) < 0) then
       Info.TypeDesc := LookupDeclaredType(Info.TypeName);
     Result.Add(Info);
@@ -18290,6 +18374,44 @@ begin
       AInfo.TypeDesc := FindTypeOrInstantiate(AInfo.TypeName);
   end;
   Result := AInfo.TypeDesc;
+end;
+
+procedure TSemanticAnalyser.AppendIntfDefaultArgs(AArgs, AParams: TObjectList;
+  const AName: string; ALine, ACol: Int);
+var
+  I: Int;
+  Info: TIntfParamInfo;
+  Par: TMethodParam;
+  Slot: TASTExpr;
+begin
+  for I := AArgs.Count to AParams.Count - 1 do
+  begin
+    Info := TIntfParamInfo(AParams.Items[I]);
+    Par := TMethodParam(Info.DefaultParam);
+    if Par = nil then
+      SemanticError(Format(
+        'Interface method ''%s'' expects %d argument(s), got %d',
+        [AName, AParams.Count, AArgs.Count]), ALine, ACol);
+    if Par.DefaultValue = nil then
+      SemanticError(
+        Format('No default value for parameter ''%s'' of ''%s''',
+          [Par.ParamName, AName]),
+        ALine, ACol);
+    { An interface's parameters are not resolved with its declaration, and
+      the default is typed against the parameter (a set literal needs its
+      set type).  A generic instance's substituted type is not written
+      back: the declaration is shared by every instance. }
+    if (Par.ResolvedType = nil) and SameText(Info.TypeName, Par.TypeName) then
+      Par.ResolvedType := Self.ResolveIntfParam(Info);
+    FXrefSuspended := FXrefSuspended + 1;
+    try
+      AnalyseDefaultValueExpr(Par, AName, ALine, ACol);
+    finally
+      FXrefSuspended := FXrefSuspended - 1;
+    end;
+    Slot := CloneDefaultExprNode(Par.DefaultValue);
+    AArgs.Add(Slot);
+  end;
 end;
 
 procedure TSemanticAnalyser.ValidateIntfMethodVarArgs(AArgs: TObjectList;
@@ -18354,6 +18476,11 @@ begin
     SemanticError(Format(
       'Interface method ''%s'' expects %d argument(s), got %d',
       [AName, Params.Count, AArgs.Count]), ALine, ACol);
+  { Fill each omitted trailing argument from its declared default, as
+    AppendDefaultArgs does for a direct call
+    (BUG-20261207-intf-call-default-args): the slots were left unwritten,
+    so the callee read whatever the argument registers held. }
+  Self.AppendIntfDefaultArgs(AArgs, Params, AName, ALine, ACol);
   for I := 0 to AArgs.Count - 1 do
   begin
     Info := TIntfParamInfo(Params.Items[I]);
@@ -26642,6 +26769,15 @@ begin
     AExpr.LiftedDecl := MD;
     Self.InheritEnclosingConsts(AExpr.Decl);
     MD.IsAnonThunk := True;
+    { the enclosing loops' counters stay read-only in the body, which is
+      analysed later, outside those loops }
+    if FForCounters.Count > 0 then
+    begin
+      MD.ForCounterNames := TStringList.Create();
+      MD.ForCounterNames.CaseSensitive := False;
+      for I := 0 to FForCounters.Count - 1 do
+        MD.ForCounterNames.Add(TSymbol(FForCounters.Items[I]).Name);
+    end;
     { Hidden VALUE slot for argument-position materialisation: a 16-byte
       local of this literal's reference type in the enclosing frame.  The
       native backend builds the fat value here when the literal is consumed
@@ -27168,6 +27304,7 @@ var
   ND:      TMethodDecl;
   Sym:     TSymbol;
   I:       Int;
+  CounterMark: Int;
 begin
   { The signature facts AnalyseStandaloneDecls would have computed. }
   for I := 0 to MD.Params.Count - 1 do
@@ -27205,9 +27342,21 @@ begin
         Sym.Free();
     end;
   end;
+  { a global counter of a loop enclosing the literal: the body resolves
+    the same symbol (a captured local joins in AnalyseStandaloneDecl) }
+  CounterMark := FForCounters.Count;
+  if MD.ForCounterNames <> nil then
+    for I := 0 to MD.ForCounterNames.Count - 1 do
+    begin
+      Sym := FTable.Lookup(MD.ForCounterNames.Strings[I]);
+      if (Sym <> nil) and Sym.IsGlobal then
+        FForCounters.Add(Sym);
+    end;
   try
     AnalyseStandaloneDecl(MD);
   finally
+    while FForCounters.Count > CounterMark do
+      FForCounters.Delete(FForCounters.Count - 1);
     if Nested <> nil then
       FTable.PopScope();
   end;
@@ -27769,6 +27918,10 @@ var
   BaseType: TTypeDesc;
   Idx, K: Int;
 begin
+  { @Counter in a for loop's body: the address could write it }
+  if AExpr.Expr is TIdentExpr then
+    Self.RejectForCounterWrite(FTable.Lookup(TIdentExpr(AExpr.Expr).Name),
+      'take its address', AExpr.Line, AExpr.Col);
   { @FuncName / @ProcName — if the inner is a bare identifier that
     resolves to a standalone function or procedure, build a procedural
     type matching the function's signature and return it.  This must run

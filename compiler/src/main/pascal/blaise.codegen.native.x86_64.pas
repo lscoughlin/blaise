@@ -352,6 +352,9 @@ type
       EmitFunctionDef; consulted by ConstStrShape.  Mirrors the QBE
       backend's FConstArgUnsafe. }
     FConstArgUnsafe: TStringList;
+    { the current routine's locals something besides their own slot can
+      reach (CollectReachableLocals) -- never appended to in place }
+    FAppendReach: TStringList;
 
     { Exception-frame accounting (per-function, reset in ClearFrame):
       FExcDepth    — number of exc frames currently live (pushed − popped).
@@ -2043,6 +2046,8 @@ begin
   FConstArgUnsafe.CaseSensitive := True;
   FConstArgUnsafe.Sorted := True;
   FConstArgUnsafe.Duplicates := dupIgnore;
+  FAppendReach := TStringList.Create();
+  FAppendReach.CaseSensitive := False;
 end;
 
 procedure TX86_64Backend.AdoptStrategies(ABoundaryAbi: TX86BoundaryAbi;
@@ -2091,6 +2096,7 @@ begin
   FMaterialisedCaps.Free();
   FDynElemHooks.Free();
   FConstArgUnsafe.Free();
+  FAppendReach.Free();
   FImportedUnits.Free();
   FFiniReleased.Free();
   FUnitFiniNames.Free();
@@ -13587,19 +13593,32 @@ end;
 
 function TX86_64Backend.EmitForInStrOnce(AStmt: TForInStmt): string;
 begin
-  { a transient string collection (MkStr(N), S + T) is evaluated ONCE into
-    a per-site scratch, owned there and released after the loop -- it was
-    re-evaluated, and leaked, every pass.  '' for any other collection. }
-  Result := '';
-  if not ArcBuiltinStrArgOwnsRef(AStmt.CollExpr) then
-    Exit;
-  Result := Self.NewScratchOperand(8);
+  { the string the loop iterates is evaluated ONCE and held until the loop
+    ends: the front end's managed local (CollVarName), which Exit and a
+    raise release with the routine's other locals, or a per-site scratch
+    where no local block was open.  A variable was read afresh every pass
+    -- a body appending to it never ended, and one replacing it freed the
+    bytes being iterated -- and a transient was re-evaluated and leaked.
+    A borrowed or rc=0 value is retained; the slot may still hold an
+    earlier pass's string that an exception left, released first. }
+  if AStmt.CollVarName <> '' then
+    Result := Self.VarOperand(AStmt.CollVarName)
+  else
+    Result := Self.NewScratchOperand(8);
   Self.EmitExprToEax(AStmt.CollExpr);
-  if ArcExprIsUnownedStrTransient(AStmt.CollExpr) then
+  if not ArcBuiltinStrArgOwnsRef(AStmt.CollExpr) or
+     ArcExprIsUnownedStrTransient(AStmt.CollExpr) then
   begin
     Self.Emit(#9'pushq %rax');
     Self.Emit(#9'movq %rax, %rdi');
     Self.Emit(#9'callq _StringAddRef');
+    Self.Emit(#9'popq %rax');
+  end;
+  if AStmt.CollVarName <> '' then
+  begin
+    Self.Emit(#9'pushq %rax');
+    Self.Emit(Format(#9'movq %s, %%rdi', [Result]));
+    Self.Emit(#9'callq _StringRelease');
     Self.Emit(#9'popq %rax');
   end;
   Self.Emit(Format(#9'movq %%rax, %s', [Result]));
@@ -18027,6 +18046,7 @@ var
   WhileS: TWhileStmt;
   RepS:  TRepeatStmt;
   Asgn:  TAssignment;
+  Tail:  TASTExpr;
   FA:    TFieldAssignment;
   LNilStore, LSkipAdd, LDone: string;
   CVStore: TAssignment;
@@ -19015,6 +19035,24 @@ begin
         if Asgn.IsThreadVar then Self.MarkThreadVar(Asgn.Name);
         Self.EmitStoreFloat(Self.VarOperand(Asgn.Name), Asgn.ResolvedLhsType);
       end;
+    end
+    else if (InPlaceAppendTail(Asgn, FAppendReach) <> nil) and
+            not Self.IsCaptured(Asgn.Name) and Self.IsLocal(Asgn.Name) then
+    begin
+      { S := S + X on a local only its slot reaches: X first, then
+        _StringAppend(@S, X) grows S in place when it is the only
+        reference.  X's transient is disposed as a concatenation operand's
+        would be.  Slot 0 = X, 8 = pad. }
+      Tail := InPlaceAppendTail(Asgn, FAppendReach);
+      Self.Emit(#9'subq $16, %rsp');
+      Self.EmitExprToEax(Tail);
+      Self.Emit(#9'movq %rax, (%rsp)');
+      Self.Emit(#9'movq %rax, %rsi');
+      Self.EmitVarAddr(Asgn.Name, '%rdi');
+      Self.Emit(#9'callq _StringAppend');
+      if ArcBuiltinStrArgOwnsRef(Tail) then
+        Self.EmitStrDisposeFromSlot(Tail, '(%rsp)');
+      Self.Emit(#9'addq $16, %rsp');
     end
     else if (Asgn.ResolvedLhsType <> nil) and
             (Asgn.ResolvedLhsType.Kind = tyString) then
@@ -28060,6 +28098,7 @@ begin
     variable-access paths redirect through the capture pointers. }
   FCapturedVars := ADecl.CapturedVars;
   FEnvVarNames  := ADecl.EnvCaptured;
+  CollectReachableLocals(ADecl, FAppendReach);
   FBlockEnvVarNames := ADecl.BlockEnvCaptured;
 
   { Rebuild the borrowed-argument blocklist for this function: address-taken

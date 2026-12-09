@@ -72,6 +72,16 @@ type
       string pointer.  Chr(N) and a literal alongside, for contrast. }
     procedure TestRun_ByteElementWrite_NamedCharConst;
     procedure TestRun_StringSubscript_WriteCOW;
+    { S := S + X appended in place keeps every holder's value: a copy taken
+      before the append, a literal, S + S, an empty tail, Result, a var
+      argument and a nested routine that change S while X is evaluated, a
+      closure's capture and a global }
+    procedure TestRun_SelfAppend_KeepsEveryHoldersValue;
+    { for-in over a string iterates the value the string had when the loop
+      began, by byte and by code point, while the body appends to it or
+      replaces it: it read the variable afresh every pass, so appending in
+      the body never ended }
+    procedure TestRun_ForInString_IteratesItsStartingValue;
     procedure TestRun_StringSubscript_WriteVarParam;
     { BUG-20260726-arm64-field-characcess-dropped — a subscript on a STRING
       FIELD is folded into the field access (IsCharAccess), not a
@@ -715,6 +725,204 @@ procedure TE2EStringOpsTests.TestRun_StringSubscript_WriteCOW;
 begin
   if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
   AssertRunsOnAll(SrcStringSubscriptCOW, 'JELLO' + LE + 'HELLO' + LE + 'WORLD' + LE, 0);
+end;
+
+const
+  SrcSelfAppend = '''
+    program P;
+    type
+      TProc = reference to procedure;
+    var
+      G: string;
+
+    function Bumped(var A: string): string;
+    begin
+      A := 'changed';
+      Result := 'r';
+    end;
+
+    function Joined(N: Int): string;
+    var
+      I: Int;
+    begin
+      Result := '';
+      for I := 0 to N - 1 do
+        Result := Result + IntToStr(I mod 10);
+    end;
+
+    procedure VarArg();
+    var
+      S: string;
+    begin
+      S := 'a';
+      S := S + Bumped(S);
+      WriteLn(S);
+    end;
+
+    procedure Nested();
+    var
+      S: string;
+      function Bump(): string;
+      begin
+        S := 'zz';
+        Result := '!';
+      end;
+    begin
+      S := 'a';
+      S := S + Bump();
+      WriteLn(S);
+    end;
+
+    procedure Captured();
+    var
+      S: string;
+      Show: TProc;
+    begin
+      S := 'c';
+      Show := procedure begin WriteLn(S) end;
+      S := S + 'd';
+      Show();
+    end;
+
+    procedure Main();
+    var
+      S, T: string;
+      I: Int;
+    begin
+      S := '';
+      for I := 0 to 99999 do
+        S := S + 'x';
+      WriteLn(Length(S));
+      T := S;
+      S := S + 'y';
+      WriteLn(Length(T), ' ', Length(S), ' ', T[Length(T) - 1], ' ', S[Length(S) - 1]);
+      S := 'lit';
+      S := S + '!';
+      WriteLn(S);
+      S := S + S;
+      WriteLn(S);
+      S := S + '';
+      WriteLn(S);
+      WriteLn(Length(Joined(1000)), ' ', Copy(Joined(12), 8, 4));
+      VarArg();
+      Nested();
+      Captured();
+      G := 'g';
+      G := G + 'h';
+      WriteLn(G);
+    end;
+
+    begin
+      Main();
+    end.
+    ''';
+
+const
+  SrcForInSnapshot = '''
+    program P;
+    var
+      G: string;
+
+    procedure Bytes();
+    var
+      S: string;
+      B: Byte;
+      N: Int;
+    begin
+      S := Copy('ab', 0, 2);
+      N := 0;
+      for B in S do
+      begin
+        S := S + 'c';
+        N := N + 1;
+      end;
+      WriteLn(S, ' ', N);
+    end;
+
+    procedure Replaced();
+    var
+      S, Seen: string;
+      B: Byte;
+    begin
+      S := Copy('xyz', 0, 3);
+      Seen := '';
+      for B in S do
+      begin
+        S := IntToStr(B);
+        Seen := Seen + Chr(B);
+      end;
+      WriteLn(Seen, ' ', S);
+    end;
+
+    procedure CodePoints();
+    var
+      S: string;
+      C: Int32;
+      N: Int;
+    begin
+      S := Copy('h' + #$C3#$A9, 0, 3);
+      N := 0;
+      for C in S do
+      begin
+        S := S + 'q';
+        N := N + 1;
+      end;
+      WriteLn(N, ' ', Length(S));
+    end;
+
+    function FirstDigit(): Int;
+    var
+      S: string;
+      B: Byte;
+    begin
+      Result := -1;
+      S := Copy('ab7c', 0, 4);
+      for B in S do
+      begin
+        S := '';
+        if (B >= 48) and (B <= 57) then
+          Exit(B - 48);
+      end;
+    end;
+
+    procedure Main();
+    var
+      B: Byte;
+      N: Int;
+    begin
+      Bytes();
+      Replaced();
+      CodePoints();
+      WriteLn(FirstDigit());
+      G := Copy('gh', 0, 2);
+      N := 0;
+      for B in G do
+      begin
+        G := G + 'i';
+        N := N + 1;
+      end;
+      WriteLn(G, ' ', N);
+    end;
+
+    begin
+      Main();
+    end.
+    ''';
+
+procedure TE2EStringOpsTests.TestRun_ForInString_IteratesItsStartingValue;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertRunsOnAll(SrcForInSnapshot,
+    'abcc 2' + LE + 'xyz 122' + LE + '2 5' + LE + '7' + LE + 'ghii 2' + LE, 0);
+end;
+
+procedure TE2EStringOpsTests.TestRun_SelfAppend_KeepsEveryHoldersValue;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertRunsOnAll(SrcSelfAppend,
+    '100000' + LE + '100000 100001 120 121' + LE + 'lit!' + LE +
+    'lit!lit!' + LE + 'lit!lit!' + LE + '1000 8901' + LE + 'ar' + LE +
+    'a!' + LE + 'cd' + LE + 'gh' + LE, 0);
 end;
 
 procedure TE2EStringOpsTests.TestRun_StringSubscript_WriteVarParam;

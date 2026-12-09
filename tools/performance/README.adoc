@@ -21,12 +21,110 @@ toc::[]
 | Tight integer-arithmetic loop (50M iterations, no calls). Measures raw
   arithmetic codegen. Output: `349999994`.
 
+| `bench_bytes.pas`
+| Byte-buffer workloads over 32 MB, as in decoding a PNG: a plain Adler-style
+  loop (`sum`, the scalar locals a register allocator should keep in
+  registers), the stdlib's CRC-32 and the stdlib's inflate.  Output:
+  `sum 3574314541`, `crc32 3366715940`, `inflate 33554432`; `--times` adds
+  each phase's best of three on stderr.
+
+| `reference/BenchBytes.java`
+| The same buffer and phases on the JVM (JIT-compiled loop, CRC32 intrinsic,
+  native zlib), as the reference point for `bench_bytes`.
+
 | `run-benchmarks.sh`
-| Runs both programs through each backend and times the EXECUTION (best of 3),
-  after checking both backends produce identical output. `--full` also times
-  the compiler self-compile per backend and captures valgrind instruction
-  counts.
+| Compiles each program, prints its output and times the EXECUTION (best of
+  3).  Checks `bench_bytes`'s output, then prints its phase times beside
+  Java's.  `--full` also times the compiler self-compile and captures
+  valgrind instruction counts.  Runs on Linux and macOS.
 |===
+
+== bench_bytes against Java (2026-12-07, Apple silicon, arm64)
+
+Best of three, milliseconds for 32 MB.  Each column is the same benchmark
+built by the compiler and stdlib of that step, measured on the same machine
+on the same day; every build prints the expected output.
+
+[cols="2,1,1,1,1,1,1,1",options="header"]
+|===
+| Phase | Start | Hardware CRC | Register promotion | Operand loading | Register operands | Java 25 | Now vs Java
+
+| `sum` (plain Pascal loop)
+| 74
+| 74
+| 45
+| 16
+| *8*
+| 7
+| 1.1x slower
+
+| `crc32`
+| 189
+| *2*
+| 2
+| 2
+| 2
+| 2
+| par
+
+| `inflate` (stdlib `Compression.Deflate`; Java: native zlib)
+| 176
+| 176
+| 162
+| 115
+| *112*
+| 4
+| 28x slower
+|===
+
+The steps, in order:
+
+Start::
+CRC-32 is slicing-by-4 in Pascal; arm64 code generation keeps every local
+in its stack slot and parks each binary operator's left operand on the
+stack, so the `sum` loop body is about 40 instructions with eight stack
+accesses.
+
+Hardware CRC (`b6e64d61`)::
+`Crc32Update` uses the ARMv8 `crc32x`/`crc32b` instructions on arm64, which
+compute zlib's CRC-32 directly: 94 times faster, level with Java.
+
+Register promotion (`12f44dc4`, `4e0037fc`)::
+The four most-used scalar locals and parameters of each routine live in the
+callee-saved `x24`-`x27`; the `sum` loop's sums, pointer and counter no
+longer touch the frame.
+
+Operand loading (`e1bb867f`)::
+A literal, constant or register-held operand loads straight into its
+operand register instead of being parked on the stack, a small literal is
+an `add`/`sub` immediate, and a push followed at once by its pop becomes a
+move.  The `sum` loop body is 22 instructions with one memory access.
+
+Register operands (`f5586651`)::
+An operator reads a promoted variable in its register and, assigning to
+one, computes straight into it (in 32 bits for a narrow target, narrowed in
+place); `P^` loads through the pointer's register; the loop bound is
+promoted too (the pool is now `x24`-`x28`), and the counter is compared and
+stepped in its register.  The `sum` loop body is eight instructions:
+
+----
+ldrb w0, [x26]        ; P^
+add  w25, w25, w0     ; A := A + P^
+add  w28, w28, w25    ; B := B + A
+add  x26, x26, #1     ; P := P + 1
+cmp  x24, x27         ; I = the bound?
+b.eq Lflast
+add  x24, x24, #1     ; Inc(I)
+b    Lfor
+----
+
+The `sum` gap is now within 15%: eight instructions a byte, of which the
+counter's compare and step could go if the loop ran on the pointer alone.
+The `inflate` gap is
+code generation and the library's algorithm together: inflate's hot loops
+work on record fields and arrays, which promotion does not reach (see
+`docs/future-improvements.adoc`, _StdLib — Compression and Checksums_ and
+_Compiler — Code Size and Optimisation_).
 
 == Running
 

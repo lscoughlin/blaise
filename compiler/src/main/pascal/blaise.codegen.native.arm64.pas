@@ -30,7 +30,9 @@ unit blaise.codegen.native.arm64;
     x16/x17          IP0/IP1 (linker veneers) — not used by codegen
     x18              RESERVED by Apple — never touched
     x19-x28          callee-saved (x19 = ARC base anchor, x20/x21 = the
-                     ARC walk scratch pair — the %rbx/%r14/%r15 analogues)
+                     ARC walk scratch pair — the %rbx/%r14/%r15 analogues;
+                     x24-x28 = the register promotion pool, see
+                     blaise.codegen.native.arm64.promo)
     x29/x30          frame pointer / link register — the fp chain is ALWAYS
                      maintained (Darwin unwind requirement)
     sp               16-byte aligned at every call
@@ -46,7 +48,8 @@ interface
 uses
   SysUtils, Classes, contnrs, Generics.Collections, uAST, uSymbolTable,
   uStrCompat, blaise.codegen, blaise.codegen.native.backend, strutils,
-  blaise.codegen.target, uDebugFacts, uUnwindFacts;
+  blaise.codegen.target, uDebugFacts, uUnwindFacts,
+  blaise.codegen.native.arm64.promo, blaise.codegen.arcshapes;
 
 const
   VIRT_NONE = -1;   { EmitCall: no virtual dispatch — direct bl }
@@ -86,6 +89,35 @@ type
     FFrame:       TDictionary<string, Int>;  { local -> POSITIVE byte
                                                    distance below x29 }
     FFrameSize:   Int;
+    { Register promotion (docs/arm64-register-promotion-design.adoc): the
+      observer of the routine being emitted (nil outside a routine), and the
+      BLAISE_PROMO_LOG / _LIMIT / _ONLY controls, as on x86-64. }
+    FPromo: TArm64PromoTracker;
+    FPromoLog: Boolean;
+    FPromoLimit: Int;
+    FPromoOnly: string;
+    FPromoCount: Int;
+    { The names PromoDecide chose for the routine just emitted, in pool
+      register order (nil: none, or not decided). }
+    FPromoChoice: TStringList;
+    { The routine is being emitted again after promotion chose names: no new
+      decision is made. }
+    FPromoSecondPass: Boolean;
+    { The names the next routine emission keeps in pool registers, in pool
+      order (nil: none), and whether that emission failed. }
+    FPromoRequest: TStringList;
+    { The last push of x0: the buffer it went to, and that buffer's length
+      before and after it.  A pop that follows it with nothing between
+      cancels it (EmitPopTo). }
+    { A promoted register the next integer operator may compute into
+      (EmitAssignment offers it, EmitExprToX0 takes it at entry), whether in
+      its 32-bit form, and whether the operator did. }
+    FIntDest: string;
+    FIntDestW: Boolean;
+    FIntDestUsed: Boolean;
+    FPushBuf: TObject;
+    FPushStart, FPushEnd: Int;
+    FPromoFailure: string;
     { OPDF debug facts (--debug-opdf), the x86-64 backend's counterpart: the
       emitted label per routine (LowPC), an end label after its final ret
       (HighPC), every named frame slot at its signed x29 offset, and a
@@ -293,6 +325,9 @@ type
     FEnvPacked: TStringList;     { owned: EnvCaptured + BlockEnvCaptured -- every
                                    name living in a PACKED env, when a routine
                                    has block envs (FCurEnvCaptured points here) }
+    { owned: the current routine's locals something besides their own slot
+      can reach (CollectReachableLocals) -- never appended to in place }
+    FAppendReach: TStringList;
     FEnvCaps: TStringList;       { owned: CapturedVars + EnvCaptured merged for
                                    a routine with a closure env (FCapturedVars
                                    points here while it is emitted) }
@@ -433,6 +468,28 @@ type
     procedure EmitNormaliseNarrowSlot(const AName: string; AType: TTypeDesc);
     { Address of a variable's storage (record base / slot address). }
     procedure EmitSlotAddr(const AReg, AName: string);
+    procedure PromoLoopEnter();
+    function PromoMove(const AReg, AName: string; AStore: Boolean): Boolean;
+    { An integer operand that loads into any register with no code that can
+      run or write: a literal, an integer constant, or a variable living in
+      a pool register or a whole (8-byte) frame slot of its own. }
+    function IsIntLeaf(AExpr: TASTExpr): Boolean;
+    { A leaf that is promoted: no code but this routine's own can write it. }
+    function IsPromotedLeaf(AExpr: TASTExpr): Boolean;
+    { Loads the leaf AExpr (IsIntLeaf) into AReg, as EmitExprToX0 would
+      into x0. }
+    procedure EmitIntLeafTo(AExpr: TASTExpr; const AReg: string);
+    { The pool register of a promoted leaf (IsPromotedLeaf). }
+    function PromotedLeafReg(AExpr: TASTExpr): string;
+    { The kinds an operator computing in 32 bits into a promoted target
+      leaves exactly as the 64-bit operator and EmitNarrowX0 would. }
+    function Narrow32Fusable(AType: TTypeDesc): Boolean;
+    procedure EmitPromoSaveRestore(AStore: Boolean);
+    procedure PromoScanBody(const ABody: string);
+    procedure PromoLoopLeave();
+    { Records which names of ADecl (symbol ASym) would be promoted. }
+    procedure PromoDecide(ADecl: TMethodDecl; const ASym: string);
+    procedure EmitNarrowReadAddr(const AReg, AName: string);
     procedure EmitRecIdentAddr(const AReg: string; AE: TIdentExpr);
     procedure EmitRecFieldAddrToX0(AFA: TFieldAccessExpr);
     { x0 := the address a member const ARRAY access names: the data blob,
@@ -644,6 +701,8 @@ type
     procedure EmitForInAssignAddr(AStmt: TForInStmt; AOwned: Boolean);
     procedure EmitPointerWrite(AStmt: TPointerWriteStmt);
     procedure EmitNarrowX0(AType: TTypeDesc);
+    { EmitNarrowX0 on the register AReg (x form). }
+    procedure EmitNarrowReg(const AReg: string; AType: TTypeDesc);
     { The header of an immortal string literal of ALen bytes. }
     procedure EmitStrLitHeader(ALen: Int64);
     { Evaluate an integer argument the RTL takes as Int64 (a Copy, PosEx,
@@ -674,6 +733,9 @@ type
     procedure EmitUnwindBlock;
     procedure EmitFunctionDef(ADecl: TMethodDecl;
       AWeakBind: Boolean = False);
+    { One emission of a routine; EmitFunctionDef runs it once, or again
+      after rolling back when register promotion chose names. }
+    procedure EmitFunctionDefCore(ADecl: TMethodDecl; AWeakBind: Boolean);
     { Each generic function instance's body, reporting its allocations
       under the template's declaring unit. }
     procedure EmitGenericFuncInstances(AInstances: TObjectList);
@@ -812,6 +874,8 @@ type
       pointer first. }
     procedure EmitFieldElemAddr(AFAE: TFieldAccessExpr);
     procedure EmitElemLoad(AElem: TTypeDesc);
+    { EmitElemLoad from the address in ABase (x form) rather than x0. }
+    procedure EmitElemLoadFrom(const ABase: string; AElem: TTypeDesc);
     function  AggHasManaged(AType: TTypeDesc): Boolean;
     { An aggregate handled as plain inline bytes -- a jumbo set, or a static
       array of unmanaged elements.  Its value evaluates to an ADDRESS; a
@@ -1198,6 +1262,9 @@ begin
   FUnwTrans := TList<Int>.Create();
   FUnwPend := TList<Int>.Create();
   FFrame       := TDictionary<string, Int>.Create();
+  FPromoLog := GetEnvironmentVariable('BLAISE_PROMO_LOG') <> '';
+  FPromoLimit := StrToIntDef(GetEnvironmentVariable('BLAISE_PROMO_LIMIT'), -1);
+  FPromoOnly := GetEnvironmentVariable('BLAISE_PROMO_ONLY');
   FGlobalNames := TStringList.Create();
   FGenStatic := TStringList.Create();
   FGenStaticEmitted := TStringList.Create();
@@ -1258,10 +1325,13 @@ begin
   FEnvCaps := TStringList.Create();
   FEnvPacked := TStringList.Create();
   FHandlerVars := TStringList.Create();
+  FAppendReach := TStringList.Create();
+  FAppendReach.CaseSensitive := False;
 end;
 
 destructor TArm64Backend.Destroy;
 begin
+  FAppendReach.Free();
   FUnw.Free();
   FUnwAggTypes.Free();
   FUnwAggLbls.Free();
@@ -2174,8 +2244,12 @@ var
   Off: Int;
   Sym: string;
 begin
+  if PromoMove(AReg, AName, False) then
+    Exit;
   if FFrame.TryGetValue(AName, Off) then
   begin
+    if FPromo <> nil then
+      FPromo.NoteSlotUse(AName);
     if Off <= 256 then
       Self.Emit(Format(#9'ldur %s, [x29, #-%d]', [AReg, Off]))
     else
@@ -2312,8 +2386,12 @@ var
   Off: Int;
   Sym: string;
 begin
+  if PromoMove(AReg, AName, True) then
+    Exit;
   if FFrame.TryGetValue(AName, Off) then
   begin
+    if FPromo <> nil then
+      FPromo.NoteSlotUse(AName);
     if Off <= 256 then
       Self.Emit(Format(#9'stur %s, [x29, #-%d]', [AReg, Off]))
     else
@@ -2346,6 +2424,243 @@ begin
     nil);
 end;
 
+{ True for a type register promotion can hold: an unmanaged integer-family
+  scalar (Boolean and enumerations included) or a raw pointer. }
+function PromoTypeOk(AType: TTypeDesc): Boolean;
+begin
+  Result := (AType <> nil) and
+    (IsIntFam(AType) or (AType.Kind in [tyPointer, tyPChar]));
+end;
+
+{ When AName is promoted in the routine being emitted: moves it into AReg
+  (AStore False) or AReg into it (AStore True) and answers True.  Only a
+  64-bit general register (or xzr, stored) can be moved; any other form
+  fails the promoted emission. }
+function TArm64Backend.PromoMove(const AReg, AName: string;
+  AStore: Boolean): Boolean;
+var
+  R: string;
+begin
+  Result := False;
+  if FPromo = nil then Exit;
+  R := FPromo.RegOf(AName);
+  if R = '' then Exit;
+  Result := True;
+  if not (((Length(AReg) >= 2) and (Copy(AReg, 0, 1) = 'x') and
+           (StrAt(AReg, 1) >= Ord('0')) and (StrAt(AReg, 1) <= Ord('9'))) or
+          (AStore and (AReg = 'xzr'))) then
+  begin
+    FPromo.Fail(AName + ' moved through ' + AReg);
+    Exit;
+  end;
+  if AStore then
+    Self.Emit(Format(#9'mov %s, %s', [R, AReg]))
+  else if AReg <> R then
+    Self.Emit(Format(#9'mov %s, %s', [AReg, R]));
+end;
+
+{ Saves (AStore True) or restores the pool registers the routine uses, in
+  the '__promo_save' frame slots. }
+procedure TArm64Backend.EmitPromoSaveRestore(AStore: Boolean);
+var
+  I, Base, Off: Int;
+  Op: string;
+begin
+  if (FPromo = nil) or (FPromo.PromotedNames().Count = 0) then Exit;
+  if not FFrame.TryGetValue('__promo_save', Base) then
+    InternalError('promoted routine without a __promo_save slot', nil);
+  if AStore then Op := 'stur' else Op := 'ldur';
+  for I := 0 to FPromo.PromotedNames().Count - 1 do
+  begin
+    Off := Base - 8 * I;
+    if Off <= 256 then
+      Self.Emit(Format(#9'%s %s, [x29, #-%d]', [Op, PromoPoolReg(I), Off]))
+    else
+    begin
+      EmitAddSubImm('sub', 'x9', 'x29', Off);
+      if AStore then Op := 'str' else Op := 'ldr';
+      Self.Emit(Format(#9'%s %s, [x9]', [Op, PromoPoolReg(I)]));
+      if AStore then Op := 'stur' else Op := 'ldur';
+    end;
+  end;
+end;
+
+{ A second guard after a promoted body is emitted: no x29 operand may still
+  name a promoted variable's slot. }
+procedure TArm64Backend.PromoScanBody(const ABody: string);
+var
+  I, Off: Int;
+  Name: string;
+begin
+  if (FPromo = nil) or (FPromo.PromotedNames().Count = 0) then Exit;
+  for I := 0 to FPromo.PromotedNames().Count - 1 do
+  begin
+    Name := FPromo.PromotedNames().Strings[I];
+    if not FFrame.TryGetValue(Name, Off) then Continue;
+    if (Pos(Format('[x29, #-%d]', [Off]), ABody) >= 0) or
+       (Pos(Format(', x29, #%d', [Off]) + #10, ABody) >= 0) then
+      FPromo.Fail('slot of ' + Name + ' in the emitted text');
+  end;
+end;
+
+function TArm64Backend.IsIntLeaf(AExpr: TASTExpr): Boolean;
+var
+  Id: TIdentExpr;
+begin
+  Result := False;
+  if AExpr is TIntLiteral then
+    Exit(True);
+  if not (AExpr is TIdentExpr) or (AExpr.ResolvedType = nil) then
+    Exit;
+  Id := TIdentExpr(AExpr);
+  if Id.IsConstant then
+    Exit(IsIntFam(AExpr.ResolvedType) and (Id.ConstArraySymbol = ''));
+  if not PromoTypeOk(AExpr.ResolvedType) or Id.IsGlobal or Id.IsThreadVar or
+     Id.IsImplicitSelf or Id.IsImplicitSelfMethod or Id.IsMetaclassRef or
+     (Id.QualifierUnit <> '') or (Id.LoweredExpr <> nil) or
+     (Id.ParamMode = pmVar) or IsCaptured(Id.Name) then
+    Exit;
+  if IsPromotedLeaf(AExpr) then
+    Exit(True);
+  { a narrower variable is read at its exact width (see EmitExprToX0) }
+  Result := FFrame.ContainsKey(Id.Name) and (AExpr.ResolvedType.RawSize() = 8);
+end;
+
+function TArm64Backend.IsPromotedLeaf(AExpr: TASTExpr): Boolean;
+begin
+  Result := (FPromo <> nil) and (AExpr is TIdentExpr) and
+    not TIdentExpr(AExpr).IsConstant and
+    (TIdentExpr(AExpr).ParamMode <> pmVar) and
+    (FPromo.RegOf(TIdentExpr(AExpr).Name) <> '');
+end;
+
+procedure TArm64Backend.EmitIntLeafTo(AExpr: TASTExpr; const AReg: string);
+begin
+  if AExpr is TIntLiteral then
+    EmitIntLiteral(AReg, TIntLiteral(AExpr).Value)
+  else if TIdentExpr(AExpr).IsConstant then
+    EmitIntLiteral(AReg, TIdentExpr(AExpr).ConstValue)
+  else
+    EmitLoadSlot(AReg, TIdentExpr(AExpr).Name);   { a promoted one: a mov }
+end;
+
+function TArm64Backend.PromotedLeafReg(AExpr: TASTExpr): string;
+begin
+  Result := FPromo.RegOf(TIdentExpr(AExpr).Name);
+end;
+
+function TArm64Backend.Narrow32Fusable(AType: TTypeDesc): Boolean;
+begin
+  Result := (AType <> nil) and
+    (AType.Kind in [tyInteger, tyEnum, tyUInt32, tyByte, tyWord, tySmallInt,
+                    tyInt8]);
+end;
+
+procedure TArm64Backend.PromoLoopEnter();
+begin
+  if FPromo <> nil then
+    FPromo.LoopDepth := FPromo.LoopDepth + 1;
+end;
+
+procedure TArm64Backend.PromoLoopLeave();
+begin
+  if FPromo <> nil then
+    FPromo.LoopDepth := FPromo.LoopDepth - 1;
+end;
+
+procedure TArm64Backend.PromoDecide(ADecl: TMethodDecl; const ASym: string);
+var
+  Cands, Chosen: TStringList;
+  I, J: Int;
+  P: TMethodParam;
+  VD: TVarDecl;
+  Line, Why: string;
+begin
+  if (FPromo = nil) or FPromo.SecondPass then Exit;
+  Why := '';
+  if FDbgFacts <> nil then
+    Why := 'debug'
+  else if FPromo.HasTry then
+    Why := 'try'
+  else if (FPromoOnly <> '') and (ASym <> FPromoOnly) then
+    Why := 'only'
+  else if (FPromoLimit >= 0) and (FPromoCount >= FPromoLimit) then
+    Why := 'limit';
+  if Why <> '' then
+    Line := ASym + ': none (' + Why + ')'
+  else
+  begin
+    Cands := TStringList.Create();
+    Cands.CaseSensitive := True;
+    try
+      for I := 0 to ADecl.Params.Count - 1 do
+      begin
+        P := TMethodParam(ADecl.Params.Items[I]);
+        if not P.IsVarParam and not P.IsOpenArray and
+           PromoTypeOk(P.ResolvedType) then
+          Cands.Add(P.ParamName);
+      end;
+      if FIsFunction and PromoTypeOk(ADecl.ResolvedReturnType) then
+        Cands.Add('Result');
+      for I := 0 to ADecl.Body.Decls.Count - 1 do
+      begin
+        VD := TVarDecl(ADecl.Body.Decls.Items[I]);
+        if PromoTypeOk(VD.ResolvedType) then
+          for J := 0 to VD.Names.Count - 1 do
+            Cands.Add(VD.Names.Strings[J]);
+      end;
+      { hidden slots (counted loops' bounds), after the declared names }
+      for I := 0 to FPromo.Hidden().Count - 1 do
+        Cands.Add(FPromo.Hidden().Strings[I]);
+      Chosen := ChoosePromotions(FPromo, Cands);
+      try
+        if Chosen.Count = 0 then
+          Line := ASym + ': none (no candidates)'
+        else
+        begin
+          Line := ASym + ':';
+          for I := 0 to Chosen.Count - 1 do
+            Line := Line + ' ' + Chosen.Strings[I] + '=' + PromoPoolReg(I);
+          FPromoCount := FPromoCount + 1;
+        end;
+        FPromoChoice.Free();
+        FPromoChoice := Chosen;
+        Chosen := nil;
+      finally
+        Chosen.Free();
+      end;
+    finally
+      Cands.Free();
+    end;
+  end;
+  if GArm64PromoTrace <> nil then
+    GArm64PromoTrace.Add(Line);
+  if FPromoLog then
+    WriteLn(StdErr, 'promo: ' + Line);
+end;
+
+{ The address of AName's slot for an exact-width read of a narrow integer
+  variable, used at once by the read (EmitExprToX0Aux): unlike EmitSlotAddr,
+  the address goes nowhere else, so it is a use of the name, not a reason to
+  keep it in its slot. }
+procedure TArm64Backend.EmitNarrowReadAddr(const AReg, AName: string);
+var
+  Off: Int;
+begin
+  if FFrame.TryGetValue(AName, Off) then
+  begin
+    if FPromo <> nil then
+    begin
+      FPromo.NoteSlotUse(AName);
+      if FPromo.RegOf(AName) <> '' then
+        FPromo.Fail('narrow read address of ' + AName);
+    end;
+    EmitAddSubImm('sub', AReg, 'x29', Off);
+    Exit;
+  end;
+  EmitSlotAddr(AReg, AName);
+end;
+
 procedure TArm64Backend.EmitSlotAddr(const AReg, AName: string);
 var
   Off: Int;
@@ -2353,6 +2668,13 @@ var
 begin
   if FFrame.TryGetValue(AName, Off) then
   begin
+    { the address may be kept, passed or stored: the name stays in its slot }
+    if FPromo <> nil then
+    begin
+      FPromo.Spoil(AName);
+      if FPromo.RegOf(AName) <> '' then
+        FPromo.Fail('address of ' + AName);
+    end;
     EmitAddSubImm('sub', AReg, 'x29', Off);
     Exit;
   end;
@@ -5712,12 +6034,28 @@ end;
 
 procedure TArm64Backend.EmitPushX0;
 begin
+  FPushBuf := FAsm;
+  FPushStart := Self.AsmMark();
   { full 16-byte slot so sp stays aligned for any call inside the bracket }
   Self.Emit(#9'str x0, [sp, #-16]!');
+  FPushEnd := Self.AsmMark();
 end;
 
 procedure TArm64Backend.EmitPopTo(const AReg: string);
 begin
+  { a pop straight after its push (nothing emitted between them, not even
+    a label) leaves x0 where it was: the pair is a move, or nothing.  Not
+    when the threadvar splice point was marked just after the push: the
+    rollback would move the text out from under it. }
+  if (FPushBuf = FAsm) and (FPushEnd = Self.AsmMark()) and
+     (FTvArmPos <> FPushEnd) then
+  begin
+    Self.AsmRollback(FPushStart);
+    FPushBuf := nil;
+    if AReg <> 'x0' then
+      Self.Emit(Format(#9'mov %s, x0', [AReg]));
+    Exit;
+  end;
   Self.Emit(Format(#9'ldr %s, [sp], #16', [AReg]));
 end;
 
@@ -5985,7 +6323,39 @@ var
   EmptyArgs: TObjectList;
   Owned: Boolean;
   ShadowTop, ShadowH, ShadowH2: Int;
+  Dest, LReg, RReg, Dst: string;
+  DestW, Wide: Boolean;
+
+  { the operands in x0 and x1, for an operator that works on them in place }
+  procedure OperandsToX0X1;
+  begin
+    if RReg <> 'x1' then
+    begin
+      Self.Emit(Format(#9'mov x1, %s', [RReg]));
+      RReg := 'x1';
+    end;
+    if LReg <> 'x0' then
+    begin
+      Self.Emit(Format(#9'mov x0, %s', [LReg]));
+      LReg := 'x0';
+    end;
+  end;
+
+  { AReg in the width the operator computes in }
+  function OpReg(const AReg: string): string;
+  begin
+    if Wide then
+      Result := AReg
+    else
+      Result := 'w' + Copy(AReg, 1, Length(AReg) - 1);
+  end;
+
 begin
+  { a promoted target an assignment offered is this expression's alone: an
+    operand evaluated inside it must not compute into it }
+  Dest := FIntDest;
+  DestW := FIntDestW;
+  FIntDest := '';
   { ClassCreate carries the resolved CONSTRUCTOR in ResolvedDecl, so it must
     be claimed before any arm that lowers a resolved call as a plain call }
   if (AExpr is TFuncCallExpr) and
@@ -6304,10 +6674,16 @@ begin
     if (AExpr.ResolvedType <> nil) and IsIntFam(AExpr.ResolvedType) and
        (AExpr.ResolvedType.RawSize() <= 4) then
     begin
+      { a promoted variable's register already holds it at its width and
+        sign: every store into it was normalised, and nothing writes it
+        through an address }
+      if (TIdentExpr(AExpr).ParamMode <> pmVar) and
+         PromoMove('x0', TIdentExpr(AExpr).Name, False) then
+        Exit;
       if TIdentExpr(AExpr).ParamMode = pmVar then
         EmitLoadSlot('x0', TIdentExpr(AExpr).Name)   { slot holds the address }
       else
-        EmitSlotAddr('x0', TIdentExpr(AExpr).Name);
+        EmitNarrowReadAddr('x0', TIdentExpr(AExpr).Name);
       EmitElemLoad(AExpr.ResolvedType);
       Exit;
     end;
@@ -7617,15 +7993,91 @@ begin
       Self.Emit(Lit + ':');
       Exit;
     end;
-    Self.EmitExprToX0(BE.Left);
-    EmitPushX0();
-    Self.EmitExprToX0(BE.Right);
-    Self.Emit(#9'mov x1, x0');
-    EmitPopTo('x0');
+    { The result goes to x0, or into the promoted target an assignment
+      offered when the operator is one whose low 32 bits do not depend on
+      the operands' upper ones: computed there in 32 bits for a target of 4
+      bytes or fewer, which the assignment then narrows in place. }
+    Dst := 'x0';
+    Wide := True;
+    if (Dest <> '') and (BE.Op in [boAdd, boSub, boMul, boAnd, boOr, boXor]) then
+    begin
+      Dst := Dest;
+      Wide := not DestW;
+    end;
+    { The operands: a promoted variable is used where it lives, x0 and x1
+      hold the others. }
+    LReg := 'x0';
+    RReg := 'x1';
+    { a literal 0..4095 is add/sub's immediate operand }
+    if (BE.Op in [boAdd, boSub]) and (BE.Right is TIntLiteral) and
+       (TIntLiteral(BE.Right).Value >= 0) and
+       (TIntLiteral(BE.Right).Value <= 4095) then
+    begin
+      if IsPromotedLeaf(BE.Left) then
+        LReg := PromotedLeafReg(BE.Left)
+      else
+        Self.EmitExprToX0(BE.Left);
+      if BE.Op = boAdd then
+        Self.Emit(Format(#9'add %s, %s, #%d',
+          [OpReg(Dst), OpReg(LReg), TIntLiteral(BE.Right).Value]))
+      else
+        Self.Emit(Format(#9'sub %s, %s, #%d',
+          [OpReg(Dst), OpReg(LReg), TIntLiteral(BE.Right).Value]));
+      { told only once the result is there: an operand's own emission may
+        have run an assignment }
+      if Dst <> 'x0' then
+        FIntDestUsed := True;
+      Exit;
+    end;
+    { The left operand is evaluated first and parked while the right one
+      runs, unless one of them is a leaf: a right leaf is loaded after the
+      left; a left leaf after the right, when the right cannot write it (a
+      promoted variable, which only this routine's code reaches, or a right
+      operand with no call). }
+    if IsIntLeaf(BE.Right) then
+    begin
+      if IsPromotedLeaf(BE.Left) then
+        LReg := PromotedLeafReg(BE.Left)
+      else
+        Self.EmitExprToX0(BE.Left);
+      if IsPromotedLeaf(BE.Right) then
+        RReg := PromotedLeafReg(BE.Right)
+      else
+        EmitIntLeafTo(BE.Right, 'x1');
+    end
+    else if IsIntLeaf(BE.Left) and
+            (IsPromotedLeaf(BE.Left) or not (BE.Left is TIdentExpr) or
+             TIdentExpr(BE.Left).IsConstant or not ExprMayCall(BE.Right)) then
+    begin
+      Self.EmitExprToX0(BE.Right);
+      if IsPromotedLeaf(BE.Left) then
+      begin
+        LReg := PromotedLeafReg(BE.Left);
+        RReg := 'x0';
+      end
+      else
+      begin
+        Self.Emit(#9'mov x1, x0');
+        EmitIntLeafTo(BE.Left, 'x0');
+      end;
+    end
+    else
+    begin
+      Self.EmitExprToX0(BE.Left);
+      EmitPushX0();
+      Self.EmitExprToX0(BE.Right);
+      Self.Emit(#9'mov x1, x0');
+      EmitPopTo('x0');
+    end;
+    { division, shifts and the sign fix-ups of a comparison work on x0 and
+      x1 in place: a promoted operand is copied there first }
+    if not (BE.Op in [boAdd, boSub, boMul, boAnd, boOr, boXor,
+                      boEQ, boNE, boLT, boGT, boLE, boGE]) then
+      OperandsToX0X1();
     case BE.Op of
-      boAdd: Self.Emit(#9'add x0, x0, x1');
-      boSub: Self.Emit(#9'sub x0, x0, x1');
-      boMul: Self.Emit(#9'mul x0, x0, x1');
+      boAdd: Self.Emit(Format(#9'add %s, %s, %s', [OpReg(Dst), OpReg(LReg), OpReg(RReg)]));
+      boSub: Self.Emit(Format(#9'sub %s, %s, %s', [OpReg(Dst), OpReg(LReg), OpReg(RReg)]));
+      boMul: Self.Emit(Format(#9'mul %s, %s, %s', [OpReg(Dst), OpReg(LReg), OpReg(RReg)]));
       boDiv, boMod:
       begin
         { The divisor-zero guard.  The RTL's _DivByZero raises EDivByZero
@@ -7666,9 +8118,9 @@ begin
           Self.Emit(#9'msub x0, x9, x1, x0'); { x0 - (x0 div x1)*x1 }
         end;
       end;
-      boAnd: Self.Emit(#9'and x0, x0, x1');
-      boOr:  Self.Emit(#9'orr x0, x0, x1');
-      boXor: Self.Emit(#9'eor x0, x0, x1');
+      boAnd: Self.Emit(Format(#9'and %s, %s, %s', [OpReg(Dst), OpReg(LReg), OpReg(RReg)]));
+      boOr:  Self.Emit(Format(#9'orr %s, %s, %s', [OpReg(Dst), OpReg(LReg), OpReg(RReg)]));
+      boXor: Self.Emit(Format(#9'eor %s, %s, %s', [OpReg(Dst), OpReg(LReg), OpReg(RReg)]));
       { A 32-bit shift wraps at 32 bits (8- and 16-bit operands are promoted
         to 32 by the semantic pass): shr drops the operand's sign extension
         first, so it is logical at bit 31, and every result is re-extended
@@ -7721,16 +8173,20 @@ begin
           Int64/UInt64/pointer operands stay 64-bit (`x`). }
         if IsNarrow32Ord(BE.Left.ResolvedType) and
            IsNarrow32Ord(BE.Right.ResolvedType) then
-          Self.Emit(#9'cmp w0, w1')
+          Self.Emit(Format(#9'cmp w%s, w%s',
+            [Copy(LReg, 1, Length(LReg) - 1), Copy(RReg, 1, Length(RReg) - 1)]))
         else
         begin
           { a narrow integer beside a 64-bit operand is re-extended from its
             own type first: its upper half is non-canonical }
+          if IsNarrowCmpIntA64(BE.Left.ResolvedType) or
+             IsNarrowCmpIntA64(BE.Right.ResolvedType) then
+            OperandsToX0X1();
           if IsNarrowCmpIntA64(BE.Left.ResolvedType) then
             Self.EmitNarrowX0(BE.Left.ResolvedType);
           if IsNarrowCmpIntA64(BE.Right.ResolvedType) then
             Self.EmitExtendX1(BE.Right.ResolvedType);
-          Self.Emit(#9'cmp x0, x1');
+          Self.Emit(Format(#9'cmp %s, %s', [LReg, RReg]));
         end;
         Self.Emit(Format(#9'cset x0, %s', [CondName]));
       end;
@@ -7739,6 +8195,8 @@ begin
         'integer context (the front end rejects a float there; set ' +
         'membership is lowered above)', AExpr);
     end;
+    if Dst <> 'x0' then
+      FIntDestUsed := True;
     Exit;
   end;
   if AExpr is TInheritedCallExpr then
@@ -8067,6 +8525,15 @@ begin
     { P^: the pointer value is the address; aggregates stay as addresses
       (field access / assignment work with record addresses), scalars
       load through with the pointee's width }
+    if not ((AExpr.ResolvedType <> nil) and
+            (AExpr.ResolvedType.Kind in [tyRecord, tyStaticArray])) and
+       IsPromotedLeaf(TDerefExpr(AExpr).Expr) then
+    begin
+      { through a promoted pointer: its register is the base }
+      EmitElemLoadFrom(PromotedLeafReg(TDerefExpr(AExpr).Expr),
+        AExpr.ResolvedType);
+      Exit;
+    end;
     Self.EmitExprToX0(TDerefExpr(AExpr).Expr);
     if not ((AExpr.ResolvedType <> nil) and
             (AExpr.ResolvedType.Kind in [tyRecord, tyStaticArray])) then
@@ -9379,12 +9846,22 @@ begin
   end;
   if AStmt is TWhileStmt then
   begin
-    EmitWhile(TWhileStmt(AStmt));
+    PromoLoopEnter();
+    try
+      EmitWhile(TWhileStmt(AStmt));
+    finally
+      PromoLoopLeave();
+    end;
     Exit;
   end;
   if AStmt is TRepeatStmt then
   begin
-    EmitRepeat(TRepeatStmt(AStmt));
+    PromoLoopEnter();
+    try
+      EmitRepeat(TRepeatStmt(AStmt));
+    finally
+      PromoLoopLeave();
+    end;
     Exit;
   end;
   if AStmt is TCaseStmt then
@@ -9414,7 +9891,12 @@ begin
   end;
   if AStmt is TForStmt then
   begin
-    EmitFor(TForStmt(AStmt));
+    PromoLoopEnter();
+    try
+      EmitFor(TForStmt(AStmt));
+    finally
+      PromoLoopLeave();
+    end;
     Exit;
   end;
   if AStmt is TForInStmt then
@@ -9423,7 +9905,14 @@ begin
     if TForInStmt(AStmt).Lowered <> nil then
       Self.EmitStmt(TForInStmt(AStmt).Lowered)
     else
-      EmitForIn(TForInStmt(AStmt));
+    begin
+      PromoLoopEnter();
+      try
+        EmitForIn(TForInStmt(AStmt));
+      finally
+        PromoLoopLeave();
+      end;
+    end;
     Exit;
   end;
   if AStmt is TPointerWriteStmt then
@@ -10068,6 +10557,8 @@ end;
 procedure TArm64Backend.EmitAssignment(AAsgn: TAssignment);
 var
   ManagedAgg: Boolean;
+  DestReg: string;
+  Tail: TASTExpr;
 begin
   { a method pointer / closure target -- a 16-byte (Code, Data / Env)
     value, every source form included (a TRunMethod(M) record cast too:
@@ -10250,6 +10741,23 @@ begin
       store machinery runs the retain/release discipline against the
       field slot, not a frame slot }
     EmitImplicitSelfStore(AAsgn);
+    Exit;
+  end;
+  Tail := InPlaceAppendTail(AAsgn, FAppendReach);
+  if (Tail <> nil) and not IsCaptured(AAsgn.Name) and
+     not UsesCapSlot(AAsgn.Name) then
+  begin
+    { S := S + X on a local only its slot reaches: X first, then
+      _StringAppend(@S, X) grows S in place when it is the only reference.
+      X's transient is disposed as a concatenation operand's would be. }
+    Self.EmitExprToX0(Tail);
+    EmitPushX0();                       { [X] }
+    Self.Emit(#9'mov x1, x0');
+    EmitSlotAddr('x0', AAsgn.Name);
+    EmitCallSym('_StringAppend');
+    EmitPopTo('x0');
+    if ArcBuiltinStrArgOwnsRef(Tail) then
+      EmitStrDisposeX0(Tail);
     Exit;
   end;
   if (AAsgn.ResolvedLhsType <> nil) and
@@ -10546,7 +11054,33 @@ begin
                                          tyPointer, tyPChar, tySet,
                                          tyProcedural]) then
     InternalError('assignment to a variable of an unhandled type', AAsgn);
+  { a promoted target is offered to an integer operator, which computes into
+    its register; it is then only narrowed there (a 32-bit result needs
+    nothing more for UInt32) }
+  DestReg := '';
+  if (FPromo <> nil) and not IsCaptured(AAsgn.Name) and
+     not AAsgn.IsVarParam and (AAsgn.Expr is TBinaryExpr) and
+     (AAsgn.ResolvedLhsType <> nil) and
+     (Narrow32Fusable(AAsgn.ResolvedLhsType) or
+      ((AAsgn.ResolvedLhsType.RawSize() = 8) and
+       (IsIntFam(AAsgn.ResolvedLhsType) or
+        (AAsgn.ResolvedLhsType.Kind in [tyPointer, tyPChar])))) then
+    DestReg := FPromo.RegOf(AAsgn.Name);
+  if DestReg <> '' then
+  begin
+    FIntDest := DestReg;
+    FIntDestW := Narrow32Fusable(AAsgn.ResolvedLhsType);
+    FIntDestUsed := False;
+  end;
   Self.EmitExprToX0(AAsgn.Expr);
+  FIntDest := '';
+  if FIntDestUsed then
+  begin
+    FIntDestUsed := False;
+    if AAsgn.ResolvedLhsType.Kind <> tyUInt32 then
+      EmitNarrowReg(DestReg, AAsgn.ResolvedLhsType);
+    Exit;
+  end;
   { Wrap the value to the target's own width and signedness before it lands.
     A frame slot / scalar global is 8 bytes and read back 64-bit wide, so an
     unnarrowed `B := B + 200` (B: Byte = 100) stored 300 and every later
@@ -11359,6 +11893,8 @@ begin
   EmitSlotAddr('x0', AFrameSlot);
   EmitCallSym('_PushExcFrame');
   EmitSlotAddr('x0', AFrameSlot);
+  if FPromo <> nil then
+    FPromo.NoteTry();
   EmitCallSym('_blaise_setjmp');
   Self.Emit(Format(#9'cbnz w0, %s', [AExcLbl]));
   Self.Emit(ATryLbl + ':');
@@ -12704,6 +13240,19 @@ var
 
   procedure StepCounter;
   begin
+    if CounterReg() <> '' then
+    begin
+      { a promoted counter steps in its register, wrapped as StoreCounter
+        wraps it }
+      if AStmt.IsDownTo then
+        Self.Emit(Format(#9'sub %s, %s, #1', [CounterReg(), CounterReg()]))
+      else
+        Self.Emit(Format(#9'add %s, %s, #1', [CounterReg(), CounterReg()]));
+      if IsIntFam(AStmt.VarType) then
+        EmitNarrowReg(CounterReg(), AStmt.VarType);
+      Exit;
+    end;
+    { the counter is in x0: CompareCounter loaded it }
     if AStmt.IsDownTo then
       Self.Emit(#9'sub x0, x0, #1')
     else
@@ -12719,6 +13268,40 @@ var
       Self.Emit(#9'cmp x0, x1');
   end;
 
+  { the counter's and the bound's pool registers, or '' }
+  function CounterReg: string;
+  begin
+    Result := '';
+    if (FPromo <> nil) and not IsCaptured(AStmt.VarName) then
+      Result := FPromo.RegOf(AStmt.VarName);
+  end;
+
+  function BoundReg: string;
+  begin
+    Result := '';
+    if FPromo <> nil then
+      Result := FPromo.RegOf(EndSlot);
+  end;
+
+  { compare the counter with the bound: in their registers when both are
+    promoted, else through x0 and x1 }
+  procedure CompareCounter;
+  begin
+    if (CounterReg() <> '') and (BoundReg() <> '') then
+    begin
+      if IsNarrow32Ord(AStmt.VarType) then
+        Self.Emit(Format(#9'cmp w%s, w%s',
+          [Copy(CounterReg(), 1, Length(CounterReg()) - 1),
+           Copy(BoundReg(), 1, Length(BoundReg()) - 1)]))
+      else
+        Self.Emit(Format(#9'cmp %s, %s', [CounterReg(), BoundReg()]));
+      Exit;
+    end;
+    EmitLoadSlot('x1', EndSlot);
+    LoadCounter();
+    EmitCounterCmp();
+  end;
+
 begin
   { the pre-pass registered one hidden end slot per for statement, consumed
     here in the same walk order }
@@ -12732,6 +13315,9 @@ begin
   Self.EmitExprToX0(AStmt.StartExpr);
   StoreCounter();
   Self.EmitExprToX0(AStmt.EndExpr);      { bound evaluated ONCE }
+  { the bound is a promotion candidate after the declared names }
+  if FPromo <> nil then
+    FPromo.NoteHidden(EndSlot);
   EmitStoreSlot('x0', EndSlot);
   { start/end bounds may read a field off a transient; both are now stored to
     slots (x0 free), so flush their deferred bases once — the per-iteration
@@ -12751,9 +13337,7 @@ begin
     counter observe (the documented 3,3,3 trap); the exit is already decided,
     so a wrap there is harmless.  Break and an empty range leave it
     unstepped. }
-  EmitLoadSlot('x1', EndSlot);
-  LoadCounter();
-  EmitCounterCmp();
+  CompareCounter();
   if AStmt.IsDownTo then
   begin
     if IsUnsignedIntA64(AStmt.VarType) then
@@ -12777,9 +13361,7 @@ begin
   FBreakLbls.Delete(FBreakLbls.Count - 1);
   FLoopExcDepth.Delete(FLoopExcDepth.Count - 1);
   Self.Emit(ContL + ':');
-  EmitLoadSlot('x1', EndSlot);
-  LoadCounter();
-  EmitCounterCmp();
+  CompareCounter();
   Self.Emit(Format(#9'b.eq %s', [LastL]));
   StepCounter();
   Self.Emit(Format(#9'b %s', [TopL]));
@@ -13123,25 +13705,41 @@ begin
       Byte mode loads one byte per pass; codepoint mode calls
       _Utf8DecodeAt (packed result: low 32 = codepoint, high 32 = byte
       advance) and steps by the advance. }
-    { a transient string (MkStr(N), S + T) is evaluated ONCE into a slot
-      and released after the loop -- it was re-evaluated every pass }
-    Tmp := '';
-    CollOwned := ArcBuiltinStrArgOwnsRef(AStmt.CollExpr);
-    if CollOwned then
+    { the string the loop iterates is evaluated ONCE and held until the
+      loop ends: the front end's managed local (CollVarName), which Exit
+      and a raise release with the routine's other locals, or a slot of
+      this backend's where no local block was open.  A variable was read
+      afresh every pass -- a body appending to it never ended, and one
+      replacing it freed the bytes being iterated -- and a transient was
+      re-evaluated every pass.  A borrowed or rc=0 value is retained; the
+      managed local may still hold an earlier pass's string that an
+      exception left, released first. }
+    CollOwned := True;
+    if AStmt.CollVarName <> '' then
+      Tmp := AStmt.CollVarName
+    else
     begin
       Tmp := '__fistr_' + IntToStr(FJArgN);
       FJArgN := FJArgN + 1;
       if not FFrame.ContainsKey(Tmp) then
         AddLocal(Tmp, 8);
-      Self.EmitExprToX0(AStmt.CollExpr);
-      if ArcExprIsUnownedStrTransient(AStmt.CollExpr) then
-      begin
-        EmitPushX0();
-        EmitCallSym('_StringAddRef');
-        EmitPopTo('x0');
-      end;
-      EmitStoreSlot('x0', Tmp);
     end;
+    Self.EmitExprToX0(AStmt.CollExpr);
+    if not ArcBuiltinStrArgOwnsRef(AStmt.CollExpr) or
+       ArcExprIsUnownedStrTransient(AStmt.CollExpr) then
+    begin
+      EmitPushX0();
+      EmitCallSym('_StringAddRef');
+      EmitPopTo('x0');
+    end;
+    if AStmt.CollVarName <> '' then
+    begin
+      EmitPushX0();
+      EmitLoadSlot('x0', Tmp);
+      EmitCallSym('_StringRelease');
+      EmitPopTo('x0');
+    end;
+    EmitStoreSlot('x0', Tmp);
     Self.Emit(#9'movz x0, #0');
     EmitStoreSlot('x0', AStmt.IdxVarName);
     Self.Emit(CondL + ':');
@@ -13937,36 +14535,44 @@ end;
 
 procedure TArm64Backend.EmitNarrowX0(AType: TTypeDesc);
 begin
-  { normalise x0 to AType's width: truncate + re-extend so the 64-bit
+  EmitNarrowReg('x0', AType);
+end;
+
+procedure TArm64Backend.EmitNarrowReg(const AReg: string; AType: TTypeDesc);
+var
+  W: string;
+begin
+  { normalise AReg to AType's width: truncate + re-extend so the 64-bit
     register value matches the target type's domain }
   if AType = nil then Exit;
+  W := 'w' + Copy(AReg, 1, Length(AReg) - 1);
   case AType.Kind of
-    tyInteger, tyEnum: Self.Emit(#9'sxtw x0, w0');
-    tyUInt32:  Self.Emit(#9'mov w0, w0');
+    tyInteger, tyEnum: Self.Emit(Format(#9'sxtw %s, %s', [AReg, W]));
+    tyUInt32:  Self.Emit(Format(#9'mov %s, %s', [W, W]));
     tyByte:
     begin
-      Self.Emit(#9'lsl x0, x0, #56');
-      Self.Emit(#9'lsr x0, x0, #56');
+      Self.Emit(Format(#9'lsl %s, %s, #56', [AReg, AReg]));
+      Self.Emit(Format(#9'lsr %s, %s, #56', [AReg, AReg]));
     end;
     tyWord:
     begin
-      Self.Emit(#9'lsl x0, x0, #48');
-      Self.Emit(#9'lsr x0, x0, #48');
+      Self.Emit(Format(#9'lsl %s, %s, #48', [AReg, AReg]));
+      Self.Emit(Format(#9'lsr %s, %s, #48', [AReg, AReg]));
     end;
     tySmallInt:
     begin
-      Self.Emit(#9'lsl x0, x0, #48');
-      Self.Emit(#9'asr x0, x0, #48');
+      Self.Emit(Format(#9'lsl %s, %s, #48', [AReg, AReg]));
+      Self.Emit(Format(#9'asr %s, %s, #48', [AReg, AReg]));
     end;
     tyInt8:
     begin
-      Self.Emit(#9'lsl x0, x0, #56');
-      Self.Emit(#9'asr x0, x0, #56');
+      Self.Emit(Format(#9'lsl %s, %s, #56', [AReg, AReg]));
+      Self.Emit(Format(#9'asr %s, %s, #56', [AReg, AReg]));
     end;
     tyBoolean:
     begin
-      Self.Emit(#9'cmp x0, #0');
-      Self.Emit(#9'cset x0, ne');
+      Self.Emit(Format(#9'cmp %s, #0', [AReg]));
+      Self.Emit(Format(#9'cset %s, ne', [AReg]));
     end;
   else
     { 64-bit integers, enums, pointer-like and class kinds pass through }
@@ -15152,7 +15758,12 @@ end;
 
 procedure TArm64Backend.EmitElemLoad(AElem: TTypeDesc);
 begin
-  { load the element at [x0] into x0, width by element kind }
+  EmitElemLoadFrom('x0', AElem);
+end;
+
+procedure TArm64Backend.EmitElemLoadFrom(const ABase: string; AElem: TTypeDesc);
+begin
+  { load the element at [ABase] into x0, width by element kind }
   if AElem = nil then
     InternalError('element load with no element type', nil);
   { a jumbo set's VALUE is its bitmap's ADDRESS (every jumbo consumer --
@@ -15161,11 +15772,15 @@ begin
     scalar was 'array element of this width' for every jumbo FIELD and
     ELEMENT read }
   if IsJumboSetType(AElem) then
+  begin
+    if ABase <> 'x0' then
+      Self.Emit(#9'mov x0, ' + ABase);
     Exit;
+  end;
   case AElem.RawSize() of
     1:
     begin
-      Self.Emit(#9'ldrb w0, [x0]');
+      Self.Emit(#9'ldrb w0, ['+ABase+']');
       { no ldrsb in the internal assembler either: sign-extend an Int8 with
         the shift pair (a Byte, Boolean or 1-byte set stays zero-extended) }
       if AElem.Kind = tyInt8 then
@@ -15176,7 +15791,7 @@ begin
     end;
     2:
     begin
-      Self.Emit(#9'ldrh w0, [x0]');
+      Self.Emit(#9'ldrh w0, ['+ABase+']');
       { no ldrsh in the internal assembler: sign-extend a SmallInt with the
         shift pair, as EmitNormaliseNarrowSlot does (a Word or a 2-byte set
         bitmask stays zero-extended) }
@@ -15190,19 +15805,19 @@ begin
       if (AElem.Kind = tyUInt32) or (AElem.Kind = tySet) then
         { unsigned / bitmask: zero-extend (a sign-extended set with bit 31
           set would compare unequal to the same set built in a register) }
-        Self.Emit(#9'ldr w0, [x0]')
+        Self.Emit(#9'ldr w0, ['+ABase+']')
       else if AElem.Kind = tySingle then
-        Self.Emit(#9'ldr w0, [x0]')
+        Self.Emit(#9'ldr w0, ['+ABase+']')
       else
-        Self.Emit(#9'ldrsw x0, [x0]');
-    8: Self.Emit(#9'ldr x0, [x0]');
+        Self.Emit(#9'ldrsw x0, ['+ABase+']');
+    8: Self.Emit(#9'ldr x0, ['+ABase+']');
     16:
       if (AElem.Kind = tyInterface) or IsMethodPtrType(AElem) then
         { an interface value in a scalar context (I <> nil, Assigned) is its
           obj half; the itab rides along in x1 for a pair consumer.  A method
           pointer / closure likewise: its Code half (Assigned(O.Handler)),
           Data / Env in x1 }
-        Self.Emit(#9'ldp x0, x1, [x0]')
+        Self.Emit(#9'ldp x0, x1, ['+ABase+']')
       else
         InternalError(Format('scalar load of a %d-byte %s (an aggregate is '
           + 'used by address)', [AElem.RawSize(), AElem.Name]), nil);
@@ -16207,6 +16822,69 @@ end;
 procedure TArm64Backend.EmitFunctionDef(ADecl: TMethodDecl;
   AWeakBind: Boolean);
 var
+  Mark, UnwMark: Int;
+  UnwFirst, Failure: string;
+  Choice: TStringList;
+begin
+  Mark := Self.AsmMark();
+  UnwFirst := '';
+  UnwMark := 0;
+  if FUnw <> nil then
+  begin
+    UnwMark := FUnw.RoutineCount();
+    UnwFirst := FUnw.FirstStart;
+  end;
+  FPromoChoice := nil;
+  Self.EmitFunctionDefCore(ADecl, AWeakBind);
+  Choice := FPromoChoice;
+  FPromoChoice := nil;
+  if (Choice = nil) or (Choice.Count = 0) then
+  begin
+    Choice.Free();
+    Exit;
+  end;
+  { The routine is emitted again with the chosen names in pool registers. }
+  Self.AsmRollback(Mark);
+  if FUnw <> nil then
+  begin
+    FUnw.TruncateTo(UnwMark);
+    FUnw.FirstStart := UnwFirst;
+  end;
+  FPromoSecondPass := True;
+  FPromoRequest := Choice;
+  FPromoFailure := '';
+  try
+    Self.EmitFunctionDefCore(ADecl, AWeakBind);
+  finally
+    FPromoSecondPass := False;
+    FPromoRequest := nil;
+    Choice.Free();
+  end;
+  if FPromoFailure = '' then Exit;
+  { a path still needed a promoted name's slot: emit it unpromoted }
+  Failure := FPromoFailure;
+  FPromoFailure := '';
+  if GArm64PromoTrace <> nil then
+    GArm64PromoTrace.Add(RoutineSym(ADecl, ADecl.Name) + ': failed (' + Failure + ')');
+  if FPromoLog then
+    WriteLn(StdErr, 'promo: ' + RoutineSym(ADecl, ADecl.Name) + ': failed (' + Failure + ')');
+  Self.AsmRollback(Mark);
+  if FUnw <> nil then
+  begin
+    FUnw.TruncateTo(UnwMark);
+    FUnw.FirstStart := UnwFirst;
+  end;
+  FPromoSecondPass := True;
+  try
+    Self.EmitFunctionDefCore(ADecl, AWeakBind);
+  finally
+    FPromoSecondPass := False;
+  end;
+end;
+
+procedure TArm64Backend.EmitFunctionDefCore(ADecl: TMethodDecl;
+  AWeakBind: Boolean);
+var
   I, J, K, FIdx: Int;
   UnwLbl: string;
   FrameSlots: TList<TUnwSlot>;
@@ -16221,6 +16899,7 @@ var
   OuterPacked, ChildPacked, SavedParent: TStringList;
   SavedOuterDecl: TMethodDecl;
   SavedDbgCur: TDbgFunc;
+  SavedPromo: TArm64PromoTracker;
 begin
   Sym := RoutineSym(ADecl, ADecl.Name);
   { a routine emitted while another is being emitted (a closure thunk) must
@@ -16314,6 +16993,7 @@ begin
   end;
   FCapturedVars := ADecl.CapturedVars;
   FCurEnvCaptured := ADecl.EnvCaptured;
+  CollectReachableLocals(ADecl, FAppendReach);
   if (ADecl.EnvCaptured <> nil) or (ADecl.BlockEnvCaptured <> nil) then
   begin
     { the routine's own nested-routine captures plus its env and block-env
@@ -16385,6 +17065,20 @@ begin
   SavedAsm := FAsm;
   BodyBuf := TStringBuilder.Create();
   FAsm := BodyBuf;
+  { a closure thunk emitted inside this routine observes itself }
+  SavedPromo := FPromo;
+  FPromo := TArm64PromoTracker.Create();
+  { the request is this routine's, not that of one emitted inside it }
+  FPromo.SecondPass := FPromoSecondPass;
+  FPromoSecondPass := False;
+  if FPromoRequest <> nil then
+  begin
+    for I := 0 to FPromoRequest.Count - 1 do
+      FPromo.Assign(FPromoRequest.Strings[I], PromoPoolReg(I));
+    FPromoRequest := nil;
+    { the frame slots the pool registers are saved in }
+    AddLocal('__promo_save', 8 * FPromo.PromotedNames().Count);
+  end;
   TvArmBegin(SavedArmNodes, SavedArmPos);
   FExcDepth := 0;
   FExcSlotN := 0;
@@ -16827,6 +17521,7 @@ begin
   end;
   { zero-initialise Result and every declared local (language rule: ALL
     variables are zero-initialised) }
+  FPromo.Muted := True;
   if FIsFunction and (ADecl.ResolvedReturnType.Kind = tyInterface) then
   begin
     EmitStoreSlot('xzr', 'Result');
@@ -16877,6 +17572,7 @@ begin
         EmitStoreSlot('xzr',
           TVarDecl(ADecl.Body.Decls.Items[I]).Names.Strings[J]);
     end;
+  FPromo.Muted := False;
 
   if ADecl.EnvCaptured <> nil then
     EmitEnvPrologue(ADecl);
@@ -16974,6 +17670,7 @@ begin
     if FResultFloat then
       Self.Emit(#9'fmov d0, x0');   { Double results return in d0 }
   end;
+  EmitPromoSaveRestore(False);
   Self.Emit(#9'mov sp, x29');
   Self.Emit(#9'ldp x29, x30, [sp], #16');
   Self.Emit(#9'ret');
@@ -16986,11 +17683,17 @@ begin
   Self.DbgEndFunc();
   FDbgCur := SavedDbgCur;
   TvArmEnd(SavedArmNodes, SavedArmPos);
+  PromoDecide(ADecl, Sym);
+  PromoScanBody(BodyBuf.ToString());
   FAsm := SavedAsm;
   FrameAligned := (FFrameSize + 15) and (not 15);
   if FrameAligned > 0 then
     EmitAddSubImm('sub', 'sp', 'sp', FrameAligned);
   EmitPendRelSlotsZero();
+  EmitPromoSaveRestore(True);
+  FPromoFailure := FPromo.Failure;
+  FPromo.Free();
+  FPromo := SavedPromo;
   FAsm.Append(BodyBuf.ToString());
   BodyBuf.Free();
   if (ADecl.EnvCaptured <> nil) and not ADecl.IsAnonThunk then
