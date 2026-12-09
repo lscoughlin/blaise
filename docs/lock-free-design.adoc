@@ -280,51 +280,90 @@ list is normative for the code; the bullets above stay the design record):
   ASan-like leak harness exists for the stdlib suite (only instruction
   counts in `tools/performance/run-benchmarks.sh`), so none is run.
 
-== Harris-Michael list (dictionary chains, G5)
+== Harris-Michael list (dictionary chains, G5b)
 
-Fixed power-of-two bucket array (size = next pow2 at/above `hint * 2`,
-minimum 16; chains unbounded, so too-small is slow, never wrong); each bucket
-is a lock-free sorted list; nodes reclaimed through epochs. No resize
-(split-ordered incremental resize is out of scope).
+A single lock-free sorted list (sorted by the `Int64` key hash; chains
+unbounded, so lookups are linear in the worst case); nodes reclaimed through
+epochs. Card G5b replaces the G5 design below it: nodes no longer carry the
+value inline, and replace no longer marks-and-swings the node.
 
-* Node: `record Hash: Int64; Key: K; Value: V; Next: Pointer; end`, mark bit in
-  the LOW bit of `Next` for logical deletion.
+* Node: `record Free: IFreeLDict; Hash: Int64; Key: K; Cell: Pointer;
+  Next: Pointer; end`, mark bit in the LOW bit of `Next` for logical
+  deletion. `Cell` points at a separately allocated heap value-cell
+  (`record Free: IFreeLDict; Value: V; end`). Cells are IMMUTABLE once
+  published: a replace allocates a new pre-filled cell and swings the `Cell`
+  pointer; a published cell's contents are never written again. `Key` is
+  immutable once linked.
 * Pointer alignment (verify-first, confirmed): `docs/concurrent-allocator-design.adoc`
-  guarantees all returned pointers are 8-byte aligned (strengthened to 16-byte
-  in the current design), so the low bit of a node pointer is always zero and
-  free for the mark. No tag/untag helper routine exists in `runtime.atomic` or
-  the stdlib (grep for mark/tag/low-bit helpers found none) — G5 implements
-  tag/untag as plain `Pointer` arithmetic (`or 1` / `and not 1`, masked before
-  dereference) and changes the word only through `_AtomicCASPtr`. The design
-  document of G5 states which expressions tag and untag.
-* Chains sorted by hash; equal hashes ordered by insertion after the last
-  equal-hash node; key equality by the key comparer (`TDictionary<K,V>`'s
-  mechanism reused — G5 verifies first).
+  guarantees all returned pointers are 16-byte aligned, so the low bit of a
+  node or cell pointer is always zero and free for the mark. No tag/untag
+  helper routine exists in `runtime.atomic` or the stdlib — G5b implements
+  tag/untag as plain `Pointer` arithmetic (`or 1` to mark, `and not 1` to
+  clear, masked before dereference) and changes a shared word only through
+  `_AtomicCASPtr`. The unit header states which expressions tag and untag.
+* Chains sorted by hash; key equality is `=` on the key with the hash from
+  `GCHashOf` (`TDictionary<K,V>`'s mechanism: verified first that no key
+  comparer exists anywhere in the `IConcurrentDictionary` contract — the
+  constructor takes only the VALUE comparer, which decides `TryReplace` /
+  `TryRemove` equality only). Keys are never re-hashed or re-compared after
+  linking: both fields are immutable.
 * Harris search: traverse under a pin, physically unlinking marked nodes it
-  passes (predecessor CAS); skips marked nodes without unlinking on read-only
-  paths.
-* `PutIfAbsent`: search; unmarked equal key → False; else CAS predecessor
-  `Next` successor→new node; retry on failure.
-* `TryReplace`: values immutable — mark old node (CAS on `old.Next`), then CAS
-  predecessor old→new with `new.Next` preset to `old.Next`; linearises at the
-  predecessor CAS; the header proves what a concurrent `TryGet` sees, else the
-  card stops (no lock-weakening).
-* `TryRemove`: under a pin, find + compare value with `AValueComparer`; mark
-  (marking CAS is the linearisation point); then best-effort unlink; unlinkeds
-  retired through the epoch.
-* `SetItem` (upsert, last-writer-wins): search; equal key → mark-then-swing
-  replace without expected-value test; absent → `PutIfAbsent`-style insert;
-  retry on any CAS failure; linearises at the predecessor CAS. `Count` changes
-  only on fresh insert.
-* `GetItem`: `TryGet` returning default (`nil` for reference types) when
-  absent; never raises. `TryGet`: wait-free traversal under one pin, skips
-  marked nodes, copies the value before unpinning.
-* `Count`: atomic counter (increment at link, decrement at mark, via
-  `_AtomicAddInt64`/`_AtomicAddInt32`); advisory under concurrency, exact when
-  quiescent. `Snapshot` builds a `TDictionary<K,V>` under one pin: weakly
-  consistent, NOT point-in-time (differs from the lock-based dictionary —
-  stated in the guide by G5).
-* Destructor frees all nodes (single-threaded by contract).
+  passes (predecessor CAS, retrying the search on failure); readers skip
+  marked nodes without unlinking and without touching their cells.
+  Unmarked-at-check is enough for a reader: a mark that lands after the
+  check leaves the old cell contents intact for the pinned copy, which
+  linearises before the remove.
+* `PutIfAbsent`: allocate the node with its pre-filled cell BEFORE pinning;
+  search; unmarked equal key → False (the unpublished node is freed
+  directly); else link via the predecessor CAS and retry on failure.
+* `TryReplace`: allocate the new pre-filled cell BEFORE pinning; pin; search;
+  on an unmarked equal key read the old cell, compare its copy with the
+  value comparer under the pin, and swing the cell pointer with
+  `_AtomicCASPtr` — the whole read-compare-CAS under ONE pin (ABA-safe: a
+  preempted holder stays pinned, so a retired cell cannot be freed and
+  reused under it). On winning the CAS, check the node is STILL unmarked:
+  if so, retire the old cell and report True (linearisation point: the
+  winning cell CAS); if the node is marked (a concurrent `TryRemove` won
+  the race), retire the new cell and report False (the key is logically
+  absent). On a lost cell CAS, retry with the same cell. A marked node is
+  never unlinked on this path.
+* `TryRemove`: under a pin, find + compare the cell copy with
+  `AValueComparer`; mark the node (the marking CAS is the linearisation
+  point); then best-effort unlink; retire the node. The node's free proc
+  releases the node's CURRENT cell contents (loaded, not stored to, at free
+  time) and then the cell and the node.
+* `SetItem` (upsert, last-writer-wins, ignores the value comparer): allocate
+  a pre-filled cell; pin; search. On a present unmarked key, the same cell
+  CAS plus post-win mark validation as `TryReplace`: on a win with the node
+  still unmarked, retire the old cell; on a win with the node marked, retire
+  the new cell, unpin, and retry as an insert with a fresh cell. When absent,
+  link the node with its cell; retry the search on a lost link CAS.
+  Linearisation: the winning cell CAS (replace case) or the linking
+  predecessor CAS (insert case).
+* `GetItem`: `TryGet` returning the zero value (`nil` for reference types)
+  when absent; never raises. `TryGet`: wait-free single traversal under one
+  pin, skipping marked nodes without dereferencing their cells; on an
+  unmarked equal-hash `=`-equal key, loads the cell pointer (add-zero),
+  copies the cell contents under the pin, unpins, and returns True.
+* `Count`: atomic increment at link, decrement at mark (via
+  `_AtomicAddInt64`); advisory under concurrency, exact when quiescent.
+  `Snapshot` traverses under one pin and copies each unmarked node's key
+  and current cell contents into a caller-owned `TDictionary<K,V>`: weakly
+  consistent, NOT point-in-time (differs from the lock-based dictionary).
+* Retire discipline: an old cell is retired only after its winning cell CAS
+  (and only when the post-win check finds the node unmarked); a new cell
+  that loses to a marked node is retired immediately, never having been
+  published; a removed node is retired after its marking CAS. A cell or node
+  allocated but never published is freed directly, never retired. A generic
+  routine cannot be named as a procedural value for `EpochRetire`
+  (specialisation in expression position does not parse — verified by probe
+  against the snapshot-6 compiler), so the typed releases live in the
+  per-(K, V) releaser `TFreeLDict<K, V>` behind the non-generic
+  `IFreeLDict` interface stored at offset 0 of every node and cell; the two
+  module-level retire procs only read that field and delegate. The unit
+  header states this choice.
+* Destructor frees all nodes and their current cells directly
+  (single-threaded by contract); retired blocks stay with the epoch scheme.
 
 == The fibre rule (read, not assumed)
 

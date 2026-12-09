@@ -93,6 +93,7 @@ uses
   Reclaim.Tests,
   Lfqueue.Tests,
   Lfblockingqueue.Tests,
+  Lfdict.Tests,
   HttpOverload.Tests;
 
 implementation

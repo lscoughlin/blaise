@@ -230,7 +230,7 @@ An exception that leaves a submission's procedure is caught on its worker.  For 
 
 `IBlockingQueue<T>` is also implemented by `TLockFreeBlockingQueue<T>.Create(ACapacity)` (same members, same errors and cancellation rules, same drain-then-raise close semantics).  The data path is a lock-free ring (`TMpmcRing<T>`), so no lock is taken; a full or empty queue still parks the caller through the caller-aware wait (a fibre parks, an OS thread blocks), and `Close` wakes every waiter.  The effective bound is the constructor argument rounded up to a power of two (minimum 2).  The lock-based queue stays the default: pick it unless the queue is contended enough to justify the lock-free one.
 
-The dictionary stays lock-based: it keeps its state under a brief lock that is never held across a wait.
+`IConcurrentDictionary<K,V>` is also implemented by `TLockFreeDictionary<K,V>.Create(AValueComparer)` (unit `async.lfdict`: same members, same comparer rules, same last-writer-wins `SetItem`).  The data path is a lock-free Harris-Michael list with immutable value-cells, so no lock is taken and no operation ever parks or becomes a cancellation point.  `Snapshot` is weakly consistent rather than a point-in-time copy (see the lock-free section below).  The lock-based dictionary stays the default: pick it unless the dictionary is contended enough to justify the lock-free one, or unless callers need operations that never park.
 
 == Lock-free collections
 
@@ -260,6 +260,21 @@ when the ring is full or empty; `Count` is the ring's advisory count.
 a closed queue drains its remaining items before `Take` raises
 `EQueueClosed`.  Cancellation, timed waits and the bound-fibre rules are
 the ones `TBlockingQueue<T>` provides through the same `TWaitQueue` calls.
+
+`TLockFreeDictionary<K,V>` (`STD/async.lfdict.pas`) implements
+`IConcurrentDictionary<K,V>` with a lock-free data path: a Harris-Michael
+sorted list (sorted by the `Int64` key hash) whose nodes point at immutable
+heap value-cells, reclaimed through epochs (see
+`docs/lock-free-design.adoc`, "Harris-Michael list").  A replace allocates
+a new pre-filled cell and swings the node's cell pointer; a remove marks
+the node (the linearisation point) and unlinks it best-effort.  `TryGet`
+copies the cell contents under one pin; `Snapshot` copies every unmarked
+node's key and cell contents under one pin into a caller-owned
+`TDictionary<K,V>` — weakly consistent (entries may come from different
+instants), unlike the lock-based point-in-time copy.  `Count` is the
+advisory link-minus-mark count.  The value comparer runs under the epoch
+pin on the replace/remove paths, so it must be bounded and must not park,
+by the same rule that forbids parking while pinned.
 The dictionary arrives in a later card and extends this section with its
 type, constructor and advisory-`Count` rule.  Until then the lock-based
 dictionary above stays the default, and the lock-based queue stays the
@@ -318,6 +333,6 @@ Not verified::
 == Known limits
 
 * There is no `async`/`await` syntax.  Closures (`reference to` types) are used by `TTaskGroup.Spawn`, `Submit<T>`, `Execute`, `Enqueue`, `NonCancellable` and the promise cancel hook.
-* The lock-free queue, ring and blocking queue are provided; the concurrent dictionary is still lock-based.
+* The lock-free queue, ring, blocking queue and dictionary are provided; the lock-based queue and dictionary stay the defaults.
 * A blocking call on a shared worker is not compensated.  A bound fibre that waits for a worker running a non-yielding fibre waits as well.
 * Known compiler limits, found while the library was written, are all fixed: a generic body sees the defining unit's implementation-section routines; a generic class's private members are callable from its own methods when the class is instantiated in another unit; closures created in generic free routines link; closures capturing managed locals link; and the `Done` and `Cancelled` properties resolve through `IPromise<T>` — poll `P.Done`, not `P.GetDone()`.
