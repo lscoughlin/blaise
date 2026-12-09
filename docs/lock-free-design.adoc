@@ -308,11 +308,13 @@ value inline, and replace no longer marks-and-swings the node.
   `TryRemove` equality only). Keys are never re-hashed or re-compared after
   linking: both fields are immutable.
 * Harris search: traverse under a pin, physically unlinking marked nodes it
-  passes (predecessor CAS, retrying the search on failure); readers skip
-  marked nodes without unlinking and without touching their cells.
-  Unmarked-at-check is enough for a reader: a mark that lands after the
-  check leaves the old cell contents intact for the pinned copy, which
-  linearises before the remove.
+  passes (predecessor CAS, retrying the search on failure); every unlink
+  the search wins retires its node (unlink-before-retire, G5b2: a marked
+  node is never retired while still linked). A match is only ever an
+  unmarked node; marked nodes are unlinked, never returned, and their
+  cells are not touched on the skip path. Unmarked-at-check is enough for
+  a reader: a mark that lands after the check leaves the old cell contents
+  intact for the pinned copy, which linearises before the remove.
 * `PutIfAbsent`: allocate the node with its pre-filled cell BEFORE pinning;
   search; unmarked equal key → False (the unpublished node is freed
   directly); else link via the predecessor CAS and retry on failure.
@@ -321,25 +323,35 @@ value inline, and replace no longer marks-and-swings the node.
   value comparer under the pin, and swing the cell pointer with
   `_AtomicCASPtr` — the whole read-compare-CAS under ONE pin (ABA-safe: a
   preempted holder stays pinned, so a retired cell cannot be freed and
-  reused under it). On winning the CAS, check the node is STILL unmarked:
-  if so, retire the old cell and report True (linearisation point: the
-  winning cell CAS); if the node is marked (a concurrent `TryRemove` won
-  the race), retire the new cell and report False (the key is logically
-  absent). On a lost cell CAS, retry with the same cell. A marked node is
-  never unlinked on this path.
+  reused under it). The CAS is attempted only after reading `Next`
+  unmarked (G5b2 pre-check; retry on marked). On winning the CAS, check
+  the node is STILL unmarked: the detached old cell is retired exactly
+  once on both outcomes; if the node is still unmarked, report True
+  (linearisation point: the winning cell CAS); if the node is marked (a
+  concurrent `TryRemove` won the race), report False (the key is logically
+  absent) — the new cell stays node-owned (the CAS published it) and is
+  freed by `FreeNode`, never retired or freed by the CAS winner (retiring
+  it would double-free). On a lost cell CAS, retry with the same cell.
+  A marked node is never unlinked on this path.
 * `TryRemove`: under a pin, find + compare the cell copy with
   `AValueComparer`; mark the node (the marking CAS is the linearisation
-  point); then best-effort unlink; retire the node. The node's free proc
-  releases the node's CURRENT cell contents (loaded, not stored to, at free
-  time) and then the cell and the node.
+  point); then one inline unlink attempt. Only the unlink-CAS winner
+  retires the node (G5b2 unlink-before-retire): on failure the node stays
+  marked-but-UNRETIRED — still linked, logically absent, never freed —
+  for a later traversing search to unlink and retire. The node's free proc
+  releases the node's CURRENT cell contents (loaded at free time) and then
+  the cell and the node; nobody but the free proc relies on the `Cell`
+  word of a retired node.
 * `SetItem` (upsert, last-writer-wins, ignores the value comparer): allocate
-  a pre-filled cell; pin; search. On a present unmarked key, the same cell
-  CAS plus post-win mark validation as `TryReplace`: on a win with the node
-  still unmarked, retire the old cell; on a win with the node marked, retire
-  the new cell, unpin, and retry as an insert with a fresh cell. When absent,
-  link the node with its cell; retry the search on a lost link CAS.
-  Linearisation: the winning cell CAS (replace case) or the linking
-  predecessor CAS (insert case).
+  a pre-filled cell; pin; search. On a present key, the pre-check plus
+  cell CAS plus post-win mark validation as `TryReplace`: a node seen
+  marked is never CAS'd (retry so the search unlinks and retires it); on
+  a win with the node still unmarked, retire the old cell; on a win with
+  the node marked, the new cell stays node-owned (freed by `FreeNode`),
+  the old cell is retired exactly once, and the op retries as an insert
+  with a fresh cell. When absent, link the node with its cell; retry the
+  search on a lost link CAS. Linearisation: the winning cell CAS (replace
+  case) or the linking predecessor CAS (insert case).
 * `GetItem`: `TryGet` returning the zero value (`nil` for reference types)
   when absent; never raises. `TryGet`: wait-free single traversal under one
   pin, skipping marked nodes without dereferencing their cells; on an
@@ -350,11 +362,18 @@ value inline, and replace no longer marks-and-swings the node.
   `Snapshot` traverses under one pin and copies each unmarked node's key
   and current cell contents into a caller-owned `TDictionary<K,V>`: weakly
   consistent, NOT point-in-time (differs from the lock-based dictionary).
-* Retire discipline: an old cell is retired only after its winning cell CAS
-  (and only when the post-win check finds the node unmarked); a new cell
-  that loses to a marked node is retired immediately, never having been
-  published; a removed node is retired after its marking CAS. A cell or node
-  allocated but never published is freed directly, never retired. A generic
+* Retire discipline (G5b2): a removed node is retired ONLY by the winner
+  of the unlink CAS that physically detaches it (the inline attempt in
+  `TryRemove` or a later traversing search) — a marked node is never
+  retired while still linked. Cell ownership is single: the winning cell
+  CAS transfers the new cell to the node (freed only by `FreeNode` at
+  node-collect/destroy time) and transfers the detached old cell to the
+  winner's retire list exactly once, on both post-win outcomes; a losing
+  attempt keeps its unpublished cell. A cell or node allocated but never
+  published is freed directly, never retired. Hence a cell is freed by
+  `FreeNode` iff it is the node's current cell at free time, retired iff
+  detached by the one winning cell CAS, and directly freed iff never
+  published — double-free is impossible. A generic
   routine cannot be named as a procedural value for `EpochRetire`
   (specialisation in expression position does not parse — verified by probe
   against the snapshot-6 compiler), so the typed releases live in the

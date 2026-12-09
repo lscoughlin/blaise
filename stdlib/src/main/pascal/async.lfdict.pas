@@ -58,13 +58,15 @@
     PutIfAbsent False: the Find that observed the unmarked equal key.
   - TryReplace True: the winning Cell CAS, with the post-win check that the
     node is still unmarked (a marked node means a concurrent TryRemove won
-    the race: the new cell is discarded and False is returned -- the key was
-    logically absent at the mark).  TryReplace False on mismatch/absent: the
-    cell copy (mismatch) or the Find (absent).
+    the race: the key was logically absent at the mark, so False is
+    returned; the new cell stays node-owned and the detached old cell is
+    retired -- see CELL OWNERSHIP).  TryReplace False on mismatch/absent:
+    the cell copy (mismatch) or the Find (absent).
   - TryRemove True: the marking CAS on Next.  TryRemove False: the Find
     (absent) or the cell copy (mismatch).
-  - SetItem replace case: the winning Cell CAS (same post-win validation as
-    TryReplace); insert case: the winning link CAS.  Last-writer-wins.
+  - SetItem replace case: the winning Cell CAS (same pre-check, post-win
+    validation and ownership rule as TryReplace); insert case: the winning
+    link CAS.  Last-writer-wins.
   - TryGet True: the cell-contents copy point.  A reader that loaded the
     cell pointer before a concurrent replace/remove copies the old contents
     (still alive: the reader is pinned), which linearises before that
@@ -72,25 +74,48 @@
     linearises after.  TryGet False: the Find that missed.
   - Snapshot has no single linearisation point (see below).
 
-  RECLAMATION RULE.  A node or cell is retired only after it is unreachable
-  from shared structure, OR (for a replaced cell) after it has been
-  detached from its node by the winning cell CAS while the reader protocol
-  keeps it safe: readers pinned across the CAS still copy from it, and it
-  is freed only after every such participant has unpinned (two epoch
-  advances).  In detail:
-  - Replaced old cells (C1) are retired only after the winning cell CAS,
-    and only when the post-win check finds the node still unmarked.
-  - A new cell that loses its race because the node is marked (concurrent
-    TryRemove won) is retired immediately; it was never published.
-  - A removed node is retired after its marking CAS (its unlink is
-    best-effort); the free proc loads the node's CURRENT cell pointer and
-    releases that cell's contents under the free (single-threaded at free
-    time), then frees the cell and the node.
+  RECLAMATION RULE.  UNLINK-BEFORE-RETIRE: a removed node is retired
+  only by the winner of the unlink CAS that physically detaches it --
+  either the inline attempt in TryRemove or a later traversing Find that
+  unlinks the marked node as it passes (Find retires exactly what its own
+  unlink CAS detaches).  A marked node whose unlink CAS fails is left
+  marked-but-UNRETIRED: still linked, logically absent, and safe to
+  traverse (it is never freed while linked, so loads of its Next/Hash/Key
+  words cannot fault; a later Find unlinks it and that pass retires it).
+  A retired node is therefore unreachable from shared structure -- except
+  through stale pointers held under an epoch pin, which is exactly what
+  the two-epoch delay protects.  In detail:
+  - Replaced old cells (C1) are retired exactly once by the single
+    winning cell CAS, on both post-win outcomes (marked or not): the CAS
+    detached C1, so FreeNode (which frees only the current cell) cannot
+    free it, and no other party retires it.
+  - A cell CAS is attempted only after reading Next unmarked (retry on
+    marked); a mark landing between that check and the CAS, or between
+    the CAS and the post-win read, is decided by the post-win check: on
+    marked the new cell C2 stays node-owned (the CAS published it) and is
+    freed by FreeNode -- never retired or freed by the CAS winner.
+  - A removed node is retired only after its unlink CAS wins (see above);
+    the free proc loads the node's CURRENT cell pointer and releases that
+    cell's contents under the free (single-threaded at free time), then
+    frees the cell and the node.
   - A cell or node that was allocated but never published (insert
     present-key loss, replace absent/mismatch loss, link-CAS loss) is freed
     directly, never retired: no other thread can know its address.
-  Retired cells are never written, only released-and-freed at free time;
-  retired nodes likewise (their Cell word is read, never stored to).
+  CELL OWNERSHIP (exactly one owner per cell, so double-free is
+  impossible).  A fresh cell is caller-owned until the cell CAS publishes
+  it.  The winning cell CAS transfers the new cell to the node (freed
+  only by FreeNode at node-collect/destroy time; the winner never touches
+  it again) and transfers the detached old cell to the winner's retire
+  list (exactly once, on both post-win outcomes).  A losing attempt keeps
+  its unpublished cell.  Hence: a cell is freed by FreeNode iff it is the
+  node's current cell at free time, retired iff it was detached by the one
+  winning cell CAS, and directly freed iff it was never published.
+  CELL WORD.  The Cell word of a node may still be stored to by an
+  in-flight cell CAS that passed its pre-check before a concurrent mark
+  (the narrow check-then-CAS window); the post-win mark check assigns
+  ownership under the rule above, so the store is safe.  Nobody but
+  FreeNode relies on the Cell word of a retired node.  Retired cells are
+  never written, only released-and-freed at free time.
   The free proc runs on whichever thread collects, touches only the retired
   block, and never pins.
 
@@ -115,8 +140,10 @@
   migrate between OS threads between two operations, but never inside one
   pinned region, which contains no park point; the [NativeTLS] participant
   record is therefore stable for the whole region).  The value comparer
-  runs under the pin on the replace/remove paths: it must be bounded and
-  must not park, by the same rule.  Allocation under the pin (node/cell
+  runs under the pin on the replace/remove paths: it must be bounded (no
+  unbounded loops) and must not park, by the same rule -- a comparer that
+  parks or spins without bound stalls epoch reclamation for every thread.
+  Allocation under the pin (node/cell
   GetMem, snapshot TDictionary growth, the retire-list node inside
   EpochRetire) is not parking and is used by async.lfqueue the same way.
 
@@ -125,7 +152,10 @@
   copies each unmarked node's key and cell contents into a TDictionary the
   caller owns: weakly consistent (entries may come from different instants),
   NOT the lock-based point-in-time copy -- stated in
-  docs/concurrency-guide.adoc.  The destructor is single-threaded by
+  docs/concurrency-guide.adoc.  The single pin spans the whole traversal,
+  so the pinned span is unbounded under contention (stated; behaviour
+  kept: a weakly consistent copy needs every load under one pin, and a
+  pinned participant only delays reclamation, never correctness).  The destructor is single-threaded by
   contract: it frees the reachable chain directly (releasing each key and
   each current cell contents first) and leaves retired blocks to the epoch
   scheme; using the dictionary after Free is a caller bug. }
@@ -195,9 +225,18 @@ type
     { Harris search under the caller's pin: unlinks marked nodes it passes
       and returns the predecessor (nil when the head) and the first node at
       or after (AHash, AKey) -- nil, a node with greater Hash, or the
-      unmarked node with equal Hash and '='-equal Key. }
+      unmarked node with equal Hash and '='-equal Key.  Every unlink the
+      search wins retires its node (see TryUnlinkMarked). }
     procedure Find(const AHash: Int64; const AKey: K; out APred: Pointer;
       out ACurr: Pointer);
+    { Try the physical unlink of the marked node ACurr (ASucc is the
+      unmarked successor): CAS the predecessor (APred, or FHead when nil)
+      from ACurr to ASucc.  True iff this call's CAS won -- and only then
+      the node is retired (EpochRetire): unlink-before-retire, single
+      ownership by the unlink winner.  A failed attempt leaves the node
+      marked-but-unretired for a later Find to unlink and retire.
+      Callers hold the epoch pin. }
+    function TryUnlinkMarked(APred, ACurr, ASucc: Pointer): Boolean;
     { Allocate a pre-filled cell (never published yet; caller-owned). }
     function AllocCell(const AValue: V): Pointer;
     { Allocate a node shell: filled except Cell (nil); caller-owned. }
@@ -367,11 +406,29 @@ begin
   inherited Destroy();
 end;
 
+function TLockFreeDictionary<K, V>.TryUnlinkMarked(APred, ACurr,
+  ASucc: Pointer): Boolean;
+var
+  P: ^TLDictNode<K, V>;
+begin
+  if APred = nil then
+    Result := _AtomicCASPtr(@Self.FHead, ACurr, ASucc)
+  else
+  begin
+    P := APred;
+    Result := _AtomicCASPtr(@P^.Next, ACurr, ASucc);
+  end;
+  { Single ownership: exactly the unlink-CAS winner retires the node.
+    A failed attempt leaves it marked-but-unretired for a later pass. }
+  if Result then
+    EpochRetire(ACurr, @FreeLDictNode);
+end;
+
 procedure TLockFreeDictionary<K, V>.Find(const AHash: Int64; const AKey: K;
   out APred: Pointer; out ACurr: Pointer);
 var
   Pred, Curr, Succ: Pointer;
-  P, N: ^TLDictNode<K, V>;
+  N: ^TLDictNode<K, V>;
   Restart: Boolean;
 begin
   Restart := True;
@@ -387,18 +444,13 @@ begin
       if LDictIsMarked(Succ) then
       begin
         { Physically unlink the marked node, then keep scanning from its
-          successor without advancing the predecessor. }
-        if Pred = nil then
-          Restart := not _AtomicCASPtr(@Self.FHead, Curr,
-            LDictUnmarked(Succ))
+          successor without advancing the predecessor.  The unlink winner
+          retires the node (unlink-before-retire: a marked node is never
+          retired while still linked). }
+        if TryUnlinkMarked(Pred, Curr, LDictUnmarked(Succ)) then
+          Curr := LDictUnmarked(Succ)
         else
-        begin
-          P := Pred;
-          Restart := not _AtomicCASPtr(@P^.Next, Curr,
-            LDictUnmarked(Succ));
-        end;
-        if not Restart then
-          Curr := LDictUnmarked(Succ);
+          Restart := True;
       end
       else if N^.Hash > AHash then
       begin
@@ -606,18 +658,19 @@ begin
         Cur := Empty;
         if _AtomicCASPtr(@N^.Cell, C1P, C2) then
         begin
-          { Won the cell CAS: validate the node is still unmarked.  A mark
-            means a concurrent TryRemove linearized first -- the key is
-            logically absent, so discard the new cell and report False. }
+          { Won the cell CAS: the old cell C1 is detached and owned by
+            this attempt on both outcomes below, so it is retired exactly
+            once here.  Validate the node is still unmarked: a mark means
+            a concurrent TryRemove linearized first -- the key is
+            logically absent, so False is returned; the new cell C2 stays
+            node-owned (the CAS published it) and is freed by FreeNode,
+            never by this attempt (retiring it here would double-free). }
           Succ := Pointer(_AtomicAddInt64(@N^.Next, 0));
+          EpochRetire(C1P, @FreeLDictCell);
           if not LDictIsMarked(Succ) then
-          begin
-            EpochRetire(C1P, @FreeLDictCell);
-            Result := True;
-            Exit;
-          end;
-          EpochRetire(C2, @FreeLDictCell);
-          Result := False;
+            Result := True
+          else
+            Result := False;
           Exit;
         end;
         { Lost the cell race to a concurrent replacer: retry with the same
@@ -635,7 +688,7 @@ function TLockFreeDictionary<K, V>.TryRemove(const AKey: K;
 var
   H: Int64;
   Pred, Curr, Succ: Pointer;
-  P, N: ^TLDictNode<K, V>;
+  N: ^TLDictNode<K, V>;
   C1: ^TLDictCell<V>;
   Cur, Empty: V;
 begin
@@ -672,16 +725,13 @@ begin
           logically absent even before the unlink below. }
         if _AtomicCASPtr(@N^.Next, Succ, LDictMark(Succ)) then
         begin
-          { Best-effort unlink; a later Find unlinks what this misses. }
-          if Pred = nil then
-            _AtomicCASPtr(@Self.FHead, Curr, LDictUnmarked(Succ))
-          else
-          begin
-            P := Pred;
-            _AtomicCASPtr(@P^.Next, Curr, LDictUnmarked(Succ));
-          end;
+          { Unlink-before-retire: only the unlink-CAS winner retires the
+            node.  On failure the node stays marked-but-unretired (still
+            linked, logically absent, never freed) for a later traversing
+            Find to unlink and retire -- the attempt here is a single
+            inline try, so it cannot hang on another thread's progress. }
+          TryUnlinkMarked(Pred, Curr, LDictUnmarked(Succ));
           _AtomicAddInt64(@Self.FCount, -1);
-          EpochRetire(Curr, @FreeLDictNode);
           Result := True;
           Exit;
         end;
@@ -797,26 +847,34 @@ begin
         end
         else
         begin
-          { Present: same cell CAS plus post-win mark validation as
-            TryReplace, without the value comparison. }
-          C1P := Pointer(_AtomicAddInt64(@N^.Cell, 0));
-          if _AtomicCASPtr(@N^.Cell, C1P, C2) then
+          { Present: pre-check mark plus cell CAS with post-win mark
+            validation, as in TryReplace, without the value comparison.
+            A node seen marked is never CAS'd: retry the search so Find
+            unlinks (and retires) it; the check-then-CAS window is decided
+            by the post-win check under the cell-ownership rule. }
+          Succ := Pointer(_AtomicAddInt64(@N^.Next, 0));
+          if not LDictIsMarked(Succ) then
           begin
-            Succ := Pointer(_AtomicAddInt64(@N^.Next, 0));
-            if not LDictIsMarked(Succ) then
+            C1P := Pointer(_AtomicAddInt64(@N^.Cell, 0));
+            if _AtomicCASPtr(@N^.Cell, C1P, C2) then
             begin
+              { Won: C1 detached (retire exactly once), C2 node-owned. }
               EpochRetire(C1P, @FreeLDictCell);
-              DiscardNodeShell(Node);
-              Exit;
+              Succ := Pointer(_AtomicAddInt64(@N^.Next, 0));
+              if not LDictIsMarked(Succ) then
+              begin
+                DiscardNodeShell(Node);
+                Exit;
+              end;
+              { Marked: a concurrent TryRemove won; C2 stays node-owned
+                (freed by FreeNode, never by this attempt).  Retry as an
+                insert with a fresh cell -- the key may be gone. }
+              NN^.Cell := nil;
+              NeedFresh := True;
             end;
-            { Marked: a concurrent TryRemove won.  Retire the new cell,
-              unpin, and retry as an insert with a fresh cell -- the key
-              may be gone. }
-            EpochRetire(C2, @FreeLDictCell);
-            NN^.Cell := nil;
-            NeedFresh := True;
+            { Lost the cell race: retry with the same cell. }
           end;
-          { Lost the cell race: retry with the same cell. }
+          { Marked node, or lost race: retry the search. }
         end;
       end;
     finally
