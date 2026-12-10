@@ -23,6 +23,7 @@ uses
   cp.test.callconv,
   cp.test.smallint_word,
   cp.test.lexer,
+  cp.test.lsplexer,
   cp.test.parser,
   cp.test.codegen,
   cp.test.symtable,

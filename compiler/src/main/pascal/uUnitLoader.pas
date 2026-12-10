@@ -78,6 +78,8 @@ type
     property LinkOnlyLibs:        TStringList read FLinkOnlyLibs;
     { The unit each LinkOnlyLibs entry came from; parallel to LinkOnlyLibs. }
     property LinkOnlyLibOwners:   TStringList read FLinkOnlyLibOwners;
+    { Optional source provider for in-memory unit overlays. }
+    property SourceProvider:      ISourceProvider read FSourceProvider write FSourceProvider;
   private
     FSearchPaths:          TStringList;  { not owned }
     FDefines:              TStringList;  { not owned — conditional symbols for each unit's lexer }
@@ -111,6 +113,7 @@ type
     FLinkOnlyIfaces:       TObjectList;  { owned TUnitInterface }
     FLinkOnlyLibs:         TStringList;  { (library, owning unit) pairs of }
     FLinkOnlyLibOwners:    TStringList;  { the impl-only deps; parallel lists }
+    FSourceProvider:       ISourceProvider;
     { Sort FPrebuiltIfaces / FPrebuiltObjectPaths so a unit follows every unit
       it uses from EITHER section, so $main calls the inits in an order where
       a unit's dependencies are already initialised.  See the implementation
@@ -203,8 +206,10 @@ begin
       all-lowercase Blaise convention and the name exactly as written.  These
       cost one stat each and skip reading the directory entirely. }
     Path := Base + LowerCase(AName) + AExt;
+    if (FSourceProvider <> nil) and FSourceProvider.SourceExists(Path) then Exit(Path);
     if FileExists(Path) then Exit(Path);
     Path := Base + AName + AExt;
+    if (FSourceProvider <> nil) and FSourceProvider.SourceExists(Path) then Exit(Path);
     if FileExists(Path) then Exit(Path);
 
     { Slow path: Pascal identifiers are case-insensitive, so a file whose name
@@ -411,18 +416,22 @@ end;
 function TUnitLoader.LoadOne(const APath: string): TUnit;
 var
   SL: TStringList;
+  Content: string;
+  Ok: Boolean;
   L:  TLexer;
   P:  TParser;
 begin
-  SL := TStringList.Create();
-  try
-    SL.LoadFromFile(APath);
-    L := TLexer.Create(SL.Text, APath);
-    { Apply the same -d/--define symbols the main program got, so IFDEF
-      directives resolve consistently across the program and all its units.
-      TLexer.ApplyDefines owns the OS/CPU-replacement rule (a cross --target's
-      symbol must displace the host-seeded one), so the loader, the driver and
-      the cache-staleness hash all go through it and cannot drift. }
+  Ok := False;
+  if FSourceProvider <> nil then
+  begin
+    if FSourceProvider.SourceExists(APath) then
+      Ok := FSourceProvider.ReadSource(APath, Content);
+  end;
+
+  if Ok then
+  begin
+    L := TLexer.Create(Content, APath);
+    L.SourceProvider := FSourceProvider;
     L.ApplyDefines(FDefines);
     try
       P := TParser.Create(L);
@@ -435,8 +444,29 @@ begin
     finally
       L.Free();
     end;
-  finally
-    SL.Free();
+  end
+  else
+  begin
+    SL := TStringList.Create();
+    try
+      SL.LoadFromFile(APath);
+      L := TLexer.Create(SL.Text, APath);
+      L.SourceProvider := FSourceProvider;
+      L.ApplyDefines(FDefines);
+      try
+        P := TParser.Create(L);
+        try
+          Result := P.ParseUnit();
+          Result.SourceFile := APath;
+        finally
+          P.Free();
+        end;
+      finally
+        L.Free();
+      end;
+    finally
+      SL.Free();
+    end;
   end;
 end;
 
@@ -587,6 +617,8 @@ function TUnitLoader.SourceHashOf(const AName: string): string;
 var
   Idx:     Int;
   SrcPath: string;
+  Text:    string;
+  Ok:      Boolean;
 begin
   for Idx := 0 to FHashMemo.Count - 1 do
     if SameText(DepPairName(FHashMemo.Strings[Idx]), AName) then
@@ -597,10 +629,13 @@ begin
   if SrcPath <> '' then
   begin
     try
-      { Must match the writer (WriteUnitInterfaceToFile) exactly — same
-        helper, same defines — or the two disagree about which IFDEF
-        branches, and so which embedded files, are live. }
-      Result := SourceFileHash(SrcPath, FDefines);
+      Ok := False;
+      if FSourceProvider <> nil then
+        Ok := FSourceProvider.ReadSource(SrcPath, Text);
+      if Ok then
+        Result := SourceHashWithEmbeds(Text, SrcPath, FDefines)
+      else
+        Result := SourceFileHash(SrcPath, FDefines);
     except
       Result := '';
     end;

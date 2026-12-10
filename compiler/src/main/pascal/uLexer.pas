@@ -121,11 +121,39 @@ type
                        depend on stable ordinals). }
   );
 
+  ISourceProvider = interface
+    function SourceExists(const APath: string): Boolean;
+    function ReadSource(const APath: string; out AContent: string): Boolean;
+  end;
+
+  TLexTriviaKind = (ltkWhitespace, ltkLineEnding, ltkComment, ltkDirective, ltkInactiveSource);
+
+  TLexTrivia = record
+    Kind: TLexTriviaKind;
+    ByteStart, ByteEnd, Line, Col: Int;
+    Text: string;
+  end;
+
+  TEmbedOrigin = record
+    DirectiveByteStart, DirectiveByteEnd, Line, Col: Int;
+    AssetPath: string;
+    IsStringEmbed: Boolean;
+    FirstTokenIndex, TokenCount: Int;
+  end;
+
+  TLexDiagnostic = record
+    Code, Message: string;
+    ByteStart, ByteEnd, Line, Col: Int;
+  end;
+
   TToken = record
     Kind:  TTokenKind;
     Value: string;   { parsed value: ident text, int digits, unescaped string }
     Line:  Int;
     Col:   Int;
+    ByteStart: Int;
+    ByteEnd: Int;
+    RawText: string;
   end;
 
   { One synthetic token queued by an EMBED/EMBEDSTR expansion.  A class
@@ -154,7 +182,11 @@ type
       into the unit's source hash so editing an asset invalidates the
       cached .o exactly as editing the source does. }
     FEmbedded:     TStringList;
-    FDiscoverEmbedsOnly: Boolean;
+    FSourceProvider: ISourceProvider;
+    FToolingMode: Boolean;
+    FTrivia: TList<TLexTrivia>;
+    FEmbedOrigins: TList<TEmbedOrigin>;
+    FDiagnostics: TList<TLexDiagnostic>;
     function MapKeyword(const AUpper: string): TTokenKind;
     function CodepointToUtf8(ACodepoint: Int32): string;
     function UnescapeString(const ARaw: string): string;
@@ -181,6 +213,11 @@ type
     constructor Create(const ASource: string; const AFilename: string = '');
     destructor Destroy; override;
     property Filename: string read FFilename;
+    property SourceProvider: ISourceProvider read FSourceProvider write FSourceProvider;
+    property ToolingMode: Boolean read FToolingMode write FToolingMode;
+    property Trivia: TList<TLexTrivia> read FTrivia;
+    property EmbedOrigins: TList<TEmbedOrigin> read FEmbedOrigins;
+    property Diagnostics: TList<TLexDiagnostic> read FDiagnostics;
     { Absolute paths of files pulled in by EMBED/EMBEDSTR while lexing.
       Read after a full lex to extend the unit-cache staleness key. }
     property EmbeddedFiles: TStringList read FEmbedded;
@@ -234,11 +271,17 @@ begin
   FPending := TObjectList.Create(True);   { owns the queued tokens }
   FPendingIdx := 0;
   FEmbedded := TStringList.Create();
+  FTrivia := TList<TLexTrivia>.Create();
+  FEmbedOrigins := TList<TEmbedOrigin>.Create();
+  FDiagnostics := TList<TLexDiagnostic>.Create();
   Self.SeedPredefines();
 end;
 
 destructor TLexer.Destroy;
 begin
+  FDiagnostics.Free();
+  FEmbedOrigins.Free();
+  FTrivia.Free();
   FEmbedded.Free();
   FPending.Free();
   FDefines.Free();
