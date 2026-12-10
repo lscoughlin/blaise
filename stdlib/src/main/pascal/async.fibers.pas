@@ -1454,19 +1454,32 @@ begin
   pthread_mutex_unlock(@GLeakMtx[0]);
 end;
 
+{ Mark the calling thread a shared-pool worker for a single-worker run (card
+  B4), with the release-build leak check; LeaveSharedRun undoes it.  Shared by
+  RunScheduler and FiberRunReady so both fail a blocking OS wait the same way. }
+procedure EnterSharedRun(var APrev, ACaptured: Boolean);
+begin
+  APrev := FiberSharedWorker();
+  SetFiberSharedWorker(True);
+  ACaptured := LeakCaptureBuildMode();
+end;
+
+procedure LeaveSharedRun(APrev, ACaptured: Boolean);
+begin
+  SetFiberSharedWorker(APrev);
+  if ACaptured then
+    GSharedWorkerRaises := True;
+end;
+
 procedure RunScheduler;
 var
   Prev, Captured: Boolean;
 begin
-  Prev := FiberSharedWorker();
-  SetFiberSharedWorker(True);
-  Captured := LeakCaptureBuildMode();
+  EnterSharedRun(Prev, Captured);
   try
     RunSchedulerBody();
   finally
-    SetFiberSharedWorker(Prev);
-    if Captured then
-      GSharedWorkerRaises := True;
+    LeaveSharedRun(Prev, Captured);
   end;
 end;
 
@@ -1478,9 +1491,12 @@ var
   W: TWorker;
   T: TFiberTask;
   N, I, LastGen: Int;
-  WasRunner, Prev: Boolean;
+  WasRunner, Prev, Captured: Boolean;
 begin
   Result := 0;
+  { Inside any fibre (of any pool) or a scheduler run: nothing to do. }
+  if FiberWorker() <> nil then
+    Exit;
   if GDefaultPool.Multicore then
     raise Exception.Create('FiberRunReady: a multicore scheduler is running');
   W := NeedSingleWorker(GDefaultPool);
@@ -1496,15 +1512,24 @@ begin
   W.Running := True;
   WasRunner := GTLSingleRunner;
   GTLSingleRunner := True;
-  Prev := FiberSharedWorker();
-  SetFiberSharedWorker(True);
+  EnterSharedRun(Prev, Captured);
   try
     LastGen := -1;
     SinglePrepare(W, LastGen);
     { Also with no fd registered: a wake left pending must be taken, or a
       helper thread in WaitPending would be told of it for ever. }
-    if GReactor <> nil then
-      ServiceReactor(0);
+    { The reactor admits a single Wait at a time process-wide; if another
+      pool's worker is polling, it hands ready fibres over through the
+      injector, so skip the poll. }
+    if (GReactor <> nil) and
+       _AtomicCASPtr(@GReactorPolling, Pointer(0), Pointer(1)) then
+    begin
+      try
+        ServiceReactor(0);
+      finally
+        _AtomicXchgPtr(@GReactorPolling, Pointer(0));
+      end;
+    end;
     { Only those ready now: a fiber that yields or is spawned meanwhile
       waits for the next call, so the host loop gets its turn. }
     N := W.RunQ.Count;
@@ -1519,7 +1544,7 @@ begin
         GFailedHook(T);
     end;
   finally
-    SetFiberSharedWorker(Prev);
+    LeaveSharedRun(Prev, Captured);
     W.Running := False;
     GTLSingleRunner := WasRunner;
   end;
@@ -1532,8 +1557,11 @@ begin
   W := GDefaultPool.SingleWorker;
   if W = nil then
     Exit(0);
-  SingleDrainInjector(W);
+  { A read only: the injector is drained by the loop's thread in
+    FiberRunReady, so count a non-empty one as ready work. }
   Result := W.RunQ.Count;
+  if GDefaultPool.InjectorHead <> nil then
+    Result := Result + 1;
 end;
 
 function FiberNextDeadline: Int64;

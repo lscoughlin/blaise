@@ -725,7 +725,7 @@ mutex; the rule is *never hold an OS-level lock across a fiber suspension*.
 
 A program that already runs an event loop of its own (a GUI toolkit's, such
 as BlaiseUI's) cannot hand its thread to `RunScheduler`, which returns only
-once every fiber has finished.  It drives the single worker from its loop
+once every fiber has finished.  It drives the default pool's single worker from its loop
 instead, so fibers run on the loop's thread between its events and may touch
 what only that thread may:
 
@@ -746,6 +746,13 @@ what only that thread may:
   without taking it.  A helper thread waits there and asks the loop for a
   run; the run takes the readiness on the loop's thread, so the worker stays
   single-threaded.
+
+`FiberRunReady` does nothing when called from inside a fiber of any pool
+or while `RunScheduler` runs.  Like `RunScheduler` it marks the thread a
+shared-pool worker for the run, and it polls the reactor only when no other
+pool's worker is polling it (that worker hands ready fibers over through the
+injector).  `FiberReadyCount` only reads: it counts the run queue, plus one
+when other threads have made fibers ready that the next run will adopt.
 
 Fibers are still resumed on the loop's thread only, as under
 `RunScheduler`; a thread wakes one through the reactor (a pipe), as
