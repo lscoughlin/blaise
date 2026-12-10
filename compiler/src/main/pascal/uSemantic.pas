@@ -118,6 +118,9 @@ type
     FModuleScopeDepth: Int;
     FPendingGenericRecordInstances: TObjectList; { TGenericRecordInstance — not owned }
     FPendingGenericIntfInstances:   TObjectList; { TGenericInterfaceInstance — not owned }
+    FToolingFacts:                  TToolingFacts;
+    FToolingMode:                   Boolean;
+    FToolingFileName:               string;
     { One collector (a TGenericInstanceBase) per instantiation in progress,
       innermost last: the instances it finds or creates become its Deps. }
     FInstDeps: TObjectList;
@@ -1389,6 +1392,11 @@ type
     procedure NoteMemberXref(ALine, ACol: Int; const AName: string; AOwner: TTypeDesc;
       AField: TFieldInfo; AMethod: TObject);
     property XrefSource: string read FXrefSource write FXrefSource;
+    property ToolingFacts: TToolingFacts read FToolingFacts write FToolingFacts;
+    property ToolingMode: Boolean read FToolingMode write FToolingMode;
+    property ToolingFileName: string read FToolingFileName write FToolingFileName;
+    procedure CollectToolingFacts(AUnit: TUnit; AProg: TProgram);
+    procedure AnalyseTooling(AProg: TProgram; AUnit: TUnit);
     procedure NoteUnitScope;
     { Record that two units in scope export module var AName (the cached-
       interface import path's last-wins collision). }
@@ -1769,7 +1777,7 @@ var
 implementation
 
 uses
-  blaise.codegen, blaise.codegen.target;
+  blaise.codegen, blaise.codegen.target, uToolingFacts;
 
 { The convention a routine is called with: the C one when it is declared
   cdecl or binds a named library (external '<lib>', D6), else the Blaise
@@ -2241,6 +2249,33 @@ var
   Msg: string;
   View: TGenericViewFrame;
 begin
+  if FToolingFacts <> nil then
+  begin
+    var D: TToolingDiagnostic;
+    D.Code := 'E_SEMANTIC';
+    D.Message := AMsg;
+    D.UnitName := FCurrentUnitName;
+    D.FileName := FToolingFileName;
+    D.Severity := tdsError;
+    D.Line := ALine;
+    D.Col := ACol;
+    if (FTable <> nil) and (FTable.LastHiddenName <> '') then
+    begin
+      D.MissingSymbolName := FTable.LastHiddenName;
+      D.MissingUnitHint := FTable.LastHiddenUnit;
+    end;
+    if (FGenericViews <> nil) and (AViewDepth > 0) and (AViewDepth <= FGenericViews.Count) then
+    begin
+      View := TGenericViewFrame(FGenericViews.Items[AViewDepth - 1]);
+      SetLength(D.Related, 1);
+      D.Related[0].UnitName := View.DeclUnit;
+      D.Related[0].FileName := '';
+      D.Related[0].Message := Format('instantiated as %s', [View.InstName]);
+      D.Related[0].Line := ALine;
+      D.Related[0].Col := ACol;
+    end;
+    FToolingFacts.AddDiagnostic(D);
+  end;
   Msg := AMsg;
   { A name that failed only because its unit is not in the uses clause (GH
     #248): say which unit declares it.  A classic name hidden in
@@ -2335,6 +2370,20 @@ procedure TSemanticAnalyser.SemanticWarning(const AMsg: string; ALine, ACol: Int
 var
   Full: string;
 begin
+  if FToolingFacts <> nil then
+  begin
+    var D: TToolingDiagnostic;
+    D.Code := 'W_SEMANTIC';
+    D.Message := AMsg;
+    D.UnitName := FCurrentUnitName;
+    D.FileName := FToolingFileName;
+    D.Severity := tdsWarning;
+    D.Line := ALine;
+    D.Col := ACol;
+    FToolingFacts.AddDiagnostic(D);
+  end;
+  if FToolingMode then
+    Exit;
   if FCurrentUnitName <> '' then
     Full := Format('Warning: %s at line %d col %d in %s',
       [AMsg, ALine, ACol, FCurrentUnitName])
@@ -3978,6 +4027,47 @@ begin
       FCurrentUsesChain.Add(AUsedUnits.Strings[I]);
 end;
 
+procedure TSemanticAnalyser.CollectToolingFacts(AUnit: TUnit; AProg: TProgram);
+begin
+  if FToolingFacts = nil then
+    Exit;
+end;
+
+procedure TSemanticAnalyser.AnalyseTooling(AProg: TProgram; AUnit: TUnit);
+begin
+  FToolingMode := True;
+  if FToolingFacts = nil then
+    FToolingFacts := TToolingFacts.Create();
+  try
+    if AProg <> nil then
+    begin
+      try
+        Analyse(AProg);
+      except
+        on E: ESemanticError do
+        begin
+        end;
+      end;
+      CollectToolingFacts(nil, AProg);
+    end
+    else if AUnit <> nil then
+    begin
+      try
+        AnalyseUnit(AUnit);
+      except
+        on E: ESemanticError do
+        begin
+        end;
+      end;
+      CollectToolingFacts(AUnit, nil);
+    end;
+  except
+    on E: Exception do
+    begin
+    end;
+  end;
+end;
+
 procedure TSemanticAnalyser.Analyse(AProg: TProgram);
 var
   I: Int;
@@ -4415,6 +4505,19 @@ var
   Key, Q, U, Base: string;
   N, Lt, Gt: Int;
 begin
+  if FToolingFacts <> nil then
+  begin
+    var Ref: TToolingRef;
+    Ref.UnitName := FCurrentUnitName;
+    Ref.FileName := FToolingFileName;
+    Ref.Name := AName;
+    Ref.TargetQualified := AQualified;
+    Ref.TargetUnit := AUnit;
+    Ref.Line := ALine;
+    Ref.Col := ACol;
+    Ref.Kind := trkRead;
+    FToolingFacts.AddRef(Ref);
+  end;
   if (FXref = nil) or (FXrefSource = '') or (FXrefSuspended > 0) or InGenericInstanceBody() then
     Exit;
   { A generic instance's member is its template's: TList<Int>.Add is
