@@ -51,7 +51,7 @@ end;
 
 procedure TMockSourceProvider.AddFile(const APath, AContent: string);
 begin
-  FFiles.AddOrSetValue(APath, AContent);
+  FFiles[APath] := AContent;
 end;
 
 function TMockSourceProvider.SourceExists(const APath: string): Boolean;
