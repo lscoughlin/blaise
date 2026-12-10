@@ -1904,6 +1904,7 @@ end;
 
 destructor TErrorExpr.Destroy;
 begin
+  ReceiverExpr.Free();
   inherited Destroy();
 end;
 
@@ -1911,6 +1912,7 @@ end;
 
 destructor TErrorStmt.Destroy;
 begin
+  PartialExpr.Free();
   inherited Destroy();
 end;
 
