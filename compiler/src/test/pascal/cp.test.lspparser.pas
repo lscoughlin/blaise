@@ -74,15 +74,19 @@ var
   UnitObj: TUnit;
   Source: string;
   ProcCount: Int;
+  Routine1: TMethodDecl;
+  FoundErrorStmt: Boolean;
+  I: Int;
 begin
   Source := 'unit Foo;'#10 +
             'interface'#10 +
             'procedure RoutineOne;'#10 +
+            'procedure RoutineTwo;'#10 +
             'implementation'#10 +
             'procedure RoutineOne;'#10 +
             'begin'#10 +
             '  Customer.'#10 +
-            'end;'#10 +
+            'end'#10 +
             'procedure RoutineTwo;'#10 +
             'begin'#10 +
             'end;'#10 +
@@ -96,7 +100,21 @@ begin
       AssertNotNull('Partial unit returned', UnitObj);
       AssertTrue('Diagnostics recorded', Parser.Diagnostics.Count > 0);
       ProcCount := UnitObj.ImplBlock.ProcDecls.Count;
-      AssertTrue('Routines recovered (at least 2)', ProcCount >= 2);
+      AssertTrue('Routines recovered (at least 2): got ' + IntToStr(ProcCount), ProcCount >= 2);
+
+      Routine1 := TMethodDecl(UnitObj.ImplBlock.ProcDecls.Items[0]);
+      FoundErrorStmt := False;
+      for I := 0 to Routine1.Block.Stmts.Count - 1 do
+      begin
+        if Routine1.Block.Stmts.Items[I] is TErrorStmt then
+        begin
+          var ErrS := TErrorStmt(Routine1.Block.Stmts.Items[I]);
+          if (ErrS.PartialExpr <> nil) and (ErrS.PartialExpr is TErrorExpr) and
+             TErrorExpr(ErrS.PartialExpr).IsIncompleteMember then
+            FoundErrorStmt := True;
+        end;
+      end;
+      AssertTrue('RoutineOne contains TErrorExpr with IsIncompleteMember', FoundErrorStmt);
     finally
       UnitObj.Free();
     end;

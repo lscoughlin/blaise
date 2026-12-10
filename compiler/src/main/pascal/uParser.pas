@@ -355,8 +355,6 @@ end;
 
 procedure TParser.SynchronizeDecl;
 begin
-  if FCurrent.Kind <> tkEOF then
-    Advance();
   while FCurrent.Kind <> tkEOF do
   begin
     case FCurrent.Kind of
@@ -5443,8 +5441,37 @@ begin
   begin
     Advance();
     if not Check(tkIdent) then
+    begin
+      if FToolingMode then
+      begin
+        RecordError('PAR002', 'Expected member identifier after ''.''', FCurrent.Line, FCurrent.Col, FCurrent.ByteStart, FCurrent.ByteEnd);
+        var ErrStmt: TErrorStmt;
+        var ErrExpr: TErrorExpr;
+        var IdExpr: TIdentExpr;
+        ErrExpr := TErrorExpr.Create();
+        ErrExpr.Line := Line;
+        ErrExpr.Col := Col;
+        ErrExpr.StartOffset := Col;
+        ErrExpr.EndOffset := FCurrent.ByteEnd;
+        ErrExpr.ErrorMessage := 'Expected member identifier after ''.''';
+        IdExpr := TIdentExpr.Create();
+        IdExpr.Line := Line;
+        IdExpr.Col := Col;
+        IdExpr.Name := Name;
+        ErrExpr.ReceiverExpr := IdExpr;
+        ErrExpr.IsIncompleteMember := True;
+        ErrStmt := TErrorStmt.Create();
+        ErrStmt.Line := Line;
+        ErrStmt.Col := Col;
+        ErrStmt.StartOffset := Col;
+        ErrStmt.EndOffset := FCurrent.ByteEnd;
+        ErrStmt.ErrorMessage := 'Expected member identifier after ''.''';
+        ErrStmt.PartialExpr := ErrExpr;
+        Exit(ErrStmt);
+      end;
       raise EParseError.Create(Format('Expected field or method name at line %d col %d in %s',
         [FCurrent.Line, FCurrent.Col, FLexer.Filename]));
+    end;
     SecondIdent := FCurrent.Value;
     SecondLine := FCurrent.Line;
     SecondCol := FCurrent.Col;
@@ -6797,18 +6824,22 @@ end;
 function TParser.ParseUnit: TUnit;
 var
   InitStmt: TASTStmt;
+  PrevOffset: Int;
 begin
   Result := TUnit.Create();
   FLinkLibs := Result.LinkLibs;   { collect external 'lib' deps into the unit }
   try
     Result.Line := FCurrent.Line;
     Result.Col  := FCurrent.Col;
+    Result.StartOffset := FCurrent.ByteStart;
 
     Expect(tkUnit);
     if not Check(tkIdent) then
       raise EParseError.Create(Format('Expected unit name at line %d col %d in %s',
         [FCurrent.Line, FCurrent.Col, FLexer.Filename]));
     Result.Name := FCurrent.Value;
+    Result.NameStart := FCurrent.ByteStart;
+    Result.NameEnd := FCurrent.ByteEnd;
     Advance();
     while Check(tkDot) do
     begin
@@ -6817,6 +6848,7 @@ begin
         raise EParseError.Create(Format('Expected identifier after ''.'' in unit name at line %d col %d in %s',
           [FCurrent.Line, FCurrent.Col, FLexer.Filename]));
       Result.Name := Result.Name + '.' + FCurrent.Value;
+      Result.NameEnd := FCurrent.ByteEnd;
       Advance();
     end;
     Expect(tkSemicolon);
@@ -6827,18 +6859,53 @@ begin
       ParseUsesList(Result.UsedUnits);
     while Check(tkType) or Check(tkVar) or Check(tkThreadVar) or Check(tkConst) or
           Check(tkProcedure) or Check(tkFunction) or
-          Check(tkConstructor) or Check(tkDestructor) do
+          Check(tkConstructor) or Check(tkDestructor) or
+          (FToolingMode and not (Check(tkImplementation) or Check(tkEOF))) do
     begin
-      if Check(tkType) then
-        ParseTypeSection(Result.IntfBlock)
-      else if Check(tkVar) or Check(tkThreadVar) then
-        ParseVarBlock(Result.IntfBlock)
-      else if Check(tkConst) then
-        ParseConstBlock(Result.IntfBlock.ConstDecls, Result.IntfBlock.Decls)
-      else if Check(tkFunction) then
-        Result.IntfBlock.ProcDecls.Add(ParseForwardDecl(True))
+      PrevOffset := FCurrent.ByteStart;
+      if FToolingMode then
+      begin
+        try
+          if Check(tkType) then
+            ParseTypeSection(Result.IntfBlock)
+          else if Check(tkVar) or Check(tkThreadVar) then
+            ParseVarBlock(Result.IntfBlock)
+          else if Check(tkConst) then
+            ParseConstBlock(Result.IntfBlock.ConstDecls, Result.IntfBlock.Decls)
+          else if Check(tkFunction) then
+            Result.IntfBlock.ProcDecls.Add(ParseForwardDecl(True))
+          else if Check(tkProcedure) or Check(tkConstructor) or Check(tkDestructor) then
+            Result.IntfBlock.ProcDecls.Add(ParseForwardDecl(False))
+          else
+          begin
+            RecordError('PAR005', Format('Unexpected token ''%s'' in interface section', [FCurrent.Value]),
+              FCurrent.Line, FCurrent.Col, FCurrent.ByteStart, FCurrent.ByteEnd);
+            SynchronizeDecl();
+          end;
+        except
+          on E: EParseError do
+          begin
+            RecordError('PAR996', E.Message, FCurrent.Line, FCurrent.Col, FCurrent.ByteStart, FCurrent.ByteEnd);
+            SynchronizeDecl();
+          end;
+        end;
+      end
       else
-        Result.IntfBlock.ProcDecls.Add(ParseForwardDecl(False));
+      begin
+        if Check(tkType) then
+          ParseTypeSection(Result.IntfBlock)
+        else if Check(tkVar) or Check(tkThreadVar) then
+          ParseVarBlock(Result.IntfBlock)
+        else if Check(tkConst) then
+          ParseConstBlock(Result.IntfBlock.ConstDecls, Result.IntfBlock.Decls)
+        else if Check(tkFunction) then
+          Result.IntfBlock.ProcDecls.Add(ParseForwardDecl(True))
+        else
+          Result.IntfBlock.ProcDecls.Add(ParseForwardDecl(False));
+      end;
+
+      if FToolingMode and (FCurrent.ByteStart = PrevOffset) and (FCurrent.Kind <> tkEOF) then
+        Advance();
     end;
 
     { Implementation section }
@@ -6850,36 +6917,69 @@ begin
           Check(tkVar) or Check(tkThreadVar) or Check(tkConst) or Check(tkType) or
           AtClassOperator() or AtClassKeywordMember() or
           (Check(tkIdent) and SameText(FCurrent.Value, 'static') and
-           (PeekKind() in [tkFunction, tkProcedure])) do
+           (PeekKind() in [tkFunction, tkProcedure])) or
+          (FToolingMode and not (Check(tkInitialization) or Check(tkFinalization) or Check(tkEOF))) do
     begin
-      if AtClassKeywordMember() then
-        RejectClassKeywordMember();
-      if AtClassOperator() then
-        { Out-of-line operator body in the implementation section. }
-        ParseStandaloneDecl(Result.ImplBlock)
-      else if Check(tkIdent) and SameText(FCurrent.Value, 'static') and
-         (PeekKind() in [tkFunction, tkProcedure]) then
-        { Out-of-line static-method body in the implementation section:
-          `static function T.M ...`.  Mirror the program-level standalone path
-          (ParseStandaloneDecl) — consume `static`, parse the routine, mark it
-          IsStatic so it reconciles against the in-class static declaration. }
-        ParseStandaloneDecl(Result.ImplBlock)
-      else if Check(tkFunction) then
-        Result.ImplBlock.ProcDecls.Add(ParseMethodDecl(True, True))
-      else if Check(tkVar) or Check(tkThreadVar) then
-        ParseVarBlock(Result.ImplBlock)
-      else if Check(tkConst) then
-        ParseConstBlock(Result.ImplBlock.ConstDecls, Result.ImplBlock.Decls)
-      else if Check(tkType) then
-        ParseTypeSection(Result.ImplBlock)
+      PrevOffset := FCurrent.ByteStart;
+      if FToolingMode then
+      begin
+        try
+          if AtClassKeywordMember() then
+            RejectClassKeywordMember();
+          if AtClassOperator() then
+            ParseStandaloneDecl(Result.ImplBlock)
+          else if Check(tkIdent) and SameText(FCurrent.Value, 'static') and
+             (PeekKind() in [tkFunction, tkProcedure]) then
+            ParseStandaloneDecl(Result.ImplBlock)
+          else if Check(tkFunction) then
+            Result.ImplBlock.ProcDecls.Add(ParseMethodDecl(True, True))
+          else if Check(tkVar) or Check(tkThreadVar) then
+            ParseVarBlock(Result.ImplBlock)
+          else if Check(tkConst) then
+            ParseConstBlock(Result.ImplBlock.ConstDecls, Result.ImplBlock.Decls)
+          else if Check(tkType) then
+            ParseTypeSection(Result.ImplBlock)
+          else if Check(tkProcedure) or Check(tkConstructor) or Check(tkDestructor) then
+            Result.ImplBlock.ProcDecls.Add(ParseMethodDecl(False, True))
+          else
+          begin
+            RecordError('PAR006', Format('Unexpected token ''%s'' in implementation section', [FCurrent.Value]),
+              FCurrent.Line, FCurrent.Col, FCurrent.ByteStart, FCurrent.ByteEnd);
+            SynchronizeDecl();
+          end;
+        except
+          on E: EParseError do
+          begin
+            RecordError('PAR995', E.Message, FCurrent.Line, FCurrent.Col, FCurrent.ByteStart, FCurrent.ByteEnd);
+            SynchronizeDecl();
+          end;
+        end;
+      end
       else
-        { ACanHaveNestedProcs=True: an impl routine whose body opens with a
-          nested procedure/function (before any var/const/type) must parse as
-          one routine WITH a body, not split into two bodyless decls.  The
-          IsForward guard inside ParseMethodDecl stops a forward decl from
-          swallowing the following sibling.  (Andrew's fix 82e770ac.) }
-        Result.ImplBlock.ProcDecls.Add(ParseMethodDecl(False, True));
+      begin
+        if AtClassKeywordMember() then
+          RejectClassKeywordMember();
+        if AtClassOperator() then
+          ParseStandaloneDecl(Result.ImplBlock)
+        else if Check(tkIdent) and SameText(FCurrent.Value, 'static') and
+           (PeekKind() in [tkFunction, tkProcedure]) then
+          ParseStandaloneDecl(Result.ImplBlock)
+        else if Check(tkFunction) then
+          Result.ImplBlock.ProcDecls.Add(ParseMethodDecl(True, True))
+        else if Check(tkVar) or Check(tkThreadVar) then
+          ParseVarBlock(Result.ImplBlock)
+        else if Check(tkConst) then
+          ParseConstBlock(Result.ImplBlock.ConstDecls, Result.ImplBlock.Decls)
+        else if Check(tkType) then
+          ParseTypeSection(Result.ImplBlock)
+        else
+          Result.ImplBlock.ProcDecls.Add(ParseMethodDecl(False, True));
+      end;
+
+      if FToolingMode and (FCurrent.ByteStart = PrevOffset) and (FCurrent.Kind <> tkEOF) then
+        Advance();
     end;
+    Result.EndOffset := FCurrent.ByteEnd;
 
     { Optional initialization / finalization sections }
     if Check(tkInitialization) then
