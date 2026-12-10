@@ -90,6 +90,12 @@ dependencies.
   issues when testing the very subsystems that stdlib depends on.
 |===
 
+Run `scripts/fixpoint-initorder.sh` after changing cached unit loading or
+initialization ordering. It builds and runs a self-registering plugin fixture
+with cold, warm and partially rebuilt caches. One plugin is linked through
+implementation-only dependencies and calls a registry imported by the program.
+The registry must already be initialized when that plugin registers.
+
 == Why compiler tests stay in compiler/
 
 Tests in `compiler/src/test/pascal/` — including those that exercise stdlib
