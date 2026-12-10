@@ -5441,6 +5441,12 @@ begin
     if not SameText(Copy(Key, 0, Sep), FTable.GenericViewUnit) then Continue;
     if not SameText(StrCopyTail(Key, Sep + 1), AName) then Continue;
     VDecl := TVarDecl(FImplVarIndex.Objects[I]);
+    { An imported generic-instance impl var is resolved lazily (see
+      RegisterImplVars): only a lookup that wants it pays for, and risks,
+      the instantiation. }
+    if (VDecl <> nil) and (VDecl.ResolvedType = nil) and
+       (StrPos('<', VDecl.TypeName) >= 0) then
+      VDecl.ResolvedType := ResolveImportedTypeName(VDecl.TypeName);
     if (VDecl = nil) or (VDecl.ResolvedType = nil) then Continue;
     Sym := TSymbol.Create(StrCopyTail(Key, Sep + 1), skVariable,
       VDecl.ResolvedType);
