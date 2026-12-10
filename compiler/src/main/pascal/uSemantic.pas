@@ -12592,6 +12592,14 @@ begin
           else if MDecl.IsOverride then
           begin
             Slot := RT.FindVTableSlot(MangledKey);
+            { FX2 (lsc/plan/sql-fix): a bare `override` (no `overload`
+              directive) of one member of an inherited overload group
+              keys by plain name, while the base slots are keyed
+              name$sig. Fall back to the signature key so cross-unit
+              overrides match the slot they override. }
+            if (Slot < 0) and (not MDecl.IsOverload) then
+              Slot := RT.FindVTableSlot(
+                MDecl.Name + '$' + MangleParamSig(MDecl));
             if Slot < 0 then
             begin
               ParentSym := FTable.Lookup('TObject');
@@ -12841,6 +12849,10 @@ begin
         if MDecl.IsVirtual or MDecl.IsOverride or MDecl.IsConstructor then
         begin
           MDecl.VTableSlot := RT.FindVTableSlot(MangledKey);
+          if (MDecl.VTableSlot < 0) and MDecl.IsOverride and
+            (not MDecl.IsOverload) then
+            MDecl.VTableSlot := RT.FindVTableSlot(
+              MDecl.Name + '$' + MangleParamSig(MDecl));
           if MDecl.IsOverride and (MDecl.VTableSlot < 0) then
             SemanticError(
               Format('Method ''%s'' marked override but no matching virtual base method found',
