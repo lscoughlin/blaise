@@ -7,7 +7,11 @@
 }
 
 { TUnitInterface — self-contained, post-semantic description of a unit's
-  interface section.
+  interface section, plus the implementation-section free routines, vars
+  and consts a generic body instantiated in another unit may name
+  (ImplRoutines / ImplVars / ImplConsts — the warm-cache parity
+  carriage; membership in these lists IS the impl marker, so the
+  interface Define paths and HasSymbol never see them).
 
   Purpose: separate compilation.  After AnalyseUnitForExport returns a
   TUnitInterface for unit U, downstream compilation (semantic + codegen
@@ -32,10 +36,10 @@
     * Immutable after AnalyseUnitForExport returns.  Threading later
       assumes reader-side concurrency over a frozen interface.
 
-  Not in scope yet (Phase 5+):
-    * SourceHash / CompilerVersion are reserved fields, populated as
-      empty strings for now.  Used for .bpu staleness + schema checks
-      once binary serialisation lands. }
+  Staleness keying (populated, not reserved): SourceFile / SourceHash /
+  CompilerId / SourceModTime travel in META (see uUnitInterfaceIO and
+  docs/bif-format.adoc); uUnitLoader.ValidateIface decides source-hash
+  vs CompilerId match. }
 
 unit uUnitInterface;
 
@@ -136,6 +140,7 @@ type
     TypeRef:     TQualTypeRef;
     IsThreadVar: Boolean;
     IsTypedConst: Boolean;  { a record constant: read-only storage }
+    IsNativeTLS: Boolean;   { a [NativeTLS] threadvar }
   end;
 
   { Type entry.  Def carries the structural shape (TRecordTypeDef,
@@ -299,6 +304,16 @@ type
     Vars:            TObjectList; { owned TVarEntry, no-bif }
     Routines:        TObjectList; { owned TRoutineSig free routines, no-bif }
 
+    { Implementation-section declarations needed by generic bodies
+      instantiated in other units (B1 warm-cache parity with the
+      F1/F1b/F1c source path).  Membership in these lists IS the impl
+      marker — the entry shapes carry none — so the interface Define
+      paths (which walk only Types/Consts/Vars/Routines) never see
+      them, and HasSymbol (public visibility) ignores them too. }
+    ImplRoutines:    TObjectList; { owned TRoutineSig impl-only free routines, no-bif }
+    ImplVars:        TObjectList; { owned TVarEntry impl-section vars, no-bif }
+    ImplConsts:      TObjectList; { owned TConstEntry impl-section consts, no-bif }
+
     InlineBodies:    TObjectList; { owned TInlineBody, no-bif }
     GenericBodies:   TObjectList; { owned TGenericBody, no-bif }
 
@@ -318,6 +333,9 @@ type
     procedure AddConst(AEntry: TConstEntry);
     procedure AddVar(AEntry: TVarEntry);
     procedure AddRoutine(ASig: TRoutineSig);
+    procedure AddImplRoutine(ASig: TRoutineSig);
+    procedure AddImplVar(AEntry: TVarEntry);
+    procedure AddImplConst(AEntry: TConstEntry);
     procedure AddInlineBody(ABody: TInlineBody);
     procedure AddGenericBody(ABody: TGenericBody);
 
@@ -506,6 +524,9 @@ begin
   Consts        := TObjectList.Create(True);
   Vars          := TObjectList.Create(True);
   Routines      := TObjectList.Create(True);
+  ImplRoutines  := TObjectList.Create(True);
+  ImplVars      := TObjectList.Create(True);
+  ImplConsts    := TObjectList.Create(True);
   InlineBodies  := TObjectList.Create(True);
   GenericBodies := TObjectList.Create(True);
 
@@ -526,6 +547,9 @@ begin
 
   GenericBodies.Free();
   InlineBodies.Free();
+  ImplConsts.Free();
+  ImplVars.Free();
+  ImplRoutines.Free();
   Routines.Free();
   Vars.Free();
   Consts.Free();
@@ -561,6 +585,24 @@ procedure TUnitInterface.AddRoutine(ASig: TRoutineSig);
 begin
   Routines.Add(ASig);
   FRoutineIndex.AddObject(ASig.Name, ASig);
+end;
+
+{ Impl entries are deliberately NOT indexed: the importer walks the
+  lists once into the analyser's per-unit FProcIndex / FImplVarIndex /
+  FImplConstIndex, and no interface-scope lookup may see them. }
+procedure TUnitInterface.AddImplRoutine(ASig: TRoutineSig);
+begin
+  ImplRoutines.Add(ASig);
+end;
+
+procedure TUnitInterface.AddImplVar(AEntry: TVarEntry);
+begin
+  ImplVars.Add(AEntry);
+end;
+
+procedure TUnitInterface.AddImplConst(AEntry: TConstEntry);
+begin
+  ImplConsts.Add(AEntry);
 end;
 
 procedure TUnitInterface.AddInlineBody(ABody: TInlineBody);

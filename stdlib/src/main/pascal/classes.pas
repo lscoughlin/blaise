@@ -36,7 +36,7 @@ unit Classes;
 interface
 
 uses
-  runtime.arc, runtime.thread, StrUtils;
+  runtime.arc, runtime.thread, StrUtils, async.thread, async.wait;
 
 const
   { TEvent.WaitFor without a time limit }
@@ -123,7 +123,11 @@ type
   { TThread                                                              }
   { ------------------------------------------------------------------ }
 
-  { Lightweight wrapper around a POSIX thread.
+  { Lightweight wrapper around a POSIX thread, and an IThread (async.thread):
+    the handle of a dedicated context, the OS thread of its own that this
+    class starts and that runs Execute from start to finish.  Inside Execute,
+    CurrentThread() returns this very object as an IThread.  Terminate sets
+    the flag; with CancelOnTerminate (default False) it also cancels a wait.
     Lifetime is managed by ARC, and a running thread does NOT keep its own
     instance alive: when the last reference is released, Destroy sets
     Terminated and joins the OS thread before the memory is reclaimed.  A
@@ -160,21 +164,17 @@ type
 
   TThreadProc = procedure(Arg: Pointer);
 
-  TThread = class
+  TThread = class(TThreadHandle)
   private
-    FHandle:          Int64;
-    FFinished:        Boolean;
-    FTerminated:      Boolean;
-    FFreeOnTerminate: Boolean;
     { Create(False): AfterConstruction starts the thread }
     FStartWhenConstructed: Boolean;
-    { The OS thread's start routine (see Start). }
-    procedure Run;
-    procedure SetFreeOnTerminate(AValue: Boolean);
   protected
     { Override this method with the thread's workload. Check Terminated
       periodically in long-running loops to support cooperative shutdown. }
     procedure Execute; virtual;
+    { What the thread's own OS thread runs: records the thread for Destroy and
+      WaitFor, then calls Execute. }
+    procedure ThrdRunWorkload; override;
   public
     { Pass False to start the thread once the instance is constructed, or
       True to defer execution until Start is called.  With False the thread
@@ -190,24 +190,33 @@ type
       frees the object.  Called automatically by ARC when the last
       reference is released. }
     destructor Destroy; override;
-    { Spawns the OS thread. Called automatically after Create(False).
-      Has no effect if the thread is already running. }
-    procedure Start;
-    { Sets the Terminated flag. Does not forcibly stop the thread —
-      Execute must poll Terminated and exit cooperatively. }
-    procedure Terminate;
-    { Blocks until the thread has finished. Called automatically by
-      Destroy; call it explicitly when you need the result before
-      releasing the reference.  Raises when called from the thread
-      itself, which would wait for ever. }
-    procedure WaitFor;
-    property Finished:        Boolean read FFinished;
-    property Terminated:      Boolean read FTerminated;
+    { Start (spawns the OS thread; called automatically after Create(False);
+      no effect once started), Terminate (sets the Terminated flag; unless
+      CancelOnTerminate is True it does not interrupt a wait, so Execute must poll
+      Terminated and exit cooperatively), WaitFor (blocks until the thread
+      has finished and its OS thread is joined; called by Destroy; raises
+      when called from the thread itself, which would wait for ever) and the
+      Finished and Terminated properties are inherited from the IThread
+      handle this class is. }
+    property Finished:        Boolean read GetFinished;
+    property Terminated:      Boolean read GetTerminated;
     { When True, the running thread holds a reference to its own instance
       until Execute returns.  Read when the thread starts -- for
       Create(False), after construction, so a subclass constructor may set
       it after inherited Create(False); setting it once started raises. }
-    property FreeOnTerminate: Boolean read FFreeOnTerminate write SetFreeOnTerminate;
+    property FreeOnTerminate: Boolean read GetFreeOnTerminate write SetFreeOnTerminate;
+    { CancelOnTerminate: when False (the default) Terminate only sets the flag,
+      and a wait inside the thread is not interrupted.  When True, Terminate
+      also requests cancellation of the thread's OS thread: the wait the
+      thread is in, or its next wait, raises EFiberCancelled once, as for a
+      fibre; later waits (during unwinding) block normally, and Terminated
+      stays True.  An unhandled EFiberCancelled ends the thread, and Finished
+      becomes True.  Waits that observe it: WaitFor on a handle, TEvent.WaitFor
+      (polled every 2 ms while the switch is on) and the wait queue.  The
+      property may be set before Start only, and setting it after start raises
+      EThreadError (as FreeOnTerminate does).  The mode is fixed when the
+      thread starts; Terminate reads it at the time it is called. }
+    property CancelOnTerminate: Boolean read GetCancelOnTerminate write SetCancelOnTerminate;
   end;
 
   { ------------------------------------------------------------------ }
@@ -1339,12 +1348,21 @@ var
   Seen: Int32;
   Deadline, Left: Int64;
   Ts: TEventTimeSpec;
+  Watched: Boolean;
+  Checked: Boolean;
 begin
+  Checked := False;
   Deadline := 0;
   if ATimeout <> INFINITE then
     Deadline := EventNowNs() + Int64(ATimeout) * Int64(1000000);
+  { a calling thread whose token was made for a TThread with CancelOnTerminate
+    is a cancellation point: its park is sliced so that a request is seen
+    within the slice.  Every other thread keeps the unchanged park. }
+  Watched := OsCancelWatched();
   while True do
   begin
+    if Watched then
+      OsCancelPoint();
     Self.FLock.Enter();
     if Self.FSignalled then
     begin
@@ -1364,8 +1382,16 @@ begin
       if Left <= 0 then
         Exit(wrTimeout)
     end;
+    if Watched and (Left > Int64(2000000)) then
+      Left := Int64(2000000);
     Ts.Sec := Left div Int64(1000000000);
     Ts.NSec := Left mod Int64(1000000000);
+    if not Checked then
+    begin
+      { card B4: the first park is a blocking OS-thread wait }
+      CheckBlockingWait();
+      Checked := True;
+    end;
     _ParkWait(@Self.FGeneration, Seen, @Ts)
   end
 end;
@@ -1373,9 +1399,6 @@ end;
 { ================================================================== }
 { TThread                                                              }
 { ================================================================== }
-
-type
-  TThreadRunMethod = procedure of object;
 
 threadvar
   { The TThread whose Execute this OS thread runs (nil on a thread no
@@ -1422,11 +1445,9 @@ end;
 
 constructor TThread.Create(ACreateSuspended: Boolean);
 begin
-  Self.FHandle := 0;
-  Self.FFinished := False;
-  Self.FTerminated := False;
-  Self.FFreeOnTerminate := False;
-  Self.FStartWhenConstructed := not ACreateSuspended
+  inherited ThrdCreateHandle(tkFacade);
+  Self.FStartWhenConstructed := not ACreateSuspended;
+  JoinParkedThreads()
 end;
 
 procedure TThread.AfterConstruction;
@@ -1440,94 +1461,39 @@ begin
 end;
 
 destructor TThread.Destroy;
+var
+  H: Int64;
 begin
-  if Self.FHandle = 0 then
-    Exit;
-  { As Delphi's TThread: ask a still-running worker to stop before joining
-    it.  Without the Terminate, releasing the last reference to a thread
-    that loops until Terminated waited for it for ever. }
-  if not Self.FFinished then
-    Self.Terminate();
-  if CurrentThreadObj = Pointer(Self) then
+  if Self.ThrdStarted() then
   begin
-    { destroyed on its own thread (FreeOnTerminate, or a reference Execute
-      held when the owner let go): it cannot join itself }
-    ParkThread(Self.FHandle);
-    Self.FHandle := 0
-  end
-  else
-    { joined even when Finished, so the OS thread's resources are freed }
-    Self.WaitFor()
+    { As Delphi's TThread: ask a still-running worker to stop before joining
+      it.  Without the Terminate, releasing the last reference to a thread
+      that loops until Terminated waited for it for ever. }
+    if not Self.GetFinished() then
+      Self.Terminate();
+    if CurrentThreadObj = Pointer(Self) then
+    begin
+      { destroyed on its own thread (FreeOnTerminate, or a reference Execute
+        held when the owner let go): it cannot join itself }
+      H := Self.ThrdTakeOsThread();
+      if H <> 0 then
+        ParkThread(H)
+    end
+    else
+      { joined even when Finished, so the OS thread's resources are freed }
+      Self.WaitFor()
+  end;
+  inherited Destroy()
 end;
 
 procedure TThread.Execute;
 begin
 end;
 
-{ The OS thread's start routine.  A method takes Self where a start routine
-  takes its argument (the first argument register, on every target), so
-  pthread_create is handed Run's code and the instance as the argument.
-  Running as a method is what keeps the worker off the instance's reference
-  count: a call on Self takes no reference, where a call through a cast
-  pointer is held for its duration -- and a worker holding the instance for
-  the whole of Execute kept a released thread running
-  (BUG-20261113-thread-trampoline-pins-receiver).  Only FreeOnTerminate
-  gives the worker a reference, taken by Start and released here. }
-procedure TThread.Run;
+procedure TThread.ThrdRunWorkload;
 begin
   CurrentThreadObj := Pointer(Self);
-  try
-    Self.Execute()
-  finally
-    Self.FFinished := True;
-    { the last touch of the instance: this release may destroy it }
-    if Self.FFreeOnTerminate then
-      _ClassRelease(Pointer(Self))
-  end
-end;
-
-procedure TThread.Start;
-var
-  Entry: TThreadRunMethod;
-  H: Int64;
-begin
-  if Self.FHandle <> 0 then Exit;
-  JoinParkedThreads();
-  Entry := @Self.Run;
-  { the thread's own reference, taken here so the owner cannot drop the
-    last one before the thread is running }
-  if Self.FFreeOnTerminate then
-    _ClassAddRef(Pointer(Self));
-  H := 0;
-  if pthread_create(@H, nil, PPointer(@Entry)^, Pointer(Self)) <> 0 then
-  begin
-    if Self.FFreeOnTerminate then
-      _ClassRelease(Pointer(Self));
-    Exit
-  end;
-  Self.FHandle := H
-end;
-
-procedure TThread.SetFreeOnTerminate(AValue: Boolean);
-begin
-  if Self.FHandle <> 0 then
-    raise Exception.Create('TThread.FreeOnTerminate must be set before the thread starts');
-  Self.FFreeOnTerminate := AValue
-end;
-
-procedure TThread.Terminate;
-begin
-  Self.FTerminated := True
-end;
-
-procedure TThread.WaitFor;
-begin
-  if Self.FHandle = 0 then
-    Exit;
-  if CurrentThreadObj = Pointer(Self) then
-    raise Exception.Create('TThread.WaitFor called from the thread itself');
-  pthread_join(Self.FHandle, nil);
-  Self.FHandle := 0
+  Self.Execute()
 end;
 
 { ================================================================== }

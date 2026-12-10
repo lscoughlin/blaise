@@ -91,6 +91,24 @@ procedure _BlaiseFillByte(Dst: Pointer; N: Int64; Value: Int32);
 procedure _ThreadVarArm(Node: Pointer);
 procedure _ThreadVarsRelease;
 
+{ Fibre-local managed threadvars (docs/runtime-abi.adoc, "Managed slots and
+  their finalisers").  A node whose Registered word is emitted with bit 1
+  (TVN_FIBRE_LOCAL) set describes a threadvar that lives in the slot context,
+  not in native TLS.  Its finaliser addresses the ACTIVE context's slot, so:
+    - _ThreadVarArm also sets ManagedArmed on the active context (through the
+      hook runtime.context installs, which this unit cannot reference
+      directly: it is linked into every program, runtime.context is not);
+    - _ThreadVarsRelease skips it: it would otherwise run against whatever
+      context happens to be active;
+    - _ThreadVarsReleaseFibreLocal runs exactly these finalisers, and is what
+      runtime.context's _ContextFinalise calls with the context active.
+  A node without the bit is a native-TLS threadvar and behaves as before.
+  _ThreadVarsRelease also calls the detach hook last, which is how the main
+  thread's root context is torn down: the program's _main calls it once, on
+  the main thread, before unit finalisation. }
+procedure _ThreadVarsReleaseFibreLocal;
+procedure _ThreadVarSetHooks(AArm, ADetach: Pointer);
+
 { Phase-5 teardown / reclamation API (concurrent-allocator-design.adoc,
   §Teardown, §Reclamation protocol).  The _Mem* functions below are
   maintenance and diagnostic entry points — none of them is on the
@@ -199,6 +217,10 @@ const
   MAP_PRIVATE     = 2;
   MAP_FAILED_VAL  = -1;
 
+  { TThreadVarNode.Registered bits }
+  TVN_REGISTERED   = 1;   { the node is on GThreadVarNodes }
+  TVN_FIBRE_LOCAL  = 2;   { the variable lives in the slot context }
+
   PAGE_SIZE       = 4096;
   ARENA_SIZE      = 65536;
   LARGE_THRESHOLD = 2048;
@@ -262,9 +284,11 @@ type
   TThreadVarNode = record
     Next:       PThreadVarNode;
     Fini:       Pointer;
-    Registered: Int64;
+    Registered: Int64;   { bit 0: on the list (set at run time); bit 1:
+                           TVN_FIBRE_LOCAL, set by the emitter }
   end;
   TThreadVarFini = procedure;
+  TThreadVarHook = procedure;
 
   PLargeFreeNode = ^TLargeFreeNode;
   TLargeFreeNode = record
@@ -314,27 +338,30 @@ const
   FLAG_LARGE = 1;
   FLAG_SMALL = 0;
 
+{ Every threadvar here is [NativeTLS]: the allocator is per-OS-thread by design
+  (arenas, free lists, the thread-id anchor, the exit hook) and runs before and
+  during fibre-context creation, so it must never need a context. }
 threadvar
-  FreeLists: array[0..7] of PFreeNode;
-  ArenaHead: PArena;
-  LargeFreeHead: PLargeFreeNode;
-  LargeFreeCount: Int;
-  LargeFreeBytes: Int64;
+  [NativeTLS] FreeLists: array[0..7] of PFreeNode;
+  [NativeTLS] ArenaHead: PArena;
+  [NativeTLS] LargeFreeHead: PLargeFreeNode;
+  [NativeTLS] LargeFreeCount: Int;
+  [NativeTLS] LargeFreeBytes: Int64;
   { Cross-thread free path state.  TidAnchor exists only for its per-thread
     TLS address (see MyTid); FreeDrainCounter and DrainCursor implement the
     periodic rotating free-side drain. }
-  TidAnchor: Int64;
-  FreeDrainCounter: Int;
-  DrainCursor: PArena;
+  [NativeTLS] TidAnchor: Int64;
+  [NativeTLS] FreeDrainCounter: Int;
+  [NativeTLS] DrainCursor: PArena;
 {$IFDEF BLAISE_MEMPOISON}
   { poison+quarantine ring (diagnostic) — QRing[QIdx] is the next slot to fill;
     filling an occupied slot first evicts its (older) block to the real free
     path.  Sized QUARANTINE_N. }
-  QRing: array[0..255] of Pointer;
-  QIdx:  Int;
+  [NativeTLS] QRing: array[0..255] of Pointer;
+  [NativeTLS] QIdx:  Int;
 {$ENDIF}
   { True once this thread's exit hook is registered (_ThreadAtExit). }
-  ExitHookArmed: Boolean;
+  [NativeTLS] ExitHookArmed: Boolean;
 
 { Process-global reclamation state (phase 5).  Everything below is
   mutated only while GRegLock is held; GAbandonedCount is additionally
@@ -347,6 +374,8 @@ var
   GAbandonedCount: Int64;      { registered arenas with OwnerTid = 0 }
   GHooksReady: Int;        { main-thread atexit sweep registered once }
   GThreadVarNodes: PThreadVarNode;  { registered threadvar finalisers }
+  GCtxArmHook: Pointer;        { runtime.context: arm the active context }
+  GCtxDetachHook: Pointer;     { runtime.context: tear down this thread's root }
   GLargeMapped: Int64;         { large mappings mapped (atomic; diagnostic) }
 
 { Registry spinlock — CAS built on the allocator's own atomic leaves,
@@ -644,16 +673,63 @@ procedure _ThreadVarsRelease;
 var
   N: PThreadVarNode;
   F: TThreadVarFini;
+  H: TThreadVarHook;
 begin
   RegLockAcquire();
   N := GThreadVarNodes;
   RegLockRelease();
   while N <> nil do
   begin
-    F := TThreadVarFini(N^.Fini);
-    F();
+    if (N^.Registered and TVN_FIBRE_LOCAL) = 0 then
+    begin
+      F := TThreadVarFini(N^.Fini);
+      F();
+    end;
     N := N^.Next;
   end;
+  { The calling thread's root context, if it has one (a no-op otherwise). }
+  if GCtxDetachHook <> nil then
+  begin
+    H := TThreadVarHook(GCtxDetachHook);
+    H();
+  end;
+end;
+
+{ Run the finaliser of every registered FIBRE-LOCAL node on the calling
+  thread, i.e. against the active context's slots.  Each releases its slot and
+  nils it.  A finaliser may arm another node (a destructor touching a variable
+  not seen before): that node is pushed at the head, which this walk has
+  already passed, so the walk is repeated until a pass finds the list head
+  unchanged. }
+procedure _ThreadVarsReleaseFibreLocal;
+var
+  N, Head: PThreadVarNode;
+  F: TThreadVarFini;
+begin
+  repeat
+    RegLockAcquire();
+    Head := GThreadVarNodes;
+    RegLockRelease();
+    N := Head;
+    while N <> nil do
+    begin
+      if (N^.Registered and TVN_FIBRE_LOCAL) <> 0 then
+      begin
+        F := TThreadVarFini(N^.Fini);
+        F();
+      end;
+      N := N^.Next;
+    end;
+    RegLockAcquire();
+    N := GThreadVarNodes;
+    RegLockRelease();
+  until N = Head;
+end;
+
+procedure _ThreadVarSetHooks(AArm, ADetach: Pointer);
+begin
+  GCtxArmHook := AArm;
+  GCtxDetachHook := ADetach;
 end;
 
 { The per-thread exit hook (_ThreadAtExit) and the main thread's atexit
@@ -697,18 +773,24 @@ end;
 procedure _ThreadVarArm(Node: Pointer);
 var
   N: PThreadVarNode;
+  H: TThreadVarHook;
 begin
   N := PThreadVarNode(Node);
-  if N^.Registered = 0 then
+  if (N^.Registered and TVN_REGISTERED) = 0 then
   begin
     RegLockAcquire();
-    if N^.Registered = 0 then
+    if (N^.Registered and TVN_REGISTERED) = 0 then
     begin
       N^.Next := GThreadVarNodes;
       GThreadVarNodes := N;
-      N^.Registered := 1;
+      N^.Registered := N^.Registered or TVN_REGISTERED;
     end;
     RegLockRelease();
+  end;
+  if ((N^.Registered and TVN_FIBRE_LOCAL) <> 0) and (GCtxArmHook <> nil) then
+  begin
+    H := TThreadVarHook(GCtxArmHook);
+    H();
   end;
   EnsureExitHooks();
 end;

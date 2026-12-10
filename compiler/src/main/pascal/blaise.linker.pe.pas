@@ -449,7 +449,7 @@ function TPeLinker.IsSynthName(const AName: string): Boolean;
 begin
   Result := (AName = '__start_blaise_unwind') or
     (AName = '__stop_blaise_unwind') or (AName = '__ImageBase') or
-    (AName = '_tls_index');
+    (AName = '_tls_index') or (AName = '__tls_template_start');
 end;
 
 { Every strong undefined reference that no object defines must be an
@@ -780,6 +780,11 @@ begin
     Result := FStreamRva[stUnwind] + FStreamSize[stUnwind]
   else if AName = '_tls_index' then
     Result := FDataRva + FTlsIndexOff
+  else if AName = '__tls_template_start' then
+    { the first byte of the TLS template: the origin V@tpoff is measured
+      from (S - FTlsRva).  Referenced by the OPDF table locator, where it is
+      relocated exactly like the variables' own addresses. }
+    Result := FTlsRva
   else
     Result := 0;   { __ImageBase }
 end;
@@ -839,6 +844,13 @@ begin
   end;
   if IsSynthName(Sym.Name) then
   begin
+    if (Sym.Name = '__tls_template_start') and not FHasTls then
+    begin
+      { no threadvar: the locator carries 0, not the image base }
+      AAbsolute := True;
+      Result := 0;
+      Exit;
+    end;
     Result := SynthRva(Sym.Name);
     Exit;
   end;

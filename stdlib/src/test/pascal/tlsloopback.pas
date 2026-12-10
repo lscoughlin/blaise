@@ -22,18 +22,23 @@
 
   On any failure it prints FAIL:<reason> and exits non-zero.
 
+  The loopback port is an OS-chosen ephemeral port picked at start-up (PickPort,
+  with a bind retry); it is never printed, so the transcript does not depend on it.
+
   MUST be built with `--backend native --linker external` (Net.Tls.Provider
   binds libssl/libcrypto).  Cert/key paths are the two command-line arguments. }
 
 program TlsLoopback;
 
 uses
-  SysUtils, async.fibers, Net.Tcp, Net.Tls.Provider;
+  SysUtils, async.fibers, Net.Tcp, Net.Tls.Provider, Net.Sockets;
 
 var
   GProvider: TOpenSSLProvider;
   GServer: TTcpServer;
   GPort: UInt16;
+  Tries: Int;
+  Started: Boolean;
   GCertPath: string;
   GKeyPath: string;
   GServerPlain: string;
@@ -76,6 +81,19 @@ end;
 
 var
   GHandler: IConnHandler;
+
+{ An ephemeral loopback TCP port, free again by the time it is returned.  The
+  same helper as Test.Ports.PickPort: that unit lives in the test tree, which
+  this standalone program is not built against, so it is repeated here. }
+function PickPort: UInt16;
+var
+  Fd: Int;
+  P: UInt16;
+begin
+  Fd := TcpListenEphemeral(INADDR_LOOPBACK, 4, P);
+  CloseSocket(Fd);
+  Result := P;
+end;
 
 procedure ServerFiber(AArg: Pointer);
 begin
@@ -128,15 +146,20 @@ begin
   end;
   GCertPath := ParamStr(1);
   GKeyPath := ParamStr(2);
-  GPort := 29511;
   GServerPlain := '';
   GClientPlain := '';
   GServerHsOk := False;
   GClientHsOk := False;
 
   GProvider := TOpenSSLProvider.Create();
-  GServer := TTcpServer.Create(GPort);
-  if not GServer.Start() then
+  Tries := 0;
+  repeat
+    GPort := PickPort();
+    GServer := TTcpServer.Create(GPort);
+    Started := GServer.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  if not Started then
   begin
     WriteLn('FAIL:server-start');
     Halt(1);

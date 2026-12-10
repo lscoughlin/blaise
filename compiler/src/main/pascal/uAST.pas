@@ -978,6 +978,10 @@ type
                                   registry.  See TFieldInfo.IsUnretained. }
     IsGlobal:     Boolean;      { set by uSemantic when this is a program-level global variable }
     IsThreadVar:  Boolean;      { set by parser when declared in a threadvar section }
+    IsNativeTLS:  Boolean;      { set by uSemantic when [NativeTLS] is resolved;
+                                  only valid with IsThreadVar.  Marks a
+                                  threadvar that must stay per-OS-thread.
+                                  No code generation reads it yet. }
     { set by the parser for a record constant, const C: TRec = (F: v; ...),
       which is lowered to this read-only, initialised variable: it has the
       storage of a variable and the write rules of a constant }
@@ -3165,6 +3169,7 @@ begin
   for I := 0 to ASrc.Attributes.Count - 1 do
     Result.Attributes.Add(ASrc.Attributes.Strings[I]);
   Result.IsTypedConst := ASrc.IsTypedConst;
+  Result.IsNativeTLS  := ASrc.IsNativeTLS;
   if ASrc.InitConst <> nil then
     Result.InitConst := CloneConstDecl(ASrc.InitConst);
 end;

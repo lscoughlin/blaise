@@ -169,6 +169,20 @@ type
       its impl-only dependency must still be semantically imported — as a
       link-only dep its symbols are absent and the body fails to resolve. }
     procedure TestGenericBodyImplOnlyDep_RoundTrip_WithoutSource;
+    { B2 warm-cache: the r1/m1 shape — a generic method and a generic free
+      function whose bodies call the defining unit's IMPLEMENTATION-section
+      routine (IMPLROUT); cold and warm outputs are byte-identical. }
+    procedure TestGenericImplRoutine_RoundTrip_WithoutSource;
+    { B2 warm-cache: the F1b Counter shape — an impl-section var written and
+      read across calls from generic bodies (IMPLVAR); cold == warm. }
+    procedure TestGenericImplVar_RoundTrip_WithoutSource;
+    { B2 warm-cache: the F1c shape — untyped + typed impl-section consts read
+      from generic bodies (IMPLCONST); cold == warm. }
+    procedure TestGenericImplConst_RoundTrip_WithoutSource;
+    { B2 warm-cache: bare + unit-qualified foreign access to an impl
+      routine/var/const stays rejected on the warm path (encapsulation holds
+      from cache). }
+    procedure TestGenericImplForeignAccess_RejectedWarm;
     procedure TestUninstantiatedGenericFunc_InUnit_Compiles;
     procedure TestDuplicateExternalAcrossUnits_Compiles;
     procedure TestNativeIncremental_MultiUnitClass_Compiles;
@@ -421,6 +435,22 @@ type
       instances bare, and on arm64 spelled a dotted unit's vtable prefix
       with an underscore where the backend keeps the dot. }
     procedure TestDebugOpdf_StdlibGenericsAndDottedUnit_Links;
+    { Regression (found by the pdr integration programs): a program class and
+      a unit class of the same name (a program's TWorker beside
+      async.fibers.TWorker) made the OPDF emitter name the unit class's vtable
+      after the program, '_vtable_<Program>_TWorker', which no object defines:
+      the ELF link failed outright and the Mach-O link left the address 0.  A
+      unit's section took its type by name, so the program's class won; it now
+      takes the descriptor of the unit's own declaration, and names a class's
+      owner from that descriptor, as the backends do. }
+    procedure TestDebugOpdf_ProgramClassSharingAUnitClassName_Links;
+    { Regression: a whole-program (--no-incremental) build of a program that
+      uses Classes/TThread compiles runtime.context (reached through
+      async.thread) into the program object while the driver also links its
+      precompiled RTL object.  Its <Unit>_init was a strong definition, so the
+      Mach-O link failed with 'duplicate symbol _runtime.context_init'.  An RTL
+      unit's _init is now weak, like its _fini and routines. }
+    procedure TestWholeProgram_ClassesThread_LinksAndRuns;
     { Regression (F1-followup cross-unit static members): a class with `static`
       members — a static var, a static method, and a static const — declared in
       one unit and used through the COMPILED .bif boundary from another unit.
@@ -6517,6 +6547,105 @@ begin
   AssertEquals('use_opdftop stdout', '18 44100' + #10, Captured)
 end;
 
+procedure TSepCompileTests.TestDebugOpdf_ProgramClassSharingAUnitClassName_Links;
+const
+  UnitSrc =
+    '''
+    unit Opdf.Pool;
+    interface
+    type
+      TWorker = class
+      public
+        function Id: Int32; virtual;
+      end;
+    function PoolWorkerId: Int32;
+    implementation
+    function TWorker.Id: Int32;
+    begin
+      Result := 1;
+    end;
+    function PoolWorkerId: Int32;
+    var
+      W: TWorker;
+    begin
+      W := TWorker.Create();
+      Result := W.Id();
+      W.Free();
+    end;
+    end.
+    ''';
+  ProgSrc =
+    '''
+    program UseOpdfPool;
+    uses SysUtils, Opdf.Pool;
+    type
+      TWorker = class
+      public
+        function Id: Int32; virtual;
+      end;
+    function TWorker.Id: Int32;
+    begin
+      Result := 2;
+    end;
+    var
+      W: TWorker;
+    begin
+      W := TWorker.Create();
+      WriteLn(IntToStr(PoolWorkerId()) + ' ' + IntToStr(W.Id()));
+      W.Free();
+    end.
+    ''';
+var
+  Dir, ProgPas, ProgBin, Mode: string;
+  Captured: string;
+  Rc, Pass: Int;
+begin
+  if not ToolchainAvailable() then
+  begin
+    Fail('toolchain missing — compiler or RTL not found');
+    Exit
+  end;
+  if not FileExists(BlaisePath()) then
+  begin
+    Fail('blaise binary missing at ' + BlaisePath());
+    Exit
+  end;
+
+  for Pass := 0 to 1 do
+  begin
+    if Pass = 0 then
+      Mode := 'incremental'
+    else
+      Mode := 'whole-program';
+    Dir := FScratch + '/opdf_samename_' + IntToStr(Pass);
+    ForceDirectories(Dir);
+    ProgPas := Dir + '/use_opdfpool.pas';
+    ProgBin := Dir + '/use_opdfpool';
+    WriteFile(Dir + '/opdf.pool.pas', UnitSrc);
+    WriteFile(ProgPas, ProgSrc);
+
+    if Pass = 0 then
+      Rc := RunBlaise(['--source', ProgPas, '--output', ProgBin,
+                       '--debug-opdf',
+                       '--unit-path', Dir,
+                       '--unit-path', ProjectRoot() + 'stdlib/src/main/pascal'],
+                      Captured)
+    else
+      Rc := RunBlaise(['--source', ProgPas, '--output', ProgBin,
+                       '--debug-opdf', '--no-incremental',
+                       '--unit-path', Dir,
+                       '--unit-path', ProjectRoot() + 'stdlib/src/main/pascal'],
+                      Captured);
+    AssertEquals(Mode + ' --debug-opdf exit code (out: ' + Captured + ')',
+      0, Rc);
+    AssertTrue(Mode + ' OPDF references only defined symbols (out: ' +
+      Captured + ')', Pos('undefined symbol', Captured) < 0);
+    Rc := RunBinary(ProgBin, Captured);
+    AssertEquals(Mode + ' use_opdfpool exit code', 0, Rc);
+    AssertEquals(Mode + ' use_opdfpool stdout', '1 2' + #10, Captured);
+  end;
+end;
+
 procedure TSepCompileTests.TestDebugOpdf_StdlibGenericsAndDottedUnit_Links;
 const
   UnitSrc =
@@ -6635,6 +6764,55 @@ begin
     AssertEquals(Mode + ' use_opdfshapes exit code', 0, Rc);
     AssertEquals(Mode + ' use_opdfshapes stdout', '2 x 5 9' + #10, Captured);
   end;
+end;
+
+procedure TSepCompileTests.TestWholeProgram_ClassesThread_LinksAndRuns;
+const
+  ProgSrc =
+    '''
+    program WholeThread;
+    uses Classes;
+    type
+      TWorker = class(TThread)
+      protected
+        procedure Execute(); override;
+      end;
+    procedure TWorker.Execute();
+    begin
+      WriteLn('worker ran');
+    end;
+    var
+      W: TWorker;
+    begin
+      W := TWorker.Create(False);
+      W.WaitFor();
+      WriteLn('done');
+    end.
+    ''';
+var
+  Dir, ProgPas, ProgBin: string;
+  Captured: string;
+  Rc: Int;
+begin
+  if not ToolchainAvailable() then
+  begin
+    Fail('toolchain missing — compiler or RTL not found');
+    Exit
+  end;
+  Dir := FScratch + '/wholeprog_thread';
+  ForceDirectories(Dir);
+  ProgPas := Dir + '/wholethread.pas';
+  ProgBin := Dir + '/wholethread';
+  WriteFile(ProgPas, ProgSrc);
+  Rc := RunBlaise(['--source', ProgPas, '--output', ProgBin, '--no-incremental',
+                   '--unit-path', ProjectRoot() + 'stdlib/src/main/pascal'],
+                  Captured);
+  AssertEquals('whole-program build exit code (out: ' + Captured + ')', 0, Rc);
+  AssertTrue('no duplicate symbol (out: ' + Captured + ')',
+    Pos('duplicate symbol', Captured) < 0);
+  Rc := RunBinary(ProgBin, Captured);
+  AssertEquals('wholethread exit code', 0, Rc);
+  AssertEquals('wholethread stdout', 'worker ran' + #10 + 'done' + #10, Captured);
 end;
 
 { Shared source for the two cross-unit static-member tests below.  RegModU
@@ -8841,6 +9019,397 @@ begin
   WriteFile(LibDir + '/ocshape.pas', ShapeV2);
   Build('build2');
   AssertEquals('build2 stdout', '32 3 3' + #10, Captured);
+end;
+
+{ B2 warm-cache: the r1/m1 shape — a generic class method and a generic free
+  function whose bodies call the defining unit's IMPLEMENTATION-section free
+  routine.  Cold (unit source present) and warm (source hidden, only the .o
+  with its embedded iface remains) must compile, run, and print
+  byte-identical output: the cached iface's IMPLROUT section carries Helper. }
+procedure TSepCompileTests.TestGenericImplRoutine_RoundTrip_WithoutSource;
+const
+  DepSrc =
+    '''
+    unit ImplRoutDep;
+    interface
+    type TBox<T> = class
+      procedure Run(X: T);
+      function RunV(X, Y: Int): Int;
+    end;
+    function BoxId<T>(X: T): T;
+    implementation
+    procedure Helper(X: Int);
+    begin WriteLn('h:', X); end;
+    procedure TBox<T>.Run(X: T);
+    begin Helper(1); end;
+    function TBox<T>.RunV(X, Y: Int): Int;
+    begin Helper(2); Result := X - Y; end;
+    function BoxId<T>(X: T): T;
+    begin Helper(4); Result := X; end;
+    end.
+    ''';
+  ProgSrc =
+    '''
+    program UseImplRoutDep;
+    uses ImplRoutDep;
+    var B: TBox<Int>;
+    begin
+      B := TBox<Int>.Create();
+      B.Run(0);
+      WriteLn(B.RunV(9, 4));
+      WriteLn(BoxId<Int>(42));
+      B.Free()
+    end.
+    ''';
+  Expected = 'h:1' + #10 + 'h:2' + #10 + '5' + #10 + 'h:4' + #10 + '42' + #10;
+var
+  DepPas, DepObj, ProgPas, ColdBin, WarmBin: string;
+  Captured, ColdOut, WarmOut: string;
+  Rc: Int;
+begin
+  if not ToolchainAvailable() then
+  begin
+    Fail('toolchain missing — compiler or RTL not found');
+    Exit
+  end;
+  if not FileExists(BlaisePath()) then
+  begin
+    Fail('blaise binary missing at ' + BlaisePath());
+    Exit
+  end;
+
+  DepPas  := FScratch + '/implroutdep.pas';
+  DepObj  := FScratch + '/implroutdep.o';
+  ProgPas := FScratch + '/use_implroutdep.pas';
+  ColdBin := FScratch + '/use_implroutdep_cold';
+  WarmBin := FScratch + '/use_implroutdep_warm';
+
+  { Step 1: build the dep into an .o with embedded .blaise.iface. }
+  WriteFile(DepPas, DepSrc);
+  Rc := RunBlaise(['--source', DepPas, '--output', DepObj], Captured);
+  AssertEquals('blaise(ImplRoutDep) exit code (out: ' + Captured + ')',
+               0, Rc);
+  AssertTrue('implroutdep.o exists', FileExists(DepObj));
+
+  { Step 2 (cold): the unit source is present, so the generic bodies resolve
+    Helper from source. }
+  WriteFile(ProgPas, ProgSrc);
+  Rc := RunBlaise(['--source', ProgPas, '--output', ColdBin,
+                   '--unit-path', FScratch], Captured);
+  AssertEquals('cold compile exit code (out: ' + Captured + ')', 0, Rc);
+  Rc := RunBinary(ColdBin, ColdOut);
+  AssertEquals('cold exit code', 0, Rc);
+  AssertEquals('cold stdout', Expected, ColdOut);
+
+  { Step 3: hide the source so the cached iface is the ONLY way to see
+    Helper. }
+  DeleteFile(DepPas);
+  AssertFalse('implroutdep.pas hidden', FileExists(DepPas));
+
+  { Step 4 (warm): the consumer loads the dep from the cached .o, and the
+    generic bodies must still resolve Helper through IMPLROUT. }
+  Rc := RunBlaise(['--source', ProgPas, '--output', WarmBin,
+                   '--unit-path', FScratch], Captured);
+  AssertEquals('warm compile exit code (out: ' + Captured + ')', 0, Rc);
+  AssertTrue('use_implroutdep_warm exists', FileExists(WarmBin));
+
+  Rc := RunBinary(WarmBin, WarmOut);
+  AssertEquals('warm exit code', 0, Rc);
+  AssertEquals('warm stdout byte-identical to cold', ColdOut, WarmOut);
+  AssertEquals('warm stdout', Expected, WarmOut)
+end;
+
+{ B2 warm-cache: the F1b Counter shape — an IMPLEMENTATION-section var written
+  and read across calls from generic bodies (a method, another method, and a
+  generic free function).  Cold and warm must print byte-identical output:
+  the cached iface's IMPLVAR section carries Counter. }
+procedure TSepCompileTests.TestGenericImplVar_RoundTrip_WithoutSource;
+const
+  DepSrc =
+    '''
+    unit ImplVarDep;
+    interface
+    type TBox<T> = class
+      procedure Run(X: T);
+      function Sum: Int;
+    end;
+    function BoxBump<T>(B: TBox<T>): Int;
+    implementation
+    var Counter: Int = 10;
+    var Tag: string = 'v';
+    procedure TBox<T>.Run(X: T);
+    begin Counter := Counter + 1; WriteLn(Tag); end;
+    function TBox<T>.Sum: Int;
+    begin Result := Counter; end;
+    function BoxBump<T>(B: TBox<T>): Int;
+    begin Counter := Counter + 100; Result := B.Sum(); end;
+    end.
+    ''';
+  ProgSrc =
+    '''
+    program UseImplVarDep;
+    uses ImplVarDep;
+    var B: TBox<Int>;
+    begin
+      B := TBox<Int>.Create();
+      B.Run(0);
+      WriteLn(B.Sum());
+      WriteLn(BoxBump<Int>(B));
+      WriteLn(B.Sum());
+      B.Free()
+    end.
+    ''';
+  Expected = 'v' + #10 + '11' + #10 + '111' + #10 + '111' + #10;
+var
+  DepPas, DepObj, ProgPas, ColdBin, WarmBin: string;
+  Captured, ColdOut, WarmOut: string;
+  Rc: Int;
+begin
+  if not ToolchainAvailable() then
+  begin
+    Fail('toolchain missing — compiler or RTL not found');
+    Exit
+  end;
+  if not FileExists(BlaisePath()) then
+  begin
+    Fail('blaise binary missing at ' + BlaisePath());
+    Exit
+  end;
+
+  DepPas  := FScratch + '/implvardep.pas';
+  DepObj  := FScratch + '/implvardep.o';
+  ProgPas := FScratch + '/use_implvardep.pas';
+  ColdBin := FScratch + '/use_implvardep_cold';
+  WarmBin := FScratch + '/use_implvardep_warm';
+
+  WriteFile(DepPas, DepSrc);
+  Rc := RunBlaise(['--source', DepPas, '--output', DepObj], Captured);
+  AssertEquals('blaise(ImplVarDep) exit code (out: ' + Captured + ')',
+               0, Rc);
+  AssertTrue('implvardep.o exists', FileExists(DepObj));
+
+  WriteFile(ProgPas, ProgSrc);
+  Rc := RunBlaise(['--source', ProgPas, '--output', ColdBin,
+                   '--unit-path', FScratch], Captured);
+  AssertEquals('cold compile exit code (out: ' + Captured + ')', 0, Rc);
+  Rc := RunBinary(ColdBin, ColdOut);
+  AssertEquals('cold exit code', 0, Rc);
+  AssertEquals('cold stdout', Expected, ColdOut);
+
+  { Hide the source so the cached iface is the ONLY way to see Counter. }
+  DeleteFile(DepPas);
+  AssertFalse('implvardep.pas hidden', FileExists(DepPas));
+
+  Rc := RunBlaise(['--source', ProgPas, '--output', WarmBin,
+                   '--unit-path', FScratch], Captured);
+  AssertEquals('warm compile exit code (out: ' + Captured + ')', 0, Rc);
+  AssertTrue('use_implvardep_warm exists', FileExists(WarmBin));
+
+  Rc := RunBinary(WarmBin, WarmOut);
+  AssertEquals('warm exit code', 0, Rc);
+  AssertEquals('warm stdout byte-identical to cold', ColdOut, WarmOut);
+  AssertEquals('warm stdout', Expected, WarmOut)
+end;
+
+{ B2 warm-cache: the F1c shape — untyped + typed IMPLEMENTATION-section consts
+  read from generic bodies.  Cold and warm must print byte-identical output:
+  the cached iface's IMPLCONST section carries K and S. }
+procedure TSepCompileTests.TestGenericImplConst_RoundTrip_WithoutSource;
+const
+  DepSrc =
+    '''
+    unit ImplConstDep;
+    interface
+    type TBox<T> = class
+      procedure Run(X: T);
+      function Sum: Int;
+    end;
+    function BoxBump<T>(B: TBox<T>): Int;
+    implementation
+    const K = 42;
+    const S: string = 'c';
+    procedure TBox<T>.Run(X: T);
+    begin WriteLn(K + 1); WriteLn(S); end;
+    function TBox<T>.Sum: Int;
+    begin Result := K; end;
+    function BoxBump<T>(B: TBox<T>): Int;
+    begin Result := B.Sum() + K; end;
+    end.
+    ''';
+  ProgSrc =
+    '''
+    program UseImplConstDep;
+    uses ImplConstDep;
+    var B: TBox<Int>;
+    begin
+      B := TBox<Int>.Create();
+      B.Run(0);
+      WriteLn(B.Sum());
+      WriteLn(BoxBump<Int>(B));
+      B.Free()
+    end.
+    ''';
+  Expected = '43' + #10 + 'c' + #10 + '42' + #10 + '84' + #10;
+var
+  DepPas, DepObj, ProgPas, ColdBin, WarmBin: string;
+  Captured, ColdOut, WarmOut: string;
+  Rc: Int;
+begin
+  if not ToolchainAvailable() then
+  begin
+    Fail('toolchain missing — compiler or RTL not found');
+    Exit
+  end;
+  if not FileExists(BlaisePath()) then
+  begin
+    Fail('blaise binary missing at ' + BlaisePath());
+    Exit
+  end;
+
+  DepPas  := FScratch + '/implconstdep.pas';
+  DepObj  := FScratch + '/implconstdep.o';
+  ProgPas := FScratch + '/use_implconstdep.pas';
+  ColdBin := FScratch + '/use_implconstdep_cold';
+  WarmBin := FScratch + '/use_implconstdep_warm';
+
+  WriteFile(DepPas, DepSrc);
+  Rc := RunBlaise(['--source', DepPas, '--output', DepObj], Captured);
+  AssertEquals('blaise(ImplConstDep) exit code (out: ' + Captured + ')',
+               0, Rc);
+  AssertTrue('implconstdep.o exists', FileExists(DepObj));
+
+  WriteFile(ProgPas, ProgSrc);
+  Rc := RunBlaise(['--source', ProgPas, '--output', ColdBin,
+                   '--unit-path', FScratch], Captured);
+  AssertEquals('cold compile exit code (out: ' + Captured + ')', 0, Rc);
+  Rc := RunBinary(ColdBin, ColdOut);
+  AssertEquals('cold exit code', 0, Rc);
+  AssertEquals('cold stdout', Expected, ColdOut);
+
+  { Hide the source so the cached iface is the ONLY way to see K and S. }
+  DeleteFile(DepPas);
+  AssertFalse('implconstdep.pas hidden', FileExists(DepPas));
+
+  Rc := RunBlaise(['--source', ProgPas, '--output', WarmBin,
+                   '--unit-path', FScratch], Captured);
+  AssertEquals('warm compile exit code (out: ' + Captured + ')', 0, Rc);
+  AssertTrue('use_implconstdep_warm exists', FileExists(WarmBin));
+
+  Rc := RunBinary(WarmBin, WarmOut);
+  AssertEquals('warm exit code', 0, Rc);
+  AssertEquals('warm stdout byte-identical to cold', ColdOut, WarmOut);
+  AssertEquals('warm stdout', Expected, WarmOut)
+end;
+
+{ B2 warm-cache: bare + unit-qualified direct access to an impl-section
+  routine/var/const from another unit stays REJECTED on the warm path —
+  the IMPLROUT/IMPLVAR/IMPLCONST entries resolve only for generic views of
+  the defining unit, never for foreign code. }
+procedure TSepCompileTests.TestGenericImplForeignAccess_RejectedWarm;
+const
+  DepSrc =
+    '''
+    unit ImplForeDep;
+    interface
+    type TBox<T> = class
+      procedure Run(X: T);
+    end;
+    implementation
+    var VCounter: Int = 1;
+    const KFore = 7;
+    procedure VHelper(X: Int);
+    begin WriteLn(X); end;
+    procedure TBox<T>.Run(X: T);
+    begin VHelper(VCounter + KFore); end;
+    end.
+    ''';
+  PBareVar =
+    '''
+    program P;
+    uses ImplForeDep;
+    begin WriteLn(VCounter); end.
+    ''';
+  PQualifiedVar =
+    '''
+    program P;
+    uses ImplForeDep;
+    begin WriteLn(ImplForeDep.VCounter); end.
+    ''';
+  PBareRoutine =
+    '''
+    program P;
+    uses ImplForeDep;
+    begin VHelper(1); end.
+    ''';
+  PQualifiedRoutine =
+    '''
+    program P;
+    uses ImplForeDep;
+    begin ImplForeDep.VHelper(1); end.
+    ''';
+  PBareConst =
+    '''
+    program P;
+    uses ImplForeDep;
+    begin WriteLn(KFore); end.
+    ''';
+  PQualifiedConst =
+    '''
+    program P;
+    uses ImplForeDep;
+    begin WriteLn(ImplForeDep.KFore); end.
+    ''';
+var
+  DepPas, DepObj, ProgPas, ProgBin: string;
+  Captured: string;
+  Rc: Int;
+  procedure CheckRejected(const ATag, AProg, ASym: string);
+  var
+    LRc: Int;
+    LOut: string;
+  begin
+    WriteFile(ProgPas, AProg);
+    LRc := RunBlaise(['--source', ProgPas, '--output', ProgBin,
+                      '--unit-path', FScratch], LOut);
+    AssertTrue(ATag + ' must FAIL on the warm path, out: ' + LOut,
+               LRc <> 0);
+    AssertTrue(ATag + ' diagnostic names ' + ASym + ', out: ' + LOut,
+               Pos(ASym, LOut) >= 0)
+  end;
+begin
+  if not ToolchainAvailable() then
+  begin
+    Fail('toolchain missing — compiler or RTL not found');
+    Exit
+  end;
+  if not FileExists(BlaisePath()) then
+  begin
+    Fail('blaise binary missing at ' + BlaisePath());
+    Exit
+  end;
+
+  DepPas  := FScratch + '/implforedep.pas';
+  DepObj  := FScratch + '/implforedep.o';
+  ProgPas := FScratch + '/use_implforedep.pas';
+  ProgBin := FScratch + '/use_implforedep';
+
+  WriteFile(DepPas, DepSrc);
+  Rc := RunBlaise(['--source', DepPas, '--output', DepObj], Captured);
+  AssertEquals('blaise(ImplForeDep) exit code (out: ' + Captured + ')',
+               0, Rc);
+  AssertTrue('implforedep.o exists', FileExists(DepObj));
+
+  { Hide the source: every program below compiles against the cached iface
+    only. }
+  DeleteFile(DepPas);
+  AssertFalse('implforedep.pas hidden', FileExists(DepPas));
+
+  CheckRejected('bare impl var', PBareVar, 'VCounter');
+  CheckRejected('qualified impl var', PQualifiedVar, 'VCounter');
+  CheckRejected('bare impl routine', PBareRoutine, 'VHelper');
+  CheckRejected('qualified impl routine', PQualifiedRoutine, 'VHelper');
+  CheckRejected('bare impl const', PBareConst, 'KFore');
+  CheckRejected('qualified impl const', PQualifiedConst, 'KFore')
 end;
 
 initialization

@@ -1,0 +1,392 @@
+= Concurrency API
+:toc:
+:icons: font
+
+This document freezes the public API of the concurrency units: the exact Pascal declarations, the exception classes they raise and the unit that holds each one.  The declarations are in `stdlib/src/main/pascal/`.  The contract was written before the routines; where the implementation had to differ, the difference is listed under Deviations below, and this document states what the code does.
+
+The runtime side (the fibre table, the context and the layout `threadvar` depends on) is in link:runtime-abi.adoc[runtime-abi.adoc].
+
+== Status
+
+Every routine below is implemented in the unit named for it.  The Deviations section lists where a declaration differs from the first text of this document.
+
+== Units
+
+[cols="2,3",options="header"]
+|===
+|Unit |Holds
+
+|`async.errors`
+|Every exception class of this API except `EFiberCancelled`.
+
+|`async.thread`
+|`IThread`, `CurrentThread`, `DetachCurrentThread`, and the handle kinds behind them.
+
+|`async.wait`
+|`TWaitResult` and `IsSharedWorkerThread`.  The wait queue behind the other units is internal.
+
+|`async.mutex`
+|`TMutex`
+
+|`async.promise`
+|`IPromise<T>`, `TPromise<T>`, `TPromiseCancelHook`
+
+|`async.executors`
+|`IExecutor`, `ISubmission`, `Submit<T>`, `TThreadPool`, `TFiberPool`
+
+|`async.collections`
+|`IBlockingQueue<T>`, `TBlockingQueue<T>`, `TLockFreeBlockingQueue<T>`, `IConcurrentDictionary<K,V>`, `TConcurrentDictionary<K,V>`
+
+|`async.lfdict`
+|`TLockFreeDictionary<K,V>` (implements `IConcurrentDictionary<K,V>` with a lock-free data path)
+
+|`async.sync`
+|`TFiberMutex`, `TFiberEvent`, `TFiberWaitGroup`, `TChannel<T>`, `TTaskGroup`.  These are not part of the frozen declarations above; they are described in the concurrency guide.
+
+|`async.fibers`
+|`NonCancellable`, `EFiberCancelled`, `DefaultPool` and `TSchedPool`
+
+|`classes`
+|`TThread`, including `CancelOnTerminate`
+|===
+
+The unit names above are the names of the implemented units.  `async.errors` holds the exceptions so that the units do not depend on each other for them.
+
+== Exceptions
+
+Every class descends from `Exception` (unit `SysUtils`).  The "to be chosen" items of the design (exception class names, and the unit names above) are decided here.
+
+[cols="2,2,4",options="header"]
+|===
+|Class |Parent |Raised when
+
+|`EConcurrencyError`
+|`Exception`
+|Base of every class below; raised by nothing itself.
+
+|`ENotImplemented`
+|`EConcurrencyError`
+|No routine of this API raises it now.  The class was added with the declarations and is kept so that the exception hierarchy is unchanged.
+
+|`EFiberCancelled` (`async.fibers`, exists)
+|`Exception`
+|The cancellation exception for every handle kind.  It stays in `async.fibers` and is not renamed.  It is raised once by the wait that observes a cancellation; later waits during unwinding block normally.
+
+|`EThreadError`
+|`EConcurrencyError`
+|`WaitFor` on oneself; `SetFreeOnTerminate` after start; an `Unbind` with no matching `Bind`; `CancelOnTerminate` set after start.
+
+|`EMutexError`
+|`EConcurrencyError`
+|`Unlock` by a non-owner; `Lock` by the current owner.
+
+|`EBlockingWaitError`
+|`EConcurrencyError`
+|A blocking OS-thread wait on a shared-pool worker thread (debug builds; release builds count it instead).  `IsSharedWorkerThread` is the check.
+
+|`EPromiseError`
+|`EConcurrencyError`
+|Base of the two promise classes.  Not a subclass of `EFiberCancelled`: a promise that was cancelled is a result the waiter sees, not a cancellation of the waiter, so the waiter's own unwinding is not confused with it.
+
+|`EPromiseFailed`
+|`EPromiseError`
+|`Get` or `GetWithin` on a promise whose task raised.  `Message` holds the original exception's class name and message (the original object is not carried across threads).
+
+|`EPromiseCancelled`
+|`EPromiseError`
+|`Get` or `GetWithin` on a promise cancelled before it completed.
+
+|`EExecutorRejected`
+|`EConcurrencyError`
+|`Execute`, `Enqueue` or `Submit` on an executor that is shutting down, or that shuts down while they wait for room.  `TrySubmit` returns False instead.
+
+|`EQueueClosed`
+|`EConcurrencyError`
+|`Put` or `PutWithin` on a closed queue; `Take` on a queue that is closed and drained.
+|===
+
+== Deviations from the design notes
+
+* `Submit` is a free generic function, not an interface method.  The compiler rejects a generic method on an interface (`Interface 'IExecutor' has no method 'Submit<Int32>'`).  `IExecutor` carries the non-generic `Enqueue`, and `Submit<T>` is built on it.
+* The timed forms on generic types have their own names: `GetWithin`, `PutWithin`, `TakeWithin`.  The compiler picked the wrong overload for same-named methods of a generic interface that differ in return type (`Get: T` against `Get(Int32; out T): Boolean`).  `TMutex.Lock(ATimeoutMs)` is a non-generic overload and keeps the name `Lock`.
+* The mutex class is `TMutex`; the design notes call the concept `Mutex`.
+* `NonCancellable` (`async.fibers`) and `CancelOnTerminate` (`TThread`) were added after the declarations were frozen; they are described below.
+* `Execute`, `Enqueue` and `Submit` wait for room on a full bounded executor and raise only when it shuts down meanwhile.  The frozen text said they raise when the executor is full.  `TrySubmit` is the form that never waits.
+* The default pool is a `TSchedPool`, the scheduler object of `async.fibers`, not a `TFiberPool`: `async.executors` uses `async.fibers`, so the default pool cannot be a `TFiberPool`.  The legacy global pool API drives the default pool.
+
+== IThread
+
+Unit `async.thread`.  One handle for a fibre or an OS thread.
+
+[source,pascal]
+----
+type
+  IThread = interface
+    procedure Start;
+    procedure Terminate;
+    procedure WaitFor;
+    procedure Bind;
+    procedure Unbind;
+
+    function GetFinished: Boolean;
+    function GetTerminated: Boolean;
+    function GetFreeOnTerminate: Boolean;
+    procedure SetFreeOnTerminate(AValue: Boolean);
+
+    property Finished: Boolean read GetFinished;
+    property Terminated: Boolean read GetTerminated;
+    property FreeOnTerminate: Boolean
+      read GetFreeOnTerminate write SetFreeOnTerminate;
+  end;
+
+function CurrentThread(): IThread;
+procedure DetachCurrentThread();
+----
+
+* `Start` makes the workload eligible to run under its pool's policy.  On a running context it has no effect.
+* `Terminate` records the request (`Terminated` becomes True and stays True).  For every handle except a `TThread` that has not set `CancelOnTerminate`, it also wakes a parked wait, and the interrupted wait raises `EFiberCancelled` once, which unwinds the workload and runs its finalizers.  A `TThread` without `CancelOnTerminate` only sets the flag.  Cancellation is delivered once: later waits during unwinding block normally.  Blocking waits are cancellation points; tight loops poll `Terminated`.
+* `WaitFor` waits for the target to finish; the caller's own context decides how it waits, whatever pool the target is in.  Waiting on oneself raises `EThreadError`.
+* `Bind` ties the calling fibre to the OS thread now running it until the matching `Unbind`.  Bindings nest; only the outermost `Unbind` restores eligibility to migrate.  Each fibre binds and unbinds its own handle.  An unmatched `Unbind` raises `EThreadError`.  Dedicated fibres, facades and root contexts already have affinity: for them `Bind` and `Unbind` only count and enforce the pairing.  Calling either on a handle that is not the caller's own raises `EThreadError`.  For a fibre of a pool, a bound fibre resumes only on the worker thread it bound on, after a yield, a sleep, an I/O wait, a lock or event wait and a cancellation wake (`EFiberCancelled` is then raised on that thread).  Its wakeups go to that worker's pinned queue, which work stealing never sees.  If that worker is running another fibre when the bound fibre becomes ready, the bound fibre waits for it; `BoundDelayedCount` in `async.fibers` counts those occasions.  A fibre that never yields, and waits for the bound one, deadlocks: nothing compensates.  The fibre table shows the `Bound` flag and `BoundOsThread` for the outermost binding.
+* `FreeOnTerminate`, set before start, makes the running context hold a reference to itself until the workload finishes.  Setting it after start raises `EThreadError`.  A fibre that never finishes is never freed; `Terminate` is how to end it.
+* `CurrentThread()` returns the active fibre's handle, else attaches a root context to the OS thread.  The same handle comes back on every call until `DetachCurrentThread()`.
+* `DetachCurrentThread()` finalises this OS thread's root context now.  Otherwise the context is finalised at thread exit, by the runtime's thread-exit hook; on Windows a Fiber Local Storage callback does it for a thread Blaise did not start.  A later `CurrentThread()` attaches a fresh root context.
+
+=== The TThread facade
+
+`TThread` in `classes` is the facade kind of the `IThread` handle: it runs its `Execute` on an OS thread of its own.  It keeps its construction (`Create(ACreateSuspended)`, with `Create(False)` starting after the outermost constructor returns) and its protected, overridable `Execute`, and adds the property:
+
+[source,pascal]
+----
+property CancelOnTerminate: Boolean
+  read FCancelOnTerminate write SetCancelOnTerminate;   { default False }
+----
+
+With the default, `Terminate` only sets the flag.  With True, `Terminate` also wakes the thread's wait and the wait raises `EFiberCancelled` once, as for a fibre.  Setting it after start raises `EThreadError`.
+
+=== NonCancellable
+
+Declared in `async.fibers`:
+
+[source,pascal]
+----
+type
+  TNonCancellableProc = reference to procedure;
+
+procedure NonCancellable(AProc: TNonCancellableProc);
+----
+
+Waits inside `AProc` are uninterruptible.  A cancellation that arrives inside it stays pending and raises at the first wait after it ends; `Terminate` does not wake a fibre parked inside it; nested blocks behave as one.  I/O deadlines are unaffected: a timeout resumes the waiting fibre and does not cancel it.
+
+== TMutex
+
+Unit `async.mutex`.
+
+[source,pascal]
+----
+type
+  TMutex = class
+  public
+    constructor Create;
+    destructor Destroy; override;
+    procedure Lock; overload;
+    function Lock(ATimeoutMs: Int32): Boolean; overload;
+    function TryLock: Boolean;
+    procedure Unlock;
+  end;
+----
+
+Non-recursive.  `Lock(ATimeoutMs)` returns True when the mutex is held and False on timeout.  `TryLock` takes the mutex if it is free and never waits.  `Unlock` by a non-owner and `Lock` by the owner raise `EMutexError`.  Waiters of every kind (shared fibre, dedicated fibre, root context) are served FIFO from one ownership state.  `Lock` and `Lock(ATimeoutMs)` are cancellation points.  A waiter that times out or is cancelled leaves the queue atomically with respect to `Unlock`, so ownership is never handed to a departed waiter.
+
+== IPromise
+
+Unit `async.promise`.
+
+[source,pascal]
+----
+type
+  TPromiseCancelHook = reference to procedure;
+
+  IPromise<T> = interface
+    function Get: T;
+    function GetWithin(ATimeoutMs: Int32; out AValue: T): Boolean;
+    procedure Cancel;
+    function GetDone: Boolean;
+    function GetCancelled: Boolean;
+    property Done: Boolean read GetDone;
+    property Cancelled: Boolean read GetCancelled;
+  end;
+
+  TPromise<T> = class(IPromise<T>)
+  public
+    constructor Create;
+    destructor Destroy; override;
+    function Get: T;
+    function GetWithin(ATimeoutMs: Int32; out AValue: T): Boolean;
+    procedure Cancel;
+    function GetDone: Boolean;
+    function GetCancelled: Boolean;
+    procedure SetResult(const AValue: T);
+    procedure SetFailure(const AClassName: string; const AMessage: string);
+    procedure SetCancelHook(AHook: TPromiseCancelHook);
+    property Done: Boolean read GetDone;
+    property Cancelled: Boolean read GetCancelled;
+  end;
+----
+
+* `Get` waits through the caller-aware wait (it parks a fibre and blocks an OS-thread context).  It returns the value, or raises `EPromiseFailed` or `EPromiseCancelled`.
+* `GetWithin` returns True with the value, or False on timeout with `AValue` unchanged.  It raises as `Get` does for failure and cancellation.
+* A caller that obtains the value sees every write the producer made before completing.
+* `Cancel` is cooperative: it calls the hook once.  A `Cancel` made before the hook is installed is remembered and calls the hook when `SetCancelHook` installs it.
+* `Done` is True once a value, a failure or a cancellation is recorded; `Cancelled` is True once `Cancel` has been called.  Read both as properties (`P.Done`, `P.Cancelled`), including through `IPromise<T>`.
+* A promise cancelled before it completed stays cancelled: `Get` and `GetWithin` raise `EPromiseCancelled` even if the producer completes it afterwards.  The first completion wins; a later `SetResult` or `SetFailure` is ignored.
+* `TPromise<T>` is the producer side.  The executor creates one per submission, installs the hook, and calls exactly one of `SetResult` or `SetFailure` when the task ends.  Completion publishes the value before waking waiters.
+
+== IExecutor, TThreadPool, TFiberPool
+
+Unit `async.executors`.
+
+[source,pascal]
+----
+type
+  TTaskProc = reference to procedure;
+  TTaskFunc<T> = reference to function: T;
+
+  ISubmission = interface
+    procedure Cancel;
+  end;
+
+  IExecutor = interface
+    procedure Execute(AProc: TTaskProc);
+    function Enqueue(AProc: TTaskProc): ISubmission;
+    function TrySubmit(AProc: TTaskProc): Boolean;
+    procedure Shutdown;
+    function AwaitTermination(ATimeoutMs: Int32): Boolean;
+    function GetShutdown: Boolean;
+    property IsShutdown: Boolean read GetShutdown;
+  end;
+
+function Submit<T>(const AExecutor: IExecutor;
+  AFunc: TTaskFunc<T>): IPromise<T>;
+
+  TThreadPool = class(IExecutor)
+  public
+    constructor Create(AWorkers: Int32; AQueueBound: Int32);
+    destructor Destroy; override;
+    { the IExecutor methods }
+  end;
+
+  TFiberPool = class(IExecutor)
+  public
+    constructor Create(AThreads: TThreadPool; AQueueBound: Int32);
+    destructor Destroy; override;
+    { the IExecutor methods }
+  end;
+----
+
+* `Execute` queues `AProc`; `Enqueue` does the same and returns the submission's handle.  Both raise `EExecutorRejected` when the executor is shutting down.  On a full bounded executor they wait for room (a cancellation point) and raise only if the executor shuts down meanwhile.  `TrySubmit` queues `AProc` unless the executor is full or shutting down and returns whether it was accepted; it never blocks and never raises for those two reasons.
+* `Submit<T>(Executor, Func)` queues `Func` and returns its promise; it raises `EExecutorRejected` like `Execute`.  A failure of `Func` reaches only the returned promise; it does not cancel other submissions.  `Promise.Cancel` calls `ISubmission.Cancel`.
+* `ISubmission.Cancel` removes the submission from the queue if it has not started; otherwise it requests cooperative cancellation of the fibre running it, as `IThread.Terminate` does.
+* `Shutdown` stops admission and lets accepted work drain.  `AwaitTermination` waits for that drain: it returns True when drained and False when `ATimeoutMs` expires; a negative value waits without limit.
+* `TThreadPool` is 1:1: every submission runs in a dedicated context on one of the pool's OS threads, and a worker may be reused for the next submission, which starts with fresh `threadvar` values.  `AWorkers` is greater than zero.  `AQueueBound` is the number of accepted submissions that may wait for a worker; zero means unbounded.  A dedicated pool is where a blocking foreign call goes.  A child started on a saturated dedicated pool that then waits for it can deadlock.
+* `TFiberPool` is M:N: many live fibres share the OS threads of `AThreads`.  It owns `AThreads` exclusively from construction on; nobody else submits to it or shares it.  Its workers run on those threads until the fibre pool is shut down.  `AQueueBound` as above.  A parked fibre frees its worker; an unbound fibre may resume on another worker.
+* Each executor has its own queue, ownership and cancellation.  The legacy global pool API (`FiberPoolStart`, `FiberPoolRun`, `RunSchedulerMC`) is not part of this document.  It drives the default `TSchedPool` (see `docs/async-networking-design.adoc`).
+
+== IBlockingQueue and IConcurrentDictionary
+
+Unit `async.collections`.  Each keeps its state under a brief lock that is never held across a wait; a blocked queue operation waits through the caller-aware wait queue.  A consumer that takes an item sees the producer's writes made before it was enqueued.  A bound fibre waiting on either resumes on its bound OS thread.
+
+[source,pascal]
+----
+type
+  IBlockingQueue<T> = interface
+    procedure Put(const AItem: T);
+    function PutWithin(const AItem: T; ATimeoutMs: Int32): Boolean;
+    function TryPut(const AItem: T): Boolean;
+    function Take: T;
+    function TakeWithin(ATimeoutMs: Int32; out AItem: T): Boolean;
+    function TryTake(out AItem: T): Boolean;
+    procedure Close;
+    function GetClosed: Boolean;
+    function GetCount: Int32;
+    property Closed: Boolean read GetClosed;
+    property Count: Int32 read GetCount;
+  end;
+
+  TBlockingQueue<T> = class(IBlockingQueue<T>)
+  public
+    constructor Create(ACapacity: Int32);
+    destructor Destroy; override;
+    { the IBlockingQueue<T> methods }
+  end;
+
+  TLockFreeBlockingQueue<T> = class(IBlockingQueue<T>)
+  public
+    constructor Create(ACapacity: Int32);
+    destructor Destroy; override;
+    { the IBlockingQueue<T> methods }
+  end;
+
+  IConcurrentDictionary<K, V> = interface
+    function PutIfAbsent(const AKey: K; const AValue: V): Boolean;
+    function TryReplace(const AKey: K; const AExpected: V;
+      const ANewValue: V): Boolean;
+    function TryRemove(const AKey: K; const AExpected: V): Boolean;
+    function TryGet(const AKey: K; out AValue: V): Boolean;
+    function GetItem(const AKey: K): V;
+    procedure SetItem(const AKey: K; const AValue: V);
+    function Snapshot: TDictionary<K, V>;
+    function GetCount: Int32;
+    property Count: Int32 read GetCount;
+    property Items[const AKey: K]: V read GetItem write SetItem; default;
+  end;
+
+  TConcurrentDictionary<K, V> = class(IConcurrentDictionary<K, V>)
+  public
+    constructor Create(AValueComparer: IEqualityComparer<V>);
+    destructor Destroy; override;
+    { the IConcurrentDictionary<K,V> methods }
+  end;
+
+  { Unit async.lfdict: the same contract with a lock-free data path. }
+  TLockFreeDictionary<K, V> = class(IConcurrentDictionary<K, V>)
+  public
+    constructor Create(AValueComparer: IEqualityComparer<V>);
+    destructor Destroy; override;
+    { the IConcurrentDictionary<K,V> methods }
+  end;
+----
+
+Queue:
+
+* `ACapacity` is greater than zero and is the bound.
+* `Put` waits for room; `PutWithin` gives up after `ATimeoutMs` and returns False; `TryPut` adds only if there is room now and returns False when full or closed.
+* `Take` waits for an item; `TakeWithin` returns False on timeout or when the queue is closed and drained; `TryTake` returns False when empty.
+* `Close` ends admission and wakes every waiter; consumers drain what remains.  `Put` and `PutWithin` on a closed queue raise `EQueueClosed`; `Take` on a queue that is closed and drained raises `EQueueClosed`.
+* `Put`, `Take` and their timed forms are cancellation points; a cancelled waiter is removed from the wait.
+
+`TLockFreeBlockingQueue<T>` implements the same `IBlockingQueue<T>` contract:
+
+* `ACapacity` is greater than zero and is the bound, except that the effective bound is rounded up to a power of two (minimum 2, the ring's `RingMinCapacity`): a capacity of 1 behaves as 2.
+* The data path is lock-free; a full or empty queue still parks the caller through the caller-aware wait queue (a fibre parks and frees its worker, an OS-thread context blocks it, a bound fibre resumes on its bound thread), and `Close` wakes every waiter.
+* `Count` is advisory: the ring's clamped enqueue/dequeue position difference, exact when quiescent and possibly stale under concurrency.
+* Every other member behaves as on `TBlockingQueue<T>`: `Put`/`PutWithin` on a closed queue raise `EQueueClosed`; a closed queue drains before `Take` raises `EQueueClosed` and `TakeWithin` returns `False`; the waits are cancellation points with the same wakeup hand-on.
+
+Dictionary:
+
+* `PutIfAbsent` inserts when the key is absent and returns whether it inserted.
+* `TryReplace` replaces the value of `AKey` with `ANewValue` when the current value equals `AExpected`; `TryRemove` removes `AKey` when its value equals `AExpected`.  Both return whether they acted.  Equality is decided by the `AValueComparer` given to the constructor, because the language has no default equality for a generic `V`.
+* `GetItem` returns the value of `AKey`, or the default value of `V` when the key is absent: `nil` for a class, interface or string-like reference type, zero or `False` for a value type.  It never raises for a missing key.  This differs on purpose from `TDictionary<K,V>.GetItem`, which raises for an absent key.
+* `SetItem` is an unconditional upsert: it inserts the key when absent and replaces the value when present, whichever value was there, with no comparison.  It ignores the value comparer; the conditional operations stay the way to do compare-and-set.  It is last-writer-wins under concurrency.  There is no `Remove`-by-index form: removal stays `TryRemove`.
+* The `['key']` form is the default property: `D['k']` reads through `GetItem` and `D['k'] := v` writes through `SetItem`, on the class and through an `IConcurrentDictionary<K,V>` variable.
+* An absent key and a key whose value is the default are indistinguishable through `GetItem` (a stored default still counts as present); callers that care use `TryGet`.  The result is a copy taken under the dictionary's lock.  `Count` is advisory: entries may be added or removed while it is read.
+* `Snapshot` returns a copy of the contents at one instant; the caller owns it.  Iteration is over that snapshot.
+
+`TLockFreeDictionary<K,V>` (unit `async.lfdict`) implements the same `IConcurrentDictionary<K,V>` contract:
+
+* The data path is lock-free (a Harris-Michael sorted list with immutable value-cells, reclaimed through epochs); no operation ever blocks, waits, or parks, so none is a cancellation point.  Keys are compared with `=` and hashed by `GCHashOf`, exactly as the lock-based side hashes them.
+* Every other member behaves as on `TConcurrentDictionary<K,V>`: the same `AValueComparer` rules for `TryReplace`/`TryRemove`, the same unconditional last-writer-wins `SetItem`, the same `GetItem` default and the same advisory `Count`.
+* `Snapshot` is weakly consistent rather than a point-in-time copy: it is gathered under one epoch pin and entries may come from different instants.  Every entry it shows is still an exact key/value pair (values per key never change except by replacement, and a replacement shows either the old or the new pair), but the set of keys is not necessarily the set at any one instant.  Iteration is over that snapshot.
+
+== Test units
+
+The test units are listed in `Test.Registry` (stdlib) and `TestRunner.pas` (compiler).  Each concurrency test unit is named for the area it covers.

@@ -35,6 +35,12 @@ unit rtl.platform.layout.freebsd;
 //
 // The O_CREAT / O_TRUNC / O_APPEND flag bits also differ from Linux; the rest
 // (S_*, SEEK_*, CLOCK_REALTIME, WNOHANG) happen to share Linux's values.
+//
+// _TlsTemplate (flat, like _FiberStackBounds) reports the program's TLS
+// template -- image address, initialised size, total size, alignment -- from
+// PT_TLS, found through elf_aux_info (runtime.start.static.freebsd in a
+// --static build) or, under libc, whose elf_aux_info answers none of the
+// program-header entries, through the auxiliary vector after the environment.  runtime.context copies it into each slot context.
 
 interface
 
@@ -105,6 +111,13 @@ function _ClockMonotonicId: Int32;
   nothing. }
 procedure _FiberStackBounds(out ABase, ALimit: Pointer);
 procedure _FiberSetStackBounds(ABase, ALimit: Pointer);
+
+{ The program's TLS template, for the slot block of a fibre-local context
+  (runtime.context; docs/runtime-abi.adoc, "What SlotPointer points at"): the
+  address of the initial image, the initialised byte count, the total size
+  (.tdata + .tbss) and the alignment.  A program with no threadvar reports a
+  zero total size. }
+procedure _TlsTemplate(out AImage: Pointer; out AFileSz, AMemSz, AAlign: Int64);
 
 { Socket-layer OS constants (Net.Sockets / async.io) — the per-platform layer
   the Net.Sockets PORTING BOUNDARY note calls for.  FreeBSD values from
@@ -312,6 +325,101 @@ end;
 
 procedure _FiberSetStackBounds(ABase, ALimit: Pointer);
 begin
+end;
+
+function elf_aux_info(Aux: Int32; Buf: Pointer; BufLen: Int32): Int32;
+  external name 'elf_aux_info';
+function _EnvVector: Pointer; external name '_EnvVector';
+
+{ The ELF auxiliary vector value for AType, read from the process stack: it
+  follows the environment's nil terminator (argc, argv, nil, envp, nil, auxv).
+  FreeBSD's libc elf_aux_info answers only the entries libc itself exposes and
+  returns ENOENT for AT_PHDR, AT_PHENT and AT_PHNUM, so a program linked
+  against libc (a PIE) finds its program headers here; only the --static
+  start unit's own elf_aux_info answers those.  0 when there is no such entry
+  or the environment is not known yet. }
+function AuxVectorValue(AType: Int64): Int64;
+var
+  P: PInt64;
+begin
+  Result := 0;
+  P := _EnvVector();
+  if P = nil then Exit;
+  while P^ <> 0 do
+    P := PInt64(Pointer(PChar(P) + 8));
+  P := PInt64(Pointer(PChar(P) + 8));
+  while P^ <> 0 do
+  begin
+    if P^ = AType then
+      Exit(PInt64(Pointer(PChar(P) + 8))^);
+    P := PInt64(Pointer(PChar(P) + 16));
+  end;
+end;
+
+{ ELF: find PT_TLS through the program headers the kernel reports (AT_PHDR,
+  AT_PHENT, AT_PHNUM), which a --static build reads through its own start
+  unit's elf_aux_info and a libc build from the auxiliary vector on the
+  stack (libc's elf_aux_info does not answer these).  p_vaddr is absolute for the non-PIE
+  executables the internal linker writes; a PT_PHDR entry, when present, gives
+  the load bias of a position-independent image. }
+procedure _TlsTemplate(out AImage: Pointer; out AFileSz, AMemSz, AAlign: Int64);
+const
+  PT_PHDR = 6;
+  PT_TLS  = 7;
+var
+  Phdr, PhEnt, PhNum, Bias, I: Int64;
+  Ph: PChar;
+  PType: ^Int32;
+  Found: Boolean;
+  AuxInt: Int32;
+begin
+  AImage := nil;
+  AFileSz := 0;
+  AMemSz := 0;
+  AAlign := 1;
+  Phdr := 0; PhEnt := 56; PhNum := 0;
+  elf_aux_info(3, @Phdr, 8);     { AT_PHDR: a pointer }
+  elf_aux_info(4, @AuxInt, 4);   { AT_PHENT }
+  PhEnt := AuxInt;
+  AuxInt := 0;
+  elf_aux_info(5, @AuxInt, 4);   { AT_PHNUM }
+  PhNum := AuxInt;
+  if Phdr = 0 then
+  begin
+    { libc build: elf_aux_info does not know these entries (see above) }
+    Phdr := AuxVectorValue(3);
+    PhEnt := AuxVectorValue(4);
+    PhNum := AuxVectorValue(5);
+  end;
+  if PhEnt = 0 then PhEnt := 56;
+  if (Phdr = 0) or (PhNum = 0) or (PhEnt < 56) then Exit;
+  Bias := 0;
+  Found := False;
+  I := 0;
+  while I < PhNum do
+  begin
+    Ph := PChar(Pointer(Phdr + I * PhEnt));
+    PType := Pointer(Ph);
+    if PType^ = PT_PHDR then
+      Bias := Phdr - PInt64(Pointer(Ph + 16))^;
+    I := I + 1;
+  end;
+  I := 0;
+  while (I < PhNum) and (not Found) do
+  begin
+    Ph := PChar(Pointer(Phdr + I * PhEnt));
+    PType := Pointer(Ph);
+    if PType^ = PT_TLS then
+    begin
+      AImage  := Pointer(PInt64(Pointer(Ph + 16))^ + Bias);
+      AFileSz := PInt64(Pointer(Ph + 32))^;
+      AMemSz  := PInt64(Pointer(Ph + 40))^;
+      AAlign  := PInt64(Pointer(Ph + 48))^;
+      Found := True;
+    end;
+    I := I + 1;
+  end;
+  if AAlign < 1 then AAlign := 1;
 end;
 
 function _SolSocket: Int32;    begin Result := $FFFF;     end;

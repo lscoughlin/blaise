@@ -20,7 +20,8 @@ unit async.io;
 // Deadlines (optional per call) arm a helper fiber via the L1 timer heap; when
 // it fires it resumes the parked I/O fiber and the call returns ETIMEDOUT
 // instead of hanging.  Cancellation observed on resume raises EFiberCancelled
-// (the L1 contract).
+// once (delivered-once, the L1 contract); a deadline resumes the fibre and is
+// reported as a timeout whether or not the fibre was cancelled earlier.
 //
 // NATIVE BACKEND ONLY (depends on async.fibers).  OS divergences resolve at
 // link time: the reactor via async.fibers' adapter seam (epoll/kqueue), errno
@@ -185,6 +186,8 @@ type
     IoTask: TFiberTask;      { the fiber doing the I/O; resumed on timeout }
     Fired: Boolean;          { the deadline elapsed }
     Cancel: Boolean;         { the I/O finished first; helper should exit }
+    Keep: TDeadlineCtx;      { the helper's reference, taken by the spawner and
+                               dropped by the helper when it ends }
     Millis: Int64;
   end;
 
@@ -197,15 +200,19 @@ var
 begin
   Ctx := TDeadlineCtx(AArg);
   try
-    FiberSleep(Ctx.Millis);
-  except
-    on E: EFiberCancelled do
-      Exit;                  { I/O completed first; nothing to do }
-  end;
-  if not Ctx.Cancel then
-  begin
-    Ctx.Fired := True;
-    FiberResume(Ctx.IoTask);
+    try
+      FiberSleep(Ctx.Millis);
+    except
+      on E: EFiberCancelled do
+        Exit;                { I/O completed first; nothing to do }
+    end;
+    if not Ctx.Cancel then
+    begin
+      Ctx.Fired := True;
+      FiberResume(Ctx.IoTask);
+    end;
+  finally
+    Ctx.Keep := nil;         { the spawner's reference for this helper ends }
   end;
 end;
 
@@ -230,6 +237,14 @@ begin
     Ctx.IoTask := Me;
     Ctx.Fired := False;
     Ctx.Cancel := False;
+    { The helper receives Ctx as a bare pointer and only takes its own reference
+      when it first runs.  If this fibre's park is skipped (the readiness was
+      delivered before it parked) it returns, and drops its reference, before the
+      helper has run: the helper would find a freed context.  Keep a reference on
+      the helper's behalf; the helper drops it when it ends.  (Waiting here for
+      the helper to start instead would spin: the yielding fibre sits on top of
+      its worker's deque, ahead of the helper it waits for.) }
+    Ctx.Keep := Ctx;
     Ctx.Millis := ADeadlineMs;
     Helper := SpawnFiber(@DeadlineHelper, Pointer(Ctx));
   end;
@@ -244,9 +259,6 @@ begin
     Ctx.Cancel := True;
     if not Ctx.Fired then
       FiberCancel(Helper);
-    { Ctx is owned here; it stays referenced by the helper task until the
-      helper finishes, but the helper only reads Fired/Cancel/Millis which are
-      set.  ARC frees Ctx when both references drop. }
   end
   else
     Result := True;
@@ -479,7 +491,18 @@ begin
   pthread_detach(Tid);
   Cancelled := False;
   try
-    ParkForIo(Fds[0], [ioRead], 0);
+    { A park can return without the pipe being written: a readiness event for
+      an earlier registration of this fibre (edge-triggered, delivered by a
+      reactor poller on another thread while the fibre ran) leaves a pending
+      notification that makes the next park a no-op.  Park until the helper has
+      finished, or the pipe is closed under the helper's write and Addrs is read
+      before it exists. }
+    while _AtomicAddInt32(@Job.Done, 0) = 0 do
+    begin
+      ParkForIo(Fds[0], [ioRead], 0);
+      if _AtomicAddInt32(@Job.Done, 0) = 0 then
+        FiberYield();
+    end;
   except
     Cancelled := True;
   end;

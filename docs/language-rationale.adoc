@@ -7168,6 +7168,24 @@ storage variables.  Syntactically it mirrors `var` but places the variable in
 TLS rather than the global data section.  Each thread receives its own copy,
 zero-initialised unless the declaration carries an initialiser.
 
+*Fibre-local by default:* a `threadvar` is a fibre-local variable: there is one
+slot per logical fibre, not per OS thread.  A fibre that has not run yet starts
+every threadvar at its declared initial value (or zero), including a fibre
+that reuses a recycled stack, and the address of a slot (`@Var`) is the same
+for the fibre's whole lifetime, across `FiberYield`, migration to another OS
+thread, `Bind` and `Unbind`.  A thread that runs Blaise code outside any
+scheduled fibre (the main thread, a worker's scheduler loop, a `TThread`) has
+a root context, which behaves like a fibre's, so a program that never uses
+fibres sees the per-thread behaviour described below unchanged.  A threadvar
+declared `[NativeTLS]` stays per OS thread; the runtime's own state (the
+allocator, the exception chain, the thread-exit lists, the active-context
+pointer) is declared that way because it runs where no context exists.  The
+mechanism and the contract are in `runtime-abi.adoc`.  Only the x86-64 native
+backend on Linux and FreeBSD generates this today; on the other targets a
+threadvar is still per OS thread, so two fibres on one thread share it.  The
+statements below about a thread's copy read as "the copy of the thread's root
+context, or of a fibre's context, whichever is active".
+
 *Initialised threadvars:* a threadvar may carry an initialiser, exactly as a
 `var` declaration may (`threadvar Depth: Int32 = 1;`).  Every thread, not
 only the main thread, starts from the declared value.
@@ -7240,9 +7258,14 @@ references use `thread $Name`.  QBE generates correct local-exec TLS access
 patterns on Linux x86_64 (`%fs:Name@tpoff`).
 
 *Native backend:* The x86_64 native backend emits threadvars in
-`.section .tbss,"awT",@nobits` (initialised ones in `.tdata`) and accesses
-them via `%fs:Name@tpoff` (local-exec TLS model).  Every lowering that
-needs a threadvar's address forms it as the thread pointer plus that offset.
+`.section .tbss,"awT",@nobits` (initialised ones in `.tdata`).  A `[NativeTLS]`
+threadvar is accessed via `%fs:Name@tpoff` (local-exec TLS model), and every
+lowering that needs its address forms it as the thread pointer plus that
+offset.  Any other threadvar is a fibre-local slot: the variable stays the same
+ordinary `.tdata`/`.tbss` symbol with the same `R_X86_64_TPOFF32` relocation,
+but the offset is added to the active context's `SlotPointer` rather than to
+the thread pointer (`native-target-architecture.adoc`, "Fibre-local
+threadvars on x86-64").
 
 The arm64 backend (macOS) makes each threadvar a Mach-O thread-local variable:
 a `__thread_vars` descriptor whose thunk returns the calling thread's address
@@ -7719,6 +7742,16 @@ interfaces see inherited properties.  Read-only (`read` only) and
 write-only (`write` only) properties are supported; accessing the missing
 direction is a compile-time error.
 
+Generic interfaces carry their properties onto every instantiation: the
+instantiation registers the template's properties with substituted types,
+so `P.Done` on an `IPromise<Int>` binds to the `GetDone` slot of the
+`IPromise<Int64>` method table exactly as a non-generic property does.
+Read, write, indexed and `default` properties all work through an
+instantiated generic interface, and the property type may name the type
+parameter (`property Value: T read GetValue write SetValue`).  A property
+inherited from a generic parent resolves through the parent chain like any
+inherited property.
+
 === Rationale
 
 Both FPC and Delphi support interface properties with identical syntax —
@@ -7732,8 +7765,9 @@ publishing the interface as the API surface.
 * Property access requires a plain interface-typed variable as the
   receiver; access through record/class fields holding interfaces or
   through chained expressions is not yet wired.
-* Indexed and default array properties in interfaces are not yet
-  supported.
+* Indexed and `default` array properties work through a plain
+  interface-typed variable, generic or not; the index travels as the
+  declared index parameter dictates.
 
 == Interface Method Call Arguments
 
@@ -9395,6 +9429,52 @@ generic's declaring unit: its own declarations, then its `uses` chain
 therefore does not need the generic's dependencies in its own `uses` clause,
 and its own declarations cannot replace the ones the generic was written
 against.
+
+A generic body also sees the free routines its own unit declares in the
+`implementation` section. Such a routine stays unit-private — no other unit's
+code can name it — but the generic was written against it, so an
+instantiation from another unit resolves it in the declaring unit's scope,
+ahead of the declaring unit's `uses` chain, the same order the declaring
+unit's own bodies use. Overload resolution prefers the declaring unit's
+routine the same way: a same-named implementation routine of another unit is
+not a candidate and cannot make the call ambiguous. The unit's
+implementation-section variables resolve the same way, for reads and writes
+alike: the generic body sees the variable its own unit declares, linked
+under the variable's unit-prefixed name, while a same-named variable of
+another unit is never a candidate. The unit's implementation-section scalar
+constants resolve the same way: the generic body sees the constant its own
+unit declares — untyped and typed alike — substituted at the use site
+exactly as in the unit's own bodies, so no link name is needed and a
+same-named constant of another unit is never a candidate. Array and set
+constants are storage-backed (their data blob lives in the defining unit's
+object); rebuilding their type and label under a generic view is left out,
+so they still do not resolve there. A `private` (or `protected`) member of
+the generic class is reachable from the class's own methods however the
+class is instantiated — bare, `Self`-qualified, or through an instance —
+and from a generic free routine of the same unit, which is the same
+unit-privacy the non-generic rule gives. Direct access from another unit
+stays rejected: a bare or unit-qualified implementation name, and a private
+member through an instance, do not resolve abroad.
+
+The instantiated body is emitted into the instantiating program, while the
+implementation routine or variable itself is emitted once, in its own unit's
+object, under its unit-prefixed link name; the instantiator links that
+object as for any other cross-unit call. A consumer that loads the unit
+only from its cached interface (`.bif`, v42) resolves such a reference
+exactly as from source: the interface carries the implementation-section
+free routines (`IMPLROUT`), `var`s (`IMPLVAR`), and `const`s
+(`IMPLCONST`) a generic view may name, in the same lookup order the
+source path uses — declaring unit ahead of its `uses` chain, same-named
+declarations of other units never candidates. Warm-cache proof, one per
+statement: `TestGenericImplRoutine_RoundTrip_WithoutSource`,
+`TestGenericImplVar_RoundTrip_WithoutSource`, and
+`TestGenericImplConst_RoundTrip_WithoutSource` (all in
+`TSepCompileTests`, each asserting cold output byte-identical to warm
+output). Direct access from another unit stays rejected on the warm path
+too — bare and unit-qualified implementation names do not resolve abroad
+(`TestGenericImplForeignAccess_RejectedWarm`). Array and set constants
+remain the exception: they are storage-backed, so they still do not
+resolve under a generic view, from source or from cache alike.
 
 A type argument keeps the meaning it has where the instantiation is written.
 In `TBox<TRec>`, `TRec` is the instantiating program's type, even when the

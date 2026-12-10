@@ -45,11 +45,9 @@ program HttpsLoopback;
 
 uses
   SysUtils, async.fibers, Net.Tcp, Net.Tls, Net.Tls.Provider,
-  Net.Http.Client, Net.Http.Client.Tls;
+  Net.Http.Client, Net.Http.Client.Tls, Net.Sockets;
 
 const
-  PORT = 29531;          { TLS server }
-  RPORT = 29532;         { plaintext http server that redirects to TLS }
   BODY = 'hello-https';
 
 var
@@ -58,6 +56,12 @@ var
   GCert: string;
   GKey: string;
   GCaFile: string;
+  { Ephemeral loopback ports, picked at start-up (see PickPort): the TLS
+    server, and the plaintext http server that redirects to TLS. }
+  GTlsPort: UInt16;
+  GRedirPort: UInt16;
+  Tries: Int;
+  Started: Boolean;
 
   { results captured by the client fiber }
   GTrustedStatus: Int;
@@ -116,7 +120,7 @@ begin
   if Req = '' then
     Exit;
   Resp := 'HTTP/1.1 301 Moved Permanently'#13#10 +
-          'Location: https://127.0.0.1:' + IntToStr(PORT) + '/'#13#10 +
+          'Location: https://127.0.0.1:' + IntToStr(GTlsPort) + '/'#13#10 +
           'Content-Length: 0'#13#10 +
           'Connection: close'#13#10 +
           #13#10;
@@ -126,6 +130,19 @@ end;
 var
   GHandler: ITlsConnHandler;
   GRedirHandler: IConnHandler;
+
+{ An ephemeral loopback TCP port, free again by the time it is returned.  The
+  same helper as Test.Ports.PickPort: that unit lives in the test tree, which
+  this standalone program is not built against, so it is repeated here. }
+function PickPort: UInt16;
+var
+  Fd: Int;
+  P: UInt16;
+begin
+  Fd := TcpListenEphemeral(INADDR_LOOPBACK, 4, P);
+  CloseSocket(Fd);
+  Result := P;
+end;
 
 procedure ServerFiber(AArg: Pointer);
 begin
@@ -145,7 +162,7 @@ begin
   Cli := THttpClient.Create();
   Cli.TrustCaFile := ACaFile;
   Cli.InsecureSkipVerify := AInsecure;
-  Result := Cli.Get('https://127.0.0.1:' + IntToStr(PORT) + '/');
+  Result := Cli.Get('https://127.0.0.1:' + IntToStr(GTlsPort) + '/');
   Cli.Free();
 end;
 
@@ -199,13 +216,13 @@ begin
   BaseCount := GConnCount;
   Reuse := THttpClient.Create();
   Reuse.TrustCaFile := GCaFile;
-  RA := Reuse.Get('https://127.0.0.1:' + IntToStr(PORT) + '/');
+  RA := Reuse.Get('https://127.0.0.1:' + IntToStr(GTlsPort) + '/');
   if RA <> nil then
   begin
     GReuseBody1 := RA.Body;
     RA.Free();
   end;
-  RB := Reuse.Get('https://127.0.0.1:' + IntToStr(PORT) + '/');
+  RB := Reuse.Get('https://127.0.0.1:' + IntToStr(GTlsPort) + '/');
   if RB <> nil then
   begin
     GReuseBody2 := RB.Body;
@@ -218,7 +235,7 @@ begin
 
   { 5. cross-scheme redirect: GET the PLAINTEXT http server, which 301s to the
     https origin; the client must re-dial over TLS and return 200 + body. }
-  RA := DoGetOn('http://127.0.0.1:' + IntToStr(RPORT) + '/', GCaFile);
+  RA := DoGetOn('http://127.0.0.1:' + IntToStr(GRedirPort) + '/', GCaFile);
   if RA <> nil then
   begin
     GRedirStatus := RA.Status;
@@ -262,16 +279,28 @@ begin
     Halt(1);
   end;
 
-  GServer := TTlsServer.Create(PORT, GCert, GKey);
-  if not GServer.Start() then
+  Tries := 0;
+  repeat
+    GTlsPort := PickPort();
+    GServer := TTlsServer.Create(GTlsPort, GCert, GKey);
+    Started := GServer.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  if not Started then
   begin
     WriteLn('FAIL:server-start');
     Halt(1);
   end;
   GHandler := THttpsHandler.Create();
 
-  GRedir := TTcpServer.Create(RPORT);
-  if not GRedir.Start() then
+  Tries := 0;
+  repeat
+    GRedirPort := PickPort();
+    GRedir := TTcpServer.Create(GRedirPort);
+    Started := GRedir.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  if not Started then
   begin
     WriteLn('FAIL:redir-start');
     Halt(1);

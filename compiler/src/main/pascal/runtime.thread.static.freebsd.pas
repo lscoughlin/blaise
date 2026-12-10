@@ -341,10 +341,12 @@ const
 type
   TThreadExitProc = procedure(Arg: Pointer);
 
+{ [NativeTLS]: the calling OS thread's list of thread-exit handlers; it belongs
+  to the OS thread that exits, and context teardown runs from it. }
 threadvar
-  ThreadExitFn: array[0..7] of Pointer;
-  ThreadExitArg: array[0..7] of Pointer;
-  ThreadExitCount: Int;
+  [NativeTLS] ThreadExitFn: array[0..7] of Pointer;
+  [NativeTLS] ThreadExitArg: array[0..7] of Pointer;
+  [NativeTLS] ThreadExitCount: Int;
 
 function __cxa_thread_atexit_impl(Fn, Arg, Dso: Pointer): Int32;
 begin

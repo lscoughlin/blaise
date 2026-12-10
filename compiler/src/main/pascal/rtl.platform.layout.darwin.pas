@@ -30,6 +30,10 @@ unit rtl.platform.layout.darwin;
 // option, which _SoNoSigPipe names) and no SOCK_NONBLOCK/accept4 — both
 // report 0 so callers fall back to their portable paths (SO_NOSIGPIPE on each
 // new socket; fcntl O_NONBLOCK after accept).
+//
+// _TlsTemplate (flat, like _FiberStackBounds) reports the program's TLS
+// template from the __DATA,__thread_data and __thread_bss sections of the main
+// image.  runtime.context copies it into each slot context.
 
 interface
 
@@ -101,6 +105,13 @@ function _ClockMonotonicId: Int32;
   nothing. }
 procedure _FiberStackBounds(out ABase, ALimit: Pointer);
 procedure _FiberSetStackBounds(ABase, ALimit: Pointer);
+
+{ The program's TLS template, for the slot block of a fibre-local context
+  (runtime.context; docs/runtime-abi.adoc, "What SlotPointer points at"): the
+  address of the initial image, the initialised byte count, the total size
+  (.tdata + .tbss) and the alignment.  A program with no threadvar reports a
+  zero total size. }
+procedure _TlsTemplate(out AImage: Pointer; out AFileSz, AMemSz, AAlign: Int64);
 
 { Socket-layer OS constants (Net.Sockets / async.io).  Darwin values from
   sys/socket.h / sys/fcntl.h.  _MsgNoSignal and _SockNonBlock are 0 —
@@ -284,6 +295,8 @@ function darwin_cond_timedwait_rel(C: Pointer; M: Pointer;
   external name 'pthread_cond_timedwait_relative_np';
 function darwin_cond_broadcast(C: Pointer): Int32;
   external name 'pthread_cond_broadcast';
+procedure darwin_dispatch_once_f(APredicate, AContext, AFn: Pointer);
+  external name 'dispatch_once_f';
 
 const
   PARK_BUCKETS = 64;
@@ -294,6 +307,8 @@ const
   PARK_BUCKET_SIZE = 128;
 
 var
+  { dispatch_once predicate (zero = not yet run) for InitParkBuckets }
+  GParkOnce: Int64;
   GParkBuckets: array[0..PARK_BUCKETS * PARK_BUCKET_SIZE - 1] of Byte;
 
 { the bucket's base address -- plain arithmetic on the byte block, so the
@@ -316,6 +331,23 @@ begin
   end;
 end;
 
+procedure InitParkBucketsOnce(AContext: Pointer);
+begin
+  InitParkBuckets();
+end;
+
+{ The buckets are initialised on first use, exactly once, from whichever thread
+  gets there first.  An initialization section cannot do it: the RTL unit's
+  initialization is not run for a program that only links it (the program's own
+  units' initializations are all that main calls), so the mutexes stayed
+  zero-filled, pthread_mutex_lock and pthread_cond_timedwait_relative_np
+  failed with EINVAL at once, and every park returned immediately: each idle
+  worker of a multicore pool spun at full CPU instead of sleeping. }
+procedure EnsureParkBuckets;
+begin
+  darwin_dispatch_once_f(@GParkOnce, nil, Pointer(@InitParkBucketsOnce));
+end;
+
 function ParkBucketOf(AAddr: Pointer): Int;
 begin
   { words are at least 4-aligned and usually live in distinct records, so
@@ -328,6 +360,7 @@ var
   P, M, C: Pointer;
   W: ^Int32;
 begin
+  EnsureParkBuckets();
   P := ParkBucketBase(ParkBucketOf(AAddr));
   M := Pointer(Int64(P) + PARK_MUTEX_OFF);
   C := Pointer(Int64(P) + PARK_COND_OFF);
@@ -349,6 +382,7 @@ var
 begin
   { ACount is advisory: a broadcast wakes every waiter in the bucket, and
     each re-checks its own word }
+  EnsureParkBuckets();
   P := ParkBucketBase(ParkBucketOf(AAddr));
   M := Pointer(Int64(P) + PARK_MUTEX_OFF);
   darwin_mutex_lock(M);
@@ -369,6 +403,49 @@ end;
 
 procedure _FiberSetStackBounds(ABase, ALimit: Pointer);
 begin
+end;
+
+function darwin_dyld_image_header(AIndex: UInt32): Pointer;
+  external name '_dyld_get_image_header';
+function darwin_getsectiondata(AHeader: Pointer; ASeg, ASect: PChar;
+  ASize: Pointer): Pointer; external name 'getsectiondata';
+
+{ Mach-O: the TLV content region is __DATA,__thread_data followed by
+  __DATA,__thread_bss (blaise.linker.macho), and every threadvar's offset is
+  measured from the start of that region.  Image 0 is the main executable;
+  getsectiondata returns each section's run-time address (already slid) and
+  size.  The sections' own alignment is not reported, so the template is
+  given the conservative 16. }
+procedure _TlsTemplate(out AImage: Pointer; out AFileSz, AMemSz, AAlign: Int64);
+var
+  Hdr, Data, Bss: Pointer;
+  DataSz, BssSz: Int64;
+begin
+  AImage := nil;
+  AFileSz := 0;
+  AMemSz := 0;
+  AAlign := 16;
+  DataSz := 0;
+  BssSz := 0;
+  Hdr := darwin_dyld_image_header(0);
+  if Hdr = nil then Exit;
+  Data := darwin_getsectiondata(Hdr, PChar('__DATA'), PChar('__thread_data'),
+    @DataSz);
+  Bss := darwin_getsectiondata(Hdr, PChar('__DATA'), PChar('__thread_bss'),
+    @BssSz);
+  if (Data <> nil) and (DataSz > 0) then
+  begin
+    AImage := Data;
+    AFileSz := DataSz;
+    AMemSz := DataSz;
+    if (Bss <> nil) and (BssSz > 0) then
+      AMemSz := Int64(UInt(Bss)) + BssSz - Int64(UInt(Data));
+  end
+  else if (Bss <> nil) and (BssSz > 0) then
+  begin
+    AImage := Bss;
+    AMemSz := BssSz;
+  end;
 end;
 
 function _SolSocket: Int32;    begin Result := $FFFF; end;
@@ -442,7 +519,6 @@ initialization
   of the host layout — see the incident note in rtl.platform.layout.freebsd. }
 {$IFDEF DARWIN}
   AssignLayoutDarwin();
-  InitParkBuckets();
 {$ENDIF}
 
 end.
