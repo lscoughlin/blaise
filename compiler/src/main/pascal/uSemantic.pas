@@ -121,6 +121,7 @@ type
     FToolingFacts:                  TToolingFacts;
     FToolingMode:                   Boolean;
     FToolingFileName:               string;
+    FSuppressToolingDiag:           Int;
     { One collector (a TGenericInstanceBase) per instantiation in progress,
       innermost last: the instances it finds or creates become its Deps. }
     FInstDeps: TObjectList;
@@ -2250,8 +2251,9 @@ var
   View: TGenericViewFrame;
   D: TToolingDiagnostic;
 begin
-  if FToolingFacts <> nil then
+  if (FToolingFacts <> nil) and (FSuppressToolingDiag = 0) and (FArrowTrialDepth = 0) then
   begin
+    ResetToolingDiagnostic(D);
     D.Code := 'E_SEMANTIC';
     D.Message := AMsg;
     D.UnitName := FCurrentUnitName;
@@ -2259,7 +2261,8 @@ begin
     D.Severity := tdsError;
     D.Line := ALine;
     D.Col := ACol;
-    if (FTable <> nil) and (FTable.LastHiddenName <> '') then
+    if (FTable <> nil) and (FTable.LastHiddenName <> '') and
+       (Pos(LowerCase(FTable.LastHiddenName), LowerCase(AMsg)) >= 0) then
     begin
       D.MissingSymbolName := FTable.LastHiddenName;
       D.MissingUnitHint := FTable.LastHiddenUnit;
@@ -2371,8 +2374,9 @@ var
   Full: string;
   D: TToolingDiagnostic;
 begin
-  if FToolingFacts <> nil then
+  if (FToolingFacts <> nil) and (FSuppressToolingDiag = 0) and (FArrowTrialDepth = 0) then
   begin
+    ResetToolingDiagnostic(D);
     D.Code := 'W_SEMANTIC';
     D.Message := AMsg;
     D.UnitName := FCurrentUnitName;
@@ -4029,64 +4033,24 @@ end;
 
 procedure TSemanticAnalyser.CollectToolingFacts(AUnit: TUnit; AProg: TProgram);
 var
-  Block: TBlock;
-  I: Int;
-  TD: TTypeDecl;
-  Decl: TToolingDecl;
-  Rel: TToolingTypeRel;
+  Table: TSymbolTable;
 begin
   if FToolingFacts = nil then
     Exit;
-  Block := nil;
-  if AProg <> nil then
-    Block := AProg.Block
-  else if AUnit <> nil then
-  begin
-    if AUnit.IntfBlock <> nil then
-      Block := AUnit.IntfBlock;
-  end;
-  if Block = nil then
-    Exit;
-
-  for I := 0 to Block.TypeDecls.Count - 1 do
-  begin
-    TD := TTypeDecl(Block.TypeDecls.Items[I]);
-    Decl.DeclKey := FToolingFacts.MakeDeclKey(FCurrentUnitName, '', 'type', TD.Name, '');
-    Decl.UnitName := FCurrentUnitName;
-    Decl.FileName := FToolingFileName;
-    Decl.Name := TD.Name;
-    Decl.Line := TD.Line;
-    Decl.Col := TD.Col;
-    Decl.IsInterfaceSection := (AUnit <> nil) and (AUnit.IntfBlock = Block);
-    if TD.Def is TClassTypeDef then
-    begin
-      Decl.Kind := tdkClass;
-      var CT := TClassTypeDef(TD.Def);
-      if CT.ParentName <> '' then
-      begin
-        Rel.SubTypeKey := Decl.DeclKey;
-        Rel.SuperTypeKey := FToolingFacts.MakeDeclKey(FCurrentUnitName, '', 'type', CT.ParentName, '');
-        Rel.SubName := TD.Name;
-        Rel.SuperName := CT.ParentName;
-        Rel.UnitName := FCurrentUnitName;
-        Rel.IsInterfaceImpl := False;
-        FToolingFacts.AddTypeRel(Rel);
-      end;
-    end
-    else if TD.Def is TRecordTypeDef then
-      Decl.Kind := tdkRecord
-    else if TD.Def is TInterfaceTypeDef then
-      Decl.Kind := tdkInterface
-    else if TD.Def is TEnumTypeDef then
-      Decl.Kind := tdkEnum
-    else
-      Decl.Kind := tdkType;
-    FToolingFacts.AddDecl(Decl);
-  end;
+  Table := FTable;
+  if (Table = nil) and (AProg <> nil) then
+    Table := AProg.SymbolTable
+  else if (Table = nil) and (AUnit <> nil) then
+    Table := AUnit.SymbolTable;
+  CollectASTToolingFacts(FToolingFacts, Table, AUnit, AProg,
+    FCurrentUnitName, FToolingFileName);
 end;
 
 procedure TSemanticAnalyser.AnalyseTooling(AProg: TProgram; AUnit: TUnit);
+var
+  SavedMode: Boolean;
 begin
+  SavedMode := FToolingMode;
   FToolingMode := True;
   if FToolingFacts = nil then
     FToolingFacts := TToolingFacts.Create();
@@ -4097,26 +4061,28 @@ begin
         Analyse(AProg);
       except
         on E: ESemanticError do
-        begin
-        end;
+          ;
       end;
       CollectToolingFacts(nil, AProg);
     end
     else if AUnit <> nil then
     begin
       try
-        AnalyseUnit(AUnit);
+        AnalyseUnitIntfPart(AUnit);
       except
         on E: ESemanticError do
-        begin
-        end;
+          ;
+      end;
+      try
+        AnalyseUnitImplPart(AUnit);
+      except
+        on E: ESemanticError do
+          ;
       end;
       CollectToolingFacts(AUnit, nil);
     end;
-  except
-    on E: Exception do
-    begin
-    end;
+  finally
+    FToolingMode := SavedMode;
   end;
 end;
 
@@ -4475,9 +4441,23 @@ begin
       ImplIdx := IndexOfImplFor(MDecl);
       if (ImplIdx < 0) or
          (TMethodDecl(FProcIndex.Objects[ImplIdx]).Body = nil) then
-        SemanticError(
-          Format('Interface function ''%s'' has no implementation', [MDecl.Name]),
-          MDecl.Line, MDecl.Col);
+      begin
+        if FToolingMode then
+        begin
+          try
+            SemanticError(
+              Format('Interface function ''%s'' has no implementation', [MDecl.Name]),
+              MDecl.Line, MDecl.Col);
+          except
+            on E: ESemanticError do
+              ;
+          end;
+        end
+        else
+          SemanticError(
+            Format('Interface function ''%s'' has no implementation', [MDecl.Name]),
+            MDecl.Line, MDecl.Col);
+      end;
     end;
 
     { Analyse standalone implementation bodies (skip generic class method
@@ -4490,7 +4470,17 @@ begin
         Continue;
       if (ImplDecl.OwnerTypeName = '') and (ImplDecl.TypeParams <> nil) then
         Continue;
-      AnalyseStandaloneDecl(ImplDecl);
+      if FToolingMode then
+      begin
+        try
+          AnalyseStandaloneDecl(ImplDecl);
+        except
+          on E: ESemanticError do
+            ;
+        end;
+      end
+      else
+        AnalyseStandaloneDecl(ImplDecl);
     end;
 
     { After all unit-impl bodies are analysed, mark inline candidates. }
@@ -4503,10 +4493,34 @@ begin
     Self.LowerUnitSection(AUnit, True);
     if AUnit.InitStmts <> nil then
       for I := 0 to AUnit.InitStmts.Count - 1 do
-        AnalyseStmt(TASTStmt(AUnit.InitStmts.Items[I]));
+      begin
+        if FToolingMode then
+        begin
+          try
+            AnalyseStmt(TASTStmt(AUnit.InitStmts.Items[I]));
+          except
+            on E: ESemanticError do
+              ;
+          end;
+        end
+        else
+          AnalyseStmt(TASTStmt(AUnit.InitStmts.Items[I]));
+      end;
     if AUnit.FinalStmts <> nil then
       for I := 0 to AUnit.FinalStmts.Count - 1 do
-        AnalyseStmt(TASTStmt(AUnit.FinalStmts.Items[I]));
+      begin
+        if FToolingMode then
+        begin
+          try
+            AnalyseStmt(TASTStmt(AUnit.FinalStmts.Items[I]));
+          except
+            on E: ESemanticError do
+              ;
+          end;
+        end
+        else
+          AnalyseStmt(TASTStmt(AUnit.FinalStmts.Items[I]));
+      end;
 
     { Register + analyse anonymous-method thunks lifted during the body
       passes above.  Must run at unit scope (inside this try) so thunk
@@ -4538,6 +4552,8 @@ end;
 procedure TSemanticAnalyser.NoteUnitScope;
 begin
   FModuleScopeDepth := FTable.ScopeDepth;
+  if (FXrefUnitScopes = nil) and (FToolingFacts <> nil) then
+    FXrefUnitScopes := TList<TScope>.Create();
   if FXrefUnitScopes <> nil then
     FXrefUnitScopes.Add(FTable.CurrentScope);
 end;
@@ -4558,19 +4574,9 @@ var
   N, Lt, Gt: Int;
   Ref: TToolingRef;
 begin
-  if FToolingFacts <> nil then
-  begin
-    Ref.UnitName := FCurrentUnitName;
-    Ref.FileName := FToolingFileName;
-    Ref.Name := AName;
-    Ref.TargetQualified := AQualified;
-    Ref.TargetUnit := AUnit;
-    Ref.Line := ALine;
-    Ref.Col := ACol;
-    Ref.Kind := trkRead;
-    FToolingFacts.AddRef(Ref);
-  end;
-  if (FXref = nil) or (FXrefSource = '') or (FXrefSuspended > 0) or InGenericInstanceBody() then
+  if (FXref = nil) and (FToolingFacts = nil) then
+    Exit;
+  if (FXrefSuspended > 0) or InGenericInstanceBody() then
     Exit;
   { A generic instance's member is its template's: TList<Int>.Add is
     TList.Add, in the unit declaring TList. }
@@ -4587,6 +4593,24 @@ begin
     if FTable.GenericDeclUnit(Base) <> '' then
       U := FTable.GenericDeclUnit(Base);
   end;
+  if FToolingFacts <> nil then
+  begin
+    ResetToolingRef(Ref);
+    Ref.UnitName := FCurrentUnitName;
+    Ref.FileName := FToolingFileName;
+    Ref.Name := AName;
+    Ref.TargetQualified := Q;
+    Ref.TargetUnit := U;
+    Ref.Line := ALine;
+    Ref.Col := ACol;
+    if SameText(AKind, 'member') or SameText(AKind, 'enum') then
+      Ref.Kind := trkMemberAccess
+    else
+      Ref.Kind := trkRead;
+    FToolingFacts.AddRef(Ref);
+  end;
+  if (FXref = nil) or (FXrefSource = '') then
+    Exit;
   Key := FXrefSource + #9 + IntToStr(ALine) + #9 + IntToStr(ACol);
   N := FXrefSeen.Count;
   FXrefSeen.Add(Key);
@@ -4620,7 +4644,7 @@ begin
   begin
     if S.LookupLocal(ASym.Name) = ASym then
     begin
-      if FXrefUnitScopes.IndexOf(S) < 0 then
+      if (FXrefUnitScopes = nil) or (FXrefUnitScopes.IndexOf(S) < 0) then
       begin
         NoteXref(ALine, ACol, AName, 'local', '', ASym.Name);
         Exit;
@@ -4648,7 +4672,7 @@ procedure TSemanticAnalyser.NotePropertyXref(ALine, ACol: Int; const AName: stri
 var
   Walk: TRecordTypeDesc;
 begin
-  if FXref = nil then
+  if (FXref = nil) and (FToolingFacts = nil) then
     Exit;
   Walk := FCurrentClass;
   while (Walk <> nil) and (Walk.Properties.IndexOf(AProp) < 0) do
@@ -4793,7 +4817,7 @@ var
   U: string;
   T: TTypeDesc;
 begin
-  if FXref = nil then
+  if (FXref = nil) and (FToolingFacts = nil) then
     Exit;
   if (FCurrentClass <> nil) and
      ((ASym = nil) or ASym.IsGlobal or not (ASym.Kind in [skVariable, skParameter, skVarParameter])) then
@@ -5062,8 +5086,26 @@ begin
 
       { A concrete class method declared in either section must have an
         implementation in the impl section (see CheckClassMethodsImplemented). }
-      CheckClassMethodsImplemented(AUnit.IntfBlock);
-      CheckClassMethodsImplemented(AUnit.ImplBlock);
+      if FToolingMode then
+      begin
+        try
+          CheckClassMethodsImplemented(AUnit.IntfBlock);
+        except
+          on E: ESemanticError do
+            ;
+        end;
+        try
+          CheckClassMethodsImplemented(AUnit.ImplBlock);
+        except
+          on E: ESemanticError do
+            ;
+        end;
+      end
+      else
+      begin
+        CheckClassMethodsImplemented(AUnit.IntfBlock);
+        CheckClassMethodsImplemented(AUnit.ImplBlock);
+      end;
     finally
       FTable.DefineAtGlobalDepth := 0;
     end;
@@ -5251,9 +5293,23 @@ begin
       ImplIdx := IndexOfImplFor(MDecl);
       if (ImplIdx < 0) or
          (TMethodDecl(FProcIndex.Objects[ImplIdx]).Body = nil) then
-        SemanticError(
-          Format('Interface function ''%s'' has no implementation', [MDecl.Name]),
-          MDecl.Line, MDecl.Col);
+      begin
+        if FToolingMode then
+        begin
+          try
+            SemanticError(
+              Format('Interface function ''%s'' has no implementation', [MDecl.Name]),
+              MDecl.Line, MDecl.Col);
+          except
+            on E: ESemanticError do
+              ;
+          end;
+        end
+        else
+          SemanticError(
+            Format('Interface function ''%s'' has no implementation', [MDecl.Name]),
+            MDecl.Line, MDecl.Col);
+      end;
     end;
 
     { Analyse standalone implementation bodies (skip class method impls
@@ -5264,7 +5320,17 @@ begin
       ImplDecl := TMethodDecl(AUnit.ImplBlock.ProcDecls.Items[I]);
       if ImplDecl.OwnerTypeName <> '' then Continue;
       if ImplDecl.TypeParams <> nil then Continue;
-      AnalyseStandaloneDecl(ImplDecl);
+      if FToolingMode then
+      begin
+        try
+          AnalyseStandaloneDecl(ImplDecl);
+        except
+          on E: ESemanticError do
+            ;
+        end;
+      end
+      else
+        AnalyseStandaloneDecl(ImplDecl);
     end;
 
     { After all unit-impl bodies are analysed, mark inline candidates. }
@@ -5277,10 +5343,34 @@ begin
     Self.LowerUnitSection(AUnit, True);
     if AUnit.InitStmts <> nil then
       for I := 0 to AUnit.InitStmts.Count - 1 do
-        AnalyseStmt(TASTStmt(AUnit.InitStmts.Items[I]));
+      begin
+        if FToolingMode then
+        begin
+          try
+            AnalyseStmt(TASTStmt(AUnit.InitStmts.Items[I]));
+          except
+            on E: ESemanticError do
+              ;
+          end;
+        end
+        else
+          AnalyseStmt(TASTStmt(AUnit.InitStmts.Items[I]));
+      end;
     if AUnit.FinalStmts <> nil then
       for I := 0 to AUnit.FinalStmts.Count - 1 do
-        AnalyseStmt(TASTStmt(AUnit.FinalStmts.Items[I]));
+      begin
+        if FToolingMode then
+        begin
+          try
+            AnalyseStmt(TASTStmt(AUnit.FinalStmts.Items[I]));
+          except
+            on E: ESemanticError do
+              ;
+          end;
+        end
+        else
+          AnalyseStmt(TASTStmt(AUnit.FinalStmts.Items[I]));
+      end;
 
     { Register + analyse anonymous-method thunks lifted during the body
       passes above.  Must run at unit scope (inside this try) so thunk
@@ -9589,7 +9679,17 @@ begin
     declarations, transferring the body so AnalyseMethodBodies can process it. }
   LinkClassMethodImpls(ABlock);
   LinkGenericClassMethodImpls(ABlock);
-  CheckClassMethodsImplemented(ABlock);
+  if FToolingMode then
+  begin
+    try
+      CheckClassMethodsImplemented(ABlock);
+    except
+      on E: ESemanticError do
+        ;
+    end;
+  end
+  else
+    CheckClassMethodsImplemented(ABlock);
   RepairEarlyGenericInstances();
   { Register standalone proc/func signatures before class method bodies so that
     methods can call free functions declared in the same block. }
@@ -15095,62 +15195,43 @@ begin
       class, and CollectCaptures threads Self through the hidden by-pointer
       capture params.  Only FCurrentMethodDecl is cleared — the nested
       routine is emitted as a standalone function, not a method body. }
-    if FToolingMode then
+    if FCurrentMethodDecl <> nil then
     begin
+      SavedClass       := FCurrentClass;
+      SavedMethodOwner := FCurrentMethodOwner;
+      SavedMethodDecl  := FCurrentMethodDecl;
+      FCurrentMethodDecl  := nil;
+      FInNestedOfMethod   := True;
       try
-        if FCurrentMethodDecl <> nil then
+        if FToolingMode then
         begin
-          SavedClass       := FCurrentClass;
-          SavedMethodOwner := FCurrentMethodOwner;
-          SavedMethodDecl  := FCurrentMethodDecl;
-          FCurrentMethodDecl  := nil;
-          FInNestedOfMethod   := True;
           try
             AnalyseStandaloneDecl(ADecl);
           except
             on E: ESemanticError do
               ;
           end;
-          FCurrentClass       := SavedClass;
-          FCurrentMethodOwner := SavedMethodOwner;
-          FCurrentMethodDecl  := SavedMethodDecl;
-          FInNestedOfMethod   := False;
         end
         else
-        begin
-          try
-            AnalyseStandaloneDecl(ADecl);
-          except
-            on E: ESemanticError do
-              ;
-          end;
-        end;
+          AnalyseStandaloneDecl(ADecl);
+      finally
+        FCurrentClass       := SavedClass;
+        FCurrentMethodOwner := SavedMethodOwner;
+        FCurrentMethodDecl  := SavedMethodDecl;
+        FInNestedOfMethod   := False;
+      end;
+    end
+    else if FToolingMode then
+    begin
+      try
+        AnalyseStandaloneDecl(ADecl);
       except
         on E: ESemanticError do
           ;
       end;
     end
     else
-    begin
-      if FCurrentMethodDecl <> nil then
-      begin
-        SavedClass       := FCurrentClass;
-        SavedMethodOwner := FCurrentMethodOwner;
-        SavedMethodDecl  := FCurrentMethodDecl;
-        FCurrentMethodDecl  := nil;
-        FInNestedOfMethod   := True;
-        try
-          AnalyseStandaloneDecl(ADecl);
-        finally
-          FCurrentClass       := SavedClass;
-          FCurrentMethodOwner := SavedMethodOwner;
-          FCurrentMethodDecl  := SavedMethodDecl;
-          FInNestedOfMethod   := False;
-        end;
-      end
-      else
-        AnalyseStandaloneDecl(ADecl);
-    end;
+      AnalyseStandaloneDecl(ADecl);
   end;
   { Each nested routine took its sibling callees' captures as its body was
     analysed (CollectCaptures).  A callee declared LATER (a forward call, or
@@ -16739,12 +16820,32 @@ procedure TSemanticAnalyser.AnalyseStmts(ABlock: TBlock);
 var
   I:         Int;
   PrevBlock: TBlock;
+  SavedLine, SavedCol, SavedDepth: Int;
 begin
   PrevBlock := FCurrentLocalBlock;
   FCurrentLocalBlock := ABlock;
   try
     for I := 0 to ABlock.Stmts.Count - 1 do
-      AnalyseStmt(TASTStmt(ABlock.Stmts.Items[I]));
+    begin
+      if FToolingMode then
+      begin
+        SavedLine := FUseLine;
+        SavedCol := FUseCol;
+        SavedDepth := FUseViewDepth;
+        try
+          AnalyseStmt(TASTStmt(ABlock.Stmts.Items[I]));
+        except
+          on E: ESemanticError do
+          begin
+            FUseLine := SavedLine;
+            FUseCol := SavedCol;
+            FUseViewDepth := SavedDepth;
+          end;
+        end;
+      end
+      else
+        AnalyseStmt(TASTStmt(ABlock.Stmts.Items[I]));
+    end;
   finally
     FCurrentLocalBlock := PrevBlock;
   end;
@@ -17714,7 +17815,7 @@ begin
     XRecv := TFieldAssignment(AStmt).RecordName;
     XMember := TFieldAssignment(AStmt).FieldName;
     AnalyseFieldAssignment(TFieldAssignment(AStmt));
-    if (FXref <> nil) and (TFieldAssignment(AStmt).MemberLine > 0) then
+    if ((FXref <> nil) or (FToolingFacts <> nil)) and (TFieldAssignment(AStmt).MemberLine > 0) then
     begin
       NoteMemberXref(TFieldAssignment(AStmt).MemberLine, TFieldAssignment(AStmt).MemberCol, XMember,
         XrefReceiverType(TFieldAssignment(AStmt).ObjExpr, XRecv), TFieldAssignment(AStmt).FieldInfo, nil);
@@ -17729,7 +17830,7 @@ begin
     XRecv := TMethodCallStmt(AStmt).ObjectName;
     XMember := TMethodCallStmt(AStmt).Name;
     AnalyseMethodCall(TMethodCallStmt(AStmt));
-    if FXref <> nil then
+    if (FXref <> nil) or (FToolingFacts <> nil) then
     begin
       XCall := TMethodCallStmt(AStmt);
       if XCall.IsProcFieldCall then
@@ -21574,12 +21675,17 @@ begin
     covers nil-literal, class subtypes, untyped-Pointer compatibility,
     enum/integer crossover, procedural-type signature compatibility,
     and similar.  Cost 1 (widening). }
+  Inc(FSuppressToolingDiag);
   try
-    CheckTypesMatch(AParam, AArg, '', 0, 0);
-    Result := 1;
-  except
-    on E: ESemanticError do
-      Result := 0;
+    try
+      CheckTypesMatch(AParam, AArg, '', 0, 0);
+      Result := 1;
+    except
+      on E: ESemanticError do
+        Result := 0;
+    end;
+  finally
+    Dec(FSuppressToolingDiag);
   end;
 end;
 
@@ -24890,7 +24996,7 @@ begin
   begin
     SetUsePos(AExpr.Line, AExpr.Col);
   end;
-  if FXref = nil then
+  if (FXref = nil) and (FToolingFacts = nil) then
   begin
     Result := Self.AnalyseExprCore(AExpr);
     Self.NoteRoutineUse(AExpr);
