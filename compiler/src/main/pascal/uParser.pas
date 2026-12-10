@@ -39,10 +39,15 @@ unit uParser;
 interface
 
 uses
-  SysUtils, Classes, contnrs, uLexer, uAST, uSymbolTable, uStrCompat;
+  SysUtils, Classes, contnrs, Generics.Collections, uLexer, uAST, uSymbolTable, uStrCompat;
 
 type
   EParseError = class(Exception);
+
+  TParserDiagnostic = record
+    Code, Message: string;
+    Line, Col, StartOffset, EndOffset: Int;
+  end;
 
   TParser = class
   private
@@ -66,6 +71,8 @@ type
                                   which is designed yet. }
 
     { Record a 'link library X' dependency on the unit/program being parsed. }
+    FToolingMode: Boolean;
+    FDiagnostics: TList<TParserDiagnostic>;
     procedure AddLinkLib(const ALibName: string; ALine, ACol: Int);
     function  IsUsedUnit(const AName: string): Boolean;
     function  IsUnitPrefix(const AName: string): Boolean;
@@ -258,6 +265,13 @@ type
   public
     constructor Create(ALexer: TLexer);
     destructor Destroy; override;
+    property ToolingMode: Boolean read FToolingMode write FToolingMode;
+    property Diagnostics: TList<TParserDiagnostic> read FDiagnostics;
+    function ParseTooling: TProgram;
+    function ParseUnitTooling: TUnit;
+    procedure RecordError(const ACode, AMsg: string; ALine, ACol, AStart, AEnd: Int);
+    procedure SynchronizeDecl;
+    procedure SynchronizeStmt;
     function Parse: TProgram;
     function ParseUnit: TUnit;
     { True iff the primed first token is `unit` — caller forks to
@@ -272,6 +286,8 @@ begin
   inherited Create();
   FLexer      := ALexer;
   FUsedUnits  := TStringList.Create();
+  FDiagnostics := TList<TParserDiagnostic>.Create();
+  FToolingMode := False;
   { 'System' is implicitly used by every compilation unit. }
   FUsedUnits.Add('System');
   FCurrent    := FLexer.Next();
@@ -282,7 +298,92 @@ end;
 destructor TParser.Destroy;
 begin
   FUsedUnits.Free();
+  FDiagnostics.Free();
   inherited Destroy();
+end;
+
+function TParser.ParseTooling: TProgram;
+begin
+  FToolingMode := True;
+  try
+    Result := ParseProgram();
+  except
+    on E: EParseError do
+    begin
+      RecordError('PAR999', E.Message, FCurrent.Line, FCurrent.Col, FCurrent.ByteStart, FCurrent.ByteEnd);
+      if Result = nil then
+      begin
+        Result := TProgram.Create();
+        Result.StartOffset := FCurrent.ByteStart;
+        Result.EndOffset := FCurrent.ByteEnd;
+      end;
+    end;
+  end;
+end;
+
+function TParser.ParseUnitTooling: TUnit;
+begin
+  FToolingMode := True;
+  try
+    Result := ParseUnit();
+  except
+    on E: EParseError do
+    begin
+      RecordError('PAR999', E.Message, FCurrent.Line, FCurrent.Col, FCurrent.ByteStart, FCurrent.ByteEnd);
+      if Result = nil then
+      begin
+        Result := TUnit.Create();
+        Result.StartOffset := FCurrent.ByteStart;
+        Result.EndOffset := FCurrent.ByteEnd;
+      end;
+    end;
+  end;
+end;
+
+procedure TParser.RecordError(const ACode, AMsg: string; ALine, ACol, AStart, AEnd: Int);
+var
+  Diag: TParserDiagnostic;
+begin
+  Diag.Code := ACode;
+  Diag.Message := AMsg;
+  Diag.Line := ALine;
+  Diag.Col := ACol;
+  Diag.StartOffset := AStart;
+  Diag.EndOffset := AEnd;
+  FDiagnostics.Add(Diag);
+end;
+
+procedure TParser.SynchronizeDecl;
+begin
+  if FCurrent.Kind <> tkEOF then
+    Advance();
+  while FCurrent.Kind <> tkEOF do
+  begin
+    case FCurrent.Kind of
+      tkSemicolon, tkProcedure, tkFunction, tkConstructor, tkDestructor,
+      tkType, tkVar, tkThreadVar, tkConst, tkUses, tkImplementation,
+      tkInitialization, tkFinalization, tkBegin, tkEnd:
+        Exit;
+    else
+      Advance();
+    end;
+  end;
+end;
+
+procedure TParser.SynchronizeStmt;
+begin
+  if FCurrent.Kind <> tkEOF then
+    Advance();
+  while FCurrent.Kind <> tkEOF do
+  begin
+    case FCurrent.Kind of
+      tkSemicolon, tkEnd, tkElse, tkUntil, tkExcept, tkFinally,
+      tkProcedure, tkFunction, tkImplementation:
+        Exit;
+    else
+      Advance();
+    end;
+  end;
 end;
 
 procedure TParser.Advance;
@@ -1076,6 +1177,15 @@ var
 begin
   if FCurrent.Kind <> AKind then
   begin
+    if FToolingMode and (AKind = tkSemicolon) and
+       (FCurrent.Kind in [tkProcedure, tkFunction, tkConstructor, tkDestructor,
+         tkEnd, tkElse, tkUntil, tkFinally, tkExcept, tkImplementation,
+         tkBegin, tkType, tkVar, tkConst, tkEOF]) then
+    begin
+      RecordError('PAR001', 'Missing semicolon '';''', FCurrent.Line, FCurrent.Col, FCurrent.ByteStart, FCurrent.ByteEnd);
+      Exit;
+    end;
+
     Self.RejectForeignConstruct();
     Self.RejectGlobalOperator();
     gotName := TokenKindName(FCurrent.Kind);
@@ -1083,6 +1193,13 @@ begin
       gotDetail := ' (''' + FCurrent.Value + ''')'
     else
       gotDetail := '';
+
+    if FToolingMode then
+    begin
+      RecordError('PAR003', Format('Expected ''%s'' but got ''%s''%s', [TokenKindName(AKind), gotName, gotDetail]),
+        FCurrent.Line, FCurrent.Col, FCurrent.ByteStart, FCurrent.ByteEnd);
+    end;
+
     raise EParseError.Create(Format(
       'Expected ''%s'' but got ''%s''%s at line %d col %d in %s',
       [TokenKindName(AKind), gotName, gotDetail,
@@ -1208,11 +1325,14 @@ begin
 end;
 
 function TParser.ParseBlock: TBlock;
+var
+  PrevOffset: Int;
 begin
   Result := TBlock.Create();
   try
     Result.Line := FCurrent.Line;
     Result.Col  := FCurrent.Col;
+    Result.StartOffset := FCurrent.ByteStart;
 
     { Accept any number of type/var/procedure/function sections in any order,
       as required when concatenating multiple Pascal units into one file. }
@@ -1221,23 +1341,61 @@ begin
           Check(tkConstructor) or Check(tkDestructor) or
           AtClassOperator() or AtClassKeywordMember() or
           (Check(tkIdent) and SameText(FCurrent.Value, 'static') and
-           (PeekKind() in [tkFunction, tkProcedure])) do
+           (PeekKind() in [tkFunction, tkProcedure])) or
+          (FToolingMode and not (Check(tkBegin) or Check(tkEOF))) do
     begin
-      if AtClassKeywordMember() then
-        RejectClassKeywordMember();
-      if Check(tkType) then
-        ParseTypeSection(Result)
-      else if Check(tkVar) or Check(tkThreadVar) then
-        ParseVarBlock(Result)
-      else if Check(tkConst) then
-        ParseConstBlock(Result.ConstDecls, Result.Decls)
+      PrevOffset := FCurrent.ByteStart;
+      if FToolingMode then
+      begin
+        try
+          if AtClassKeywordMember() then
+            RejectClassKeywordMember();
+          if Check(tkType) then
+            ParseTypeSection(Result)
+          else if Check(tkVar) or Check(tkThreadVar) then
+            ParseVarBlock(Result)
+          else if Check(tkConst) then
+            ParseConstBlock(Result.ConstDecls, Result.Decls)
+          else if Check(tkProcedure) or Check(tkFunction) or Check(tkConstructor) or Check(tkDestructor) or
+                   AtClassOperator() or AtClassKeywordMember() or
+                   (Check(tkIdent) and SameText(FCurrent.Value, 'static') and (PeekKind() in [tkFunction, tkProcedure])) then
+            ParseStandaloneDecl(Result)
+          else
+          begin
+            RecordError('PAR004', Format('Unexpected token ''%s'' in block declaration', [FCurrent.Value]),
+              FCurrent.Line, FCurrent.Col, FCurrent.ByteStart, FCurrent.ByteEnd);
+            SynchronizeDecl();
+          end;
+        except
+          on E: EParseError do
+          begin
+            RecordError('PAR997', E.Message, FCurrent.Line, FCurrent.Col, FCurrent.ByteStart, FCurrent.ByteEnd);
+            SynchronizeDecl();
+          end;
+        end;
+      end
       else
-        ParseStandaloneDecl(Result);
+      begin
+        if AtClassKeywordMember() then
+          RejectClassKeywordMember();
+        if Check(tkType) then
+          ParseTypeSection(Result)
+        else if Check(tkVar) or Check(tkThreadVar) then
+          ParseVarBlock(Result)
+        else if Check(tkConst) then
+          ParseConstBlock(Result.ConstDecls, Result.Decls)
+        else
+          ParseStandaloneDecl(Result);
+      end;
+
+      if FToolingMode and (FCurrent.ByteStart = PrevOffset) and (FCurrent.Kind <> tkEOF) then
+        Advance();
     end;
 
     Expect(tkBegin);
     ParseStmtList(Result);
     Expect(tkEnd);
+    Result.EndOffset := FCurrent.ByteEnd;
   except
     Result.Free();
     raise;
@@ -4314,16 +4472,50 @@ end;
 procedure TParser.ParseStmtList(ABlock: TBlock);
 var
   Stmt: TASTStmt;
+  PrevOffset: Int;
 begin
   while not (Check(tkEnd) or Check(tkEOF) or Check(tkElse)) do
   begin
-    Stmt := ParseStmt();
-    if Stmt <> nil then
-      ABlock.Stmts.Add(Stmt);
-    if Check(tkSemicolon) then
-      Advance()
+    PrevOffset := FCurrent.ByteStart;
+    if FToolingMode then
+    begin
+      try
+        Stmt := ParseStmt();
+        if Stmt <> nil then
+          ABlock.Stmts.Add(Stmt);
+        if Check(tkSemicolon) then
+          Advance()
+        else
+          Break;
+      except
+        on E: EParseError do
+        begin
+          RecordError('PAR998', E.Message, FCurrent.Line, FCurrent.Col, FCurrent.ByteStart, FCurrent.ByteEnd);
+          var ErrStmt: TErrorStmt;
+          ErrStmt := TErrorStmt.Create();
+          ErrStmt.Line := FCurrent.Line;
+          ErrStmt.Col := FCurrent.Col;
+          ErrStmt.StartOffset := FCurrent.ByteStart;
+          ErrStmt.EndOffset := FCurrent.ByteEnd;
+          ErrStmt.ErrorMessage := E.Message;
+          ABlock.Stmts.Add(ErrStmt);
+          SynchronizeStmt();
+        end;
+      end;
+    end
     else
-      Break;
+    begin
+      Stmt := ParseStmt();
+      if Stmt <> nil then
+        ABlock.Stmts.Add(Stmt);
+      if Check(tkSemicolon) then
+        Advance()
+      else
+        Break;
+    end;
+
+    if FToolingMode and (FCurrent.ByteStart = PrevOffset) and (FCurrent.Kind <> tkEOF) then
+      Advance();
   end;
 end;
 
@@ -7650,9 +7842,27 @@ begin
     begin
       Advance();  { consume '.' }
       if not Check(tkIdent) then
+      begin
+        if FToolingMode then
+        begin
+          RecordError('PAR002', 'Expected member identifier after ''.''', FCurrent.Line, FCurrent.Col, FCurrent.ByteStart, FCurrent.ByteEnd);
+          var ErrExpr: TErrorExpr;
+          ErrExpr := TErrorExpr.Create();
+          ErrExpr.Line := Result.Line;
+          ErrExpr.Col := Result.Col;
+          ErrExpr.StartOffset := Result.StartOffset;
+          ErrExpr.EndOffset := FCurrent.ByteEnd;
+          ErrExpr.ErrorMessage := 'Expected member identifier after ''.''';
+          ErrExpr.ReceiverExpr := Result;
+          Result := nil;
+          ErrExpr.IsIncompleteMember := True;
+          Result := ErrExpr;
+          Exit;
+        end;
         raise EParseError.Create(Format(
           'Expected field or method name at line %d col %d in %s',
           [FCurrent.Line, FCurrent.Col, FLexer.Filename]));
+      end;
       SecondName := FCurrent.Value;
       SecondLine := FCurrent.Line;
       SecondCol := FCurrent.Col;
