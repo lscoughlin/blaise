@@ -22,7 +22,7 @@ interface
 
 uses
   SysUtils, Classes, contnrs, uAST, uSymbolTable, uStrCompat,
-  uUnitInterface, uLexer, uParser;
+  uUnitInterface, uLexer, uParser, uToolingFacts;
 
 type
   ESemanticError = class(Exception);
@@ -1777,7 +1777,7 @@ var
 implementation
 
 uses
-  blaise.codegen, blaise.codegen.target, uToolingFacts;
+  blaise.codegen, blaise.codegen.target;
 
 { The convention a routine is called with: the C one when it is declared
   cdecl or binds a named library (external '<lib>', D6), else the Blaise
@@ -2248,10 +2248,10 @@ procedure TSemanticAnalyser.SemanticErrorInView(const AMsg: string;
 var
   Msg: string;
   View: TGenericViewFrame;
+  D: TToolingDiagnostic;
 begin
   if FToolingFacts <> nil then
   begin
-    var D: TToolingDiagnostic;
     D.Code := 'E_SEMANTIC';
     D.Message := AMsg;
     D.UnitName := FCurrentUnitName;
@@ -2369,10 +2369,10 @@ end;
 procedure TSemanticAnalyser.SemanticWarning(const AMsg: string; ALine, ACol: Int);
 var
   Full: string;
+  D: TToolingDiagnostic;
 begin
   if FToolingFacts <> nil then
   begin
-    var D: TToolingDiagnostic;
     D.Code := 'W_SEMANTIC';
     D.Message := AMsg;
     D.UnitName := FCurrentUnitName;
@@ -4028,9 +4028,61 @@ begin
 end;
 
 procedure TSemanticAnalyser.CollectToolingFacts(AUnit: TUnit; AProg: TProgram);
+var
+  Block: TBlock;
+  I: Int;
+  TD: TTypeDecl;
+  Decl: TToolingDecl;
+  Rel: TToolingTypeRel;
 begin
   if FToolingFacts = nil then
     Exit;
+  Block := nil;
+  if AProg <> nil then
+    Block := AProg.Block
+  else if AUnit <> nil then
+  begin
+    if AUnit.IntfBlock <> nil then
+      Block := AUnit.IntfBlock;
+  end;
+  if Block = nil then
+    Exit;
+
+  for I := 0 to Block.TypeDecls.Count - 1 do
+  begin
+    TD := TTypeDecl(Block.TypeDecls.Items[I]);
+    Decl.DeclKey := FToolingFacts.MakeDeclKey(FCurrentUnitName, '', 'type', TD.Name, '');
+    Decl.UnitName := FCurrentUnitName;
+    Decl.FileName := FToolingFileName;
+    Decl.Name := TD.Name;
+    Decl.Line := TD.Line;
+    Decl.Col := TD.Col;
+    Decl.IsInterfaceSection := (AUnit <> nil) and (AUnit.IntfBlock = Block);
+    if TD.Def is TClassTypeDef then
+    begin
+      Decl.Kind := tdkClass;
+      var CT := TClassTypeDef(TD.Def);
+      if CT.ParentName <> '' then
+      begin
+        Rel.SubTypeKey := Decl.DeclKey;
+        Rel.SuperTypeKey := FToolingFacts.MakeDeclKey(FCurrentUnitName, '', 'type', CT.ParentName, '');
+        Rel.SubName := TD.Name;
+        Rel.SuperName := CT.ParentName;
+        Rel.UnitName := FCurrentUnitName;
+        Rel.IsInterfaceImpl := False;
+        FToolingFacts.AddTypeRel(Rel);
+      end;
+    end
+    else if TD.Def is TRecordTypeDef then
+      Decl.Kind := tdkRecord
+    else if TD.Def is TInterfaceTypeDef then
+      Decl.Kind := tdkInterface
+    else if TD.Def is TEnumTypeDef then
+      Decl.Kind := tdkEnum
+    else
+      Decl.Kind := tdkType;
+    FToolingFacts.AddDecl(Decl);
+  end;
 end;
 
 procedure TSemanticAnalyser.AnalyseTooling(AProg: TProgram; AUnit: TUnit);
@@ -4504,10 +4556,10 @@ procedure TSemanticAnalyser.NoteXref(ALine, ACol: Int; const AName, AKind, AUnit
 var
   Key, Q, U, Base: string;
   N, Lt, Gt: Int;
+  Ref: TToolingRef;
 begin
   if FToolingFacts <> nil then
   begin
-    var Ref: TToolingRef;
     Ref.UnitName := FCurrentUnitName;
     Ref.FileName := FToolingFileName;
     Ref.Name := AName;
@@ -4550,7 +4602,7 @@ var
   S: TScope;
   Q, U: string;
 begin
-  if (FXref = nil) or (ASym = nil) then
+  if ((FXref = nil) and (FToolingFacts = nil)) or (ASym = nil) then
     Exit;
   if (ASym.Kind in [skParameter, skVarParameter]) or
      ((ASym.Kind = skVariable) and not ASym.IsGlobal) then
@@ -4654,7 +4706,7 @@ var
   Sym: TSymbol;
   I: Int;
 begin
-  if (FXref = nil) or (ALine <= 0) then
+  if ((FXref = nil) and (FToolingFacts = nil)) or (ALine <= 0) then
     Exit;
   N := AName;
   I := Pos('<', N);
@@ -13275,7 +13327,19 @@ begin
     else
       Continue;
     for J := 0 to Methods.Count - 1 do
-      AnalyseMethodDecl(TMethodDecl(Methods.Items[J]), RT);
+    begin
+      if FToolingMode then
+      begin
+        try
+          AnalyseMethodDecl(TMethodDecl(Methods.Items[J]), RT);
+        except
+          on E: ESemanticError do
+            ;
+        end;
+      end
+      else
+        AnalyseMethodDecl(TMethodDecl(Methods.Items[J]), RT);
+    end;
   end;
 end;
 
@@ -15031,24 +15095,62 @@ begin
       class, and CollectCaptures threads Self through the hidden by-pointer
       capture params.  Only FCurrentMethodDecl is cleared — the nested
       routine is emitted as a standalone function, not a method body. }
-    if FCurrentMethodDecl <> nil then
+    if FToolingMode then
     begin
-      SavedClass       := FCurrentClass;
-      SavedMethodOwner := FCurrentMethodOwner;
-      SavedMethodDecl  := FCurrentMethodDecl;
-      FCurrentMethodDecl  := nil;
-      FInNestedOfMethod   := True;
       try
-        AnalyseStandaloneDecl(ADecl);
-      finally
-        FCurrentClass       := SavedClass;
-        FCurrentMethodOwner := SavedMethodOwner;
-        FCurrentMethodDecl  := SavedMethodDecl;
-        FInNestedOfMethod   := False;
+        if FCurrentMethodDecl <> nil then
+        begin
+          SavedClass       := FCurrentClass;
+          SavedMethodOwner := FCurrentMethodOwner;
+          SavedMethodDecl  := FCurrentMethodDecl;
+          FCurrentMethodDecl  := nil;
+          FInNestedOfMethod   := True;
+          try
+            AnalyseStandaloneDecl(ADecl);
+          except
+            on E: ESemanticError do
+              ;
+          end;
+          FCurrentClass       := SavedClass;
+          FCurrentMethodOwner := SavedMethodOwner;
+          FCurrentMethodDecl  := SavedMethodDecl;
+          FInNestedOfMethod   := False;
+        end
+        else
+        begin
+          try
+            AnalyseStandaloneDecl(ADecl);
+          except
+            on E: ESemanticError do
+              ;
+          end;
+        end;
+      except
+        on E: ESemanticError do
+          ;
       end;
     end
     else
-      AnalyseStandaloneDecl(ADecl);
+    begin
+      if FCurrentMethodDecl <> nil then
+      begin
+        SavedClass       := FCurrentClass;
+        SavedMethodOwner := FCurrentMethodOwner;
+        SavedMethodDecl  := FCurrentMethodDecl;
+        FCurrentMethodDecl  := nil;
+        FInNestedOfMethod   := True;
+        try
+          AnalyseStandaloneDecl(ADecl);
+        finally
+          FCurrentClass       := SavedClass;
+          FCurrentMethodOwner := SavedMethodOwner;
+          FCurrentMethodDecl  := SavedMethodDecl;
+          FInNestedOfMethod   := False;
+        end;
+      end
+      else
+        AnalyseStandaloneDecl(ADecl);
+    end;
   end;
   { Each nested routine took its sibling callees' captures as its body was
     analysed (CollectCaptures).  A callee declared LATER (a forward call, or

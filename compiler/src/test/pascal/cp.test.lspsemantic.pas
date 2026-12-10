@@ -20,6 +20,7 @@ type
     procedure TestToolingFacts_DeclKeysAndTypeRels;
     procedure TestToolingFacts_ErrorRecoveryAndDiagnostics;
     procedure TestToolingFacts_MissingUnitHint;
+    procedure TestToolingFacts_MultiRoutineErrorResilience;
   end;
 
 implementation
@@ -137,6 +138,49 @@ begin
   try
     Sem.AnalyseTooling(Prog, nil);
     AssertTrue('Diagnostics captured', Facts.Diagnostics.Count > 0);
+  finally
+    Facts.Free();
+    Sem.Free();
+    Prog.Free();
+    P.Free();
+    L.Free();
+  end;
+end;
+
+procedure TLspSemanticTests.TestToolingFacts_MultiRoutineErrorResilience;
+var
+  Src: string;
+  L: TLexer;
+  P: TParser;
+  Prog: TProgram;
+  Sem: TSemanticAnalyser;
+  Facts: TToolingFacts;
+begin
+  Src := 'program testprog;' + #10 +
+         'procedure BadProc();' + #10 +
+         'var X: Integer;' + #10 +
+         'begin' + #10 +
+         '  X := ''error'';' + #10 +
+         'end;' + #10 +
+         'procedure GoodProc();' + #10 +
+         'var Y: Integer;' + #10 +
+         'begin' + #10 +
+         '  Y := 42;' + #10 +
+         'end;' + #10 +
+         'begin' + #10 +
+         '  BadProc();' + #10 +
+         '  GoodProc();' + #10 +
+         'end.';
+  L := TLexer.Create(Src, 'test.pas');
+  P := TParser.Create(L);
+  Prog := P.ParseProgram();
+  Sem := TSemanticAnalyser.Create();
+  Facts := TToolingFacts.Create();
+  Sem.ToolingFacts := Facts;
+  Sem.ToolingFileName := 'test.pas';
+  try
+    Sem.AnalyseTooling(Prog, nil);
+    AssertTrue('Diagnostics recorded for BadProc', Facts.Diagnostics.Count > 0);
   finally
     Facts.Free();
     Sem.Free();
