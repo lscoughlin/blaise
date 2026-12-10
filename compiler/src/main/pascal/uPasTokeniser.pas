@@ -179,7 +179,9 @@ begin
   FToken.Line := 1;
   FToken.Column := 1;
   FToken.Len := 0;
-  FToken.TextStart := 1
+  FToken.TextStart := 1;
+  FToken.ByteStart := 0;
+  FToken.ByteEnd := 0
 end;
 
 function TFpgPascalTokeniser.Peek: Int;

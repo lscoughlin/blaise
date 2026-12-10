@@ -198,45 +198,93 @@ begin
   if AName = '' then Exit;
   Target := LowerCase(AName + AExt);
 
-  for I := 0 to FSearchPaths.Count - 1 do
+  if FSearchPaths <> nil then
   begin
-    Base := IncludeTrailingPathDelimiter(FSearchPaths.Strings[I]);
-
-    { Fast path: the two spellings that cover almost every real lookup — the
-      all-lowercase Blaise convention and the name exactly as written.  These
-      cost one stat each and skip reading the directory entirely. }
-    Path := Base + LowerCase(AName) + AExt;
-    if (FSourceProvider <> nil) and FSourceProvider.SourceExists(Path) then Exit(Path);
-    if FileExists(Path) then Exit(Path);
-    Path := Base + AName + AExt;
-    if (FSourceProvider <> nil) and FSourceProvider.SourceExists(Path) then Exit(Path);
-    if FileExists(Path) then Exit(Path);
-
-    { Slow path: Pascal identifiers are case-insensitive, so a file whose name
-      differs from the uses-clause spelling only in case is still the unit we
-      want (GH #194) — e.g. `uses uTeSt2` must find UTest2.pas.  There are
-      2^N such spellings, so guessing cannot work: read the directory and
-      compare case-insensitively.  Only reached when the two cheap probes
-      miss, which on a conventional tree is the not-found case. }
-    Ents  := ListDir(ExcludeTrailingPathDelimiter(Base));
-    Start := 0;
-    while Start <= Length(Ents) - 1 do
+    for I := 0 to FSearchPaths.Count - 1 do
     begin
-      NL := StrPos(#10, StrCopyTail(Ents, Start));
-      if NL < 0 then
+      Base := IncludeTrailingPathDelimiter(FSearchPaths.Strings[I]);
+
+      { When a SourceProvider overlay is attached, check it before disk for
+        both exact-case and all-lowercase spellings in this search directory. }
+      if FSourceProvider <> nil then
       begin
-        Ent   := StrCopyTail(Ents, Start);
-        Start := Length(Ents)
-      end
-      else
-      begin
-        Ent   := StrCopyFrom(Ents, Start, NL);
-        Start := Start + NL + 1
+        Path := Base + AName + AExt;
+        if FSourceProvider.SourceExists(Path) then
+        begin
+          Result := Path;
+          Exit;
+        end;
+        Path := Base + LowerCase(AName) + AExt;
+        if FSourceProvider.SourceExists(Path) then
+        begin
+          Result := Path;
+          Exit;
+        end;
       end;
-      if (Ent <> '') and (LowerCase(Ent) = Target) then
-        Exit(Base + Ent)
-    end
-  end
+
+      { Fast path: the two spellings that cover almost every real lookup — the
+        all-lowercase Blaise convention and the name exactly as written.  These
+        cost one stat each and skip reading the directory entirely. }
+      Path := Base + LowerCase(AName) + AExt;
+      if FileExists(Path) then
+      begin
+        Result := Path;
+        Exit;
+      end;
+      Path := Base + AName + AExt;
+      if FileExists(Path) then
+      begin
+        Result := Path;
+        Exit;
+      end;
+
+      { Slow path: Pascal identifiers are case-insensitive, so a file whose name
+        differs from the uses-clause spelling only in case is still the unit we
+        want (GH #194) — e.g. `uses uTeSt2` must find UTest2.pas.  There are
+        2^N such spellings, so guessing cannot work: read the directory and
+        compare case-insensitively.  Only reached when the two cheap probes
+        miss, which on a conventional tree is the not-found case. }
+      Ents  := ListDir(ExcludeTrailingPathDelimiter(Base));
+      Start := 0;
+      while Start <= Length(Ents) - 1 do
+      begin
+        NL := StrPos(#10, StrCopyTail(Ents, Start));
+        if NL < 0 then
+        begin
+          Ent   := StrCopyTail(Ents, Start);
+          Start := Length(Ents)
+        end
+        else
+        begin
+          Ent   := StrCopyFrom(Ents, Start, NL);
+          Start := Start + NL + 1
+        end;
+        if (Ent <> '') and (LowerCase(Ent) = Target) then
+        begin
+          Result := Base + Ent;
+          Exit;
+        end;
+      end
+    end;
+  end;
+
+  { Bare-name fallback in SourceProvider when FSearchPaths is empty or the
+    unit was not found under any search directory. }
+  if FSourceProvider <> nil then
+  begin
+    Path := AName + AExt;
+    if FSourceProvider.SourceExists(Path) then
+    begin
+      Result := Path;
+      Exit;
+    end;
+    Path := LowerCase(AName) + AExt;
+    if FSourceProvider.SourceExists(Path) then
+    begin
+      Result := Path;
+      Exit;
+    end;
+  end;
 end;
 
 function TUnitLoader.Locate(const AName: string): string;
@@ -312,6 +360,13 @@ begin
   SrcPath := Locate(AName);
   if SrcPath <> '' then
   begin
+    { Never trust a cached .o/.bif from disk when an in-memory SourceProvider
+      overlay supplies this unit's source. }
+    if (FSourceProvider <> nil) and FSourceProvider.SourceExists(SrcPath) then
+    begin
+      Result := False;
+      Exit;
+    end;
     { Source available — hash decides.  An empty SourceHash on the
       iface means it was written before this format extension; treat
       as a forced miss so the source-compile path takes over. }
@@ -630,7 +685,7 @@ begin
   begin
     try
       Ok := False;
-      if FSourceProvider <> nil then
+      if (FSourceProvider <> nil) and FSourceProvider.SourceExists(SrcPath) then
         Ok := FSourceProvider.ReadSource(SrcPath, Text);
       if Ok then
         Result := SourceHashWithEmbeds(Text, SrcPath, FDefines)
@@ -728,6 +783,7 @@ end;
 
 function TUnitLoader.WouldRecompileFromSource(const AName: string): Boolean;
 var
+  SrcPath: string;
   ObjPath: string;
   Iface:   TUnitInterface;
 begin
@@ -742,15 +798,32 @@ begin
     settled, so its recorded outcome is used instead of re-probing. }
   Result := False;
   if IsBuiltin(AName) then Exit;
-  if FSourceLoadedNames.IndexOf(AName) >= 0 then Exit(True);
-  if FLoadedNames.IndexOf(AName) >= 0 then Exit(False);
+  if FSourceLoadedNames.IndexOf(AName) >= 0 then
+  begin
+    Result := True;
+    Exit;
+  end;
+  if FLoadedNames.IndexOf(AName) >= 0 then
+  begin
+    Result := False;
+    Exit;
+  end;
 
-  if (FSourceProvider <> nil) and (Locate(AName) <> '') and FSourceProvider.SourceExists(Locate(AName)) then
-    Exit(True);
+  SrcPath := Locate(AName);
+  if (FSourceProvider <> nil) and (SrcPath <> '') and
+     FSourceProvider.SourceExists(SrcPath) then
+  begin
+    Result := True;
+    Exit;
+  end;
 
   { No source to recompile from — whatever cache exists is the only option,
     exactly as the cached-iface path concludes. }
-  if Locate(AName) = '' then Exit(False);
+  if SrcPath = '' then
+  begin
+    Result := False;
+    Exit;
+  end;
 
   ObjPath := LocateObject(AName);
   if ObjPath = '' then Exit(True);   { source but no object — must compile it }
@@ -768,6 +841,7 @@ procedure TUnitLoader.LoadTransitive(const AName: string);
 var
   Path:       string;
   ObjPath:    string;
+  HasOverlay: Boolean;
   Iface:      TUnitInterface;
   U:          TUnit;
   I:          Int;
@@ -790,14 +864,27 @@ begin
     Exit;
   end;
 
+  { When a SourceProvider overlay supplies this unit, always parse from the
+    overlay and never reuse a stale cached .o/.bif from disk. }
+  HasOverlay := False;
+  Path := '';
+  if FSourceProvider <> nil then
+  begin
+    Path := Locate(AName);
+    if (Path <> '') and FSourceProvider.SourceExists(Path) then
+      HasOverlay := True;
+  end;
+
   { Auto-discovery: prefer a pre-built '<name>.o' on the search path
     when it carries an embedded iface section.  The .o + embedded
     .bif are inseparable, so no mismatch risk.  When found, recurse
     into the iface's UsedUnits (which the .bif carries) instead of
     parsing the .pas. }
-  ObjPath := LocateObject(AName);
-  if ObjPath <> '' then
+  if not HasOverlay then
   begin
+    ObjPath := LocateObject(AName);
+    if ObjPath <> '' then
+    begin
     Iface := LoadIfaceFromObject(ObjPath);
     if Iface <> nil then
     begin
@@ -905,9 +992,10 @@ begin
       if Iface <> nil then
         Exit;   { cached path taken — done.  Otherwise fall through to source. }
     end;
+    end;
+    Path := Locate(AName);
   end;
 
-  Path := Locate(AName);
   if Path = '' then
     raise EUnitNotFound.Create(Format(
       'Unit ''%s'' not found in search paths', [AName]));
