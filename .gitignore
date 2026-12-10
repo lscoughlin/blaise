@@ -32,6 +32,13 @@ target/
 *.ipr
 *.iws
 
+# clarity (the index is local; the config is shared)
+.clarity/*
+!.clarity/config.yaml
+
+# codegraph
+.codegraph/
+
 # macOS
 .DS_Store
 .AppleDouble
