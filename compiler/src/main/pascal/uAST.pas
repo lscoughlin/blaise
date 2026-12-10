@@ -19,6 +19,12 @@ type
   public
     Line: Int;
     Col:  Int;
+    StartOffset: Int;
+    EndOffset: Int;
+    NameStart: Int;
+    NameEnd: Int;
+    IsRecovered: Boolean;
+    constructor Create;
   end;
 
   { ------------------------------------------------------------------ }
@@ -309,6 +315,21 @@ type
   { ------------------------------------------------------------------ }
 
   TASTStmt = class(TASTNode);
+
+  TErrorExpr = class(TASTExpr)
+  public
+    ErrorMessage: string;
+    ReceiverExpr: TASTExpr; { owned }
+    IsIncompleteMember: Boolean;
+    destructor Destroy; override;
+  end;
+
+  TErrorStmt = class(TASTStmt)
+  public
+    ErrorMessage: string;
+    PartialExpr: TASTExpr; { owned }
+    destructor Destroy; override;
+  end;
 
   TAssignment = class(TASTStmt)
   public
@@ -1865,6 +1886,34 @@ begin
   else
     Result := okNone;
   end;
+end;
+
+{ TASTNode }
+
+constructor TASTNode.Create;
+begin
+  inherited Create();
+  StartOffset := -1;
+  EndOffset   := -1;
+  NameStart   := -1;
+  NameEnd     := -1;
+  IsRecovered := False;
+end;
+
+{ TErrorExpr }
+
+destructor TErrorExpr.Destroy;
+begin
+  ReceiverExpr.Free();
+  inherited Destroy();
+end;
+
+{ TErrorStmt }
+
+destructor TErrorStmt.Destroy;
+begin
+  PartialExpr.Free();
+  inherited Destroy();
 end;
 
 { TIfStmt }
