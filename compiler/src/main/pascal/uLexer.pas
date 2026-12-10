@@ -15,7 +15,7 @@ unit uLexer;
 interface
 
 uses
-  SysUtils, Classes, Contnrs,   { Contnrs — TObjectList (the FPending queue) }
+  SysUtils, Classes, Contnrs, Generics.Collections,   { Contnrs — TObjectList (the FPending queue) }
   streams, uPasTokeniser, uStrCompat;
 
 type
@@ -165,6 +165,8 @@ type
     Value: string;
     Line:  Int;
     Col:   Int;
+    ByteStart: Int;
+    ByteEnd: Int;
   end;
 
   TLexer = class
@@ -182,6 +184,7 @@ type
       into the unit's source hash so editing an asset invalidates the
       cached .o exactly as editing the source does. }
     FEmbedded:     TStringList;
+    FDiscoverEmbedsOnly: Boolean;
     FSourceProvider: ISourceProvider;
     FToolingMode: Boolean;
     FTrivia: TList<TLexTrivia>;
@@ -1052,6 +1055,10 @@ begin
     Result.Value := PT.Value;
     Result.Line  := PT.Line;
     Result.Col   := PT.Col;
+    Result.ByteStart := PT.ByteStart;
+    Result.ByteEnd := PT.ByteEnd;
+    if FToolingMode then
+      Result.RawText := PT.Value;
     if FPendingIdx >= FPending.Count then
     begin
       FPending.Clear();
@@ -1120,6 +1127,10 @@ begin
 
   Result.Line := raw.Line;
   Result.Col  := raw.Column;
+  Result.ByteStart := raw.ByteStart;
+  Result.ByteEnd := raw.ByteEnd;
+  if FToolingMode then
+    Result.RawText := FTok.TokenText();
 
   case raw.Kind of
     fptkEOF:

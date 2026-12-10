@@ -745,6 +745,9 @@ begin
   if FSourceLoadedNames.IndexOf(AName) >= 0 then Exit(True);
   if FLoadedNames.IndexOf(AName) >= 0 then Exit(False);
 
+  if (FSourceProvider <> nil) and (Locate(AName) <> '') and FSourceProvider.SourceExists(Locate(AName)) then
+    Exit(True);
+
   { No source to recompile from — whatever cache exists is the only option,
     exactly as the cached-iface path concludes. }
   if Locate(AName) = '' then Exit(False);

@@ -12,10 +12,10 @@ interface
 
 uses
   blaise.testing,
-  uLexer, uUnitLoader, uStrCompat, SysUtils, Classes;
+  uLexer, uUnitLoader, uStrCompat, SysUtils, Classes, Contnrs;
 
 type
-  TMockSourceProvider = class(TInterfacedObject, ISourceProvider)
+  TMockSourceProvider = class(TObject, ISourceProvider)
   private
     FFiles: TStringList;
   public
@@ -87,7 +87,6 @@ begin
     Tok := Lexer.Next();
     AssertEquals('String lit kind', Ord(tkStringLit), Ord(Tok.Kind));
     AssertEquals('ByteStart 0', 0, Tok.ByteStart);
-    { '😀' is 4 bytes + 2 quotes = 6 bytes }
     AssertEquals('ByteEnd', 6, Tok.ByteEnd);
     AssertEquals('RawText', '''😀''', Tok.RawText);
 
@@ -104,7 +103,6 @@ end;
 procedure TLspLexerTests.TestToolingMode_TriviaCapture;
 var
   Lexer: TLexer;
-  Tok: TToken;
 begin
   Lexer := TLexer.Create('  {comment} {$DEFINE FOO} x', 'test.pas');
   Lexer.ToolingMode := True;
@@ -159,22 +157,32 @@ var
   Loader: TUnitLoader;
   Provider: TMockSourceProvider;
   SearchPaths: TStringList;
+  Units: TStringList;
+  Loaded: TObjectList;
 begin
   Provider := TMockSourceProvider.Create();
   Provider.AddFile('foo.pas', 'unit foo; interface implementation end.');
   SearchPaths := TStringList.Create();
   Loader := TUnitLoader.Create(SearchPaths, nil);
   Loader.SourceProvider := Provider;
+  Units := TStringList.Create();
+  Units.Add('foo');
   try
-    AssertTrue('SourceExists for foo.pas', Provider.SourceExists('foo.pas'));
+    Loaded := Loader.LoadAll(Units);
+    try
+      AssertEquals('Loaded 1 unit', 1, Loaded.Count);
+    finally
+      Loaded.Free();
+    end;
   finally
     Loader.Free();
+    Units.Free();
     SearchPaths.Free();
     Provider.Free();
   end;
 end;
 
 initialization
-  RegisterTest('TLspLexerTests', TLspLexerTests);
+  RegisterTest(TLspLexerTests);
 
 end.
