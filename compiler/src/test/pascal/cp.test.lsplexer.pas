@@ -12,12 +12,12 @@ interface
 
 uses
   blaise.testing,
-  uLexer, uUnitLoader, uStrCompat, SysUtils, Classes, Contnrs;
+  uLexer, uUnitLoader, uStrCompat, SysUtils, Classes, Contnrs, Generics.Collections;
 
 type
   TMockSourceProvider = class(TObject, ISourceProvider)
   private
-    FFiles: TStringList;
+    FFiles: TDictionary<string, string>;
   public
     constructor Create;
     destructor Destroy; override;
@@ -40,7 +40,7 @@ implementation
 constructor TMockSourceProvider.Create;
 begin
   inherited Create();
-  FFiles := TStringList.Create();
+  FFiles := TDictionary<string, string>.Create();
 end;
 
 destructor TMockSourceProvider.Destroy;
@@ -51,29 +51,17 @@ end;
 
 procedure TMockSourceProvider.AddFile(const APath, AContent: string);
 begin
-  FFiles.Values[APath] := AContent;
+  FFiles.AddOrSetValue(APath, AContent);
 end;
 
 function TMockSourceProvider.SourceExists(const APath: string): Boolean;
 begin
-  Result := FFiles.IndexOfName(APath) >= 0;
+  Result := FFiles.ContainsKey(APath);
 end;
 
 function TMockSourceProvider.ReadSource(const APath: string; out AContent: string): Boolean;
-var
-  Idx: Int;
 begin
-  Idx := FFiles.IndexOfName(APath);
-  if Idx >= 0 then
-  begin
-    AContent := FFiles.ValueFromIndex[Idx];
-    Result := True;
-  end
-  else
-  begin
-    AContent := '';
-    Result := False;
-  end;
+  Result := FFiles.TryGetValue(APath, AContent);
 end;
 
 procedure TLspLexerTests.TestTokenByteSpans_AsciiAndUtf8;
