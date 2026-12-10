@@ -241,7 +241,9 @@ uses
   cp.test.nativetls,
   cp.test.fibrelocal,
   cp.test.e2e.fibrelocal,
-  cp.test.opdf.fibrelocal;
+  cp.test.opdf.fibrelocal,
+  cp.test.lspparser,
+  cp.test.lspsemantic;
 
 begin
   Halt(RunAll());
