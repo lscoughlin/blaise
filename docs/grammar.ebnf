@@ -124,6 +124,8 @@ DESTRUCTOR     = "destructor"     ;
 PROPERTY       = "property" ;   (* only in class bodies *)
 READ           = "read"     ;   (* only in property declarations *)
 WRITE          = "write"    ;   (* only in property declarations *)
+ENUM           = "enum"     ;   (* only after '=' in a type declaration,
+                                   followed by a member name: EnumForm *)
 
 (* Operators and punctuation *)
 ASSIGN        = ":="  ;
@@ -165,7 +167,12 @@ DIRECTIVE     = "{$" { char } "}" ;   (* compiler directive *)
  * IFDEF keeps its body when the symbol is defined (IFNDEF when not); the
  * optional ELSE branch is taken otherwise.  IFDEF/IFNDEF blocks nest.  There
  * is deliberately no expression form ({$IF ...}) yet — only symbol presence.
- * All other directives (e.g. {$H+}, {$mode ...}) are accepted and ignored. *)
+ * Where they would take effect, {$IF}, {$IFOPT}, {$ELSEIF}, {$IFEND} and an
+ * include ({$I file}, {$INCLUDE file}) are errors (ADR-0115, ADR-0140); in a
+ * skipped branch {$IF} and {$IFOPT} nest like {$IFDEF}, and {$IFEND} closes
+ * one like {$ENDIF}, so code kept for another compiler is skipped whole.
+ * All other directives (e.g. {$H+}, {$I-}, {$mode ...}) are accepted and
+ * ignored. *)
 
 (* File-embedding directives, also handled in the lexer.  Unlike every other
  * directive these PRODUCE tokens rather than gating them, so they are only
@@ -298,6 +305,7 @@ TypeDef
     | InterfaceDef
     | GenericInterfaceDef
     | EnumDef
+    | EnumForm
     | SetType
     | ProceduralType
     | IntSubrange    (* named integer subrange, e.g. TByte = 0..255 *)
@@ -1041,6 +1049,25 @@ EnumMember
  * subsequent members without EQUALS continue incrementing from that value.
  * This matches Delphi and FPC semantics. *)
 
+(* The enum ... end form (ADR-0143): members numbered from 0, each of which
+ * may give its display name, the name TEnum.NameOf, TryFromName and FromName
+ * use; a member without one is named by its identifier.  ENUM is a soft
+ * keyword, recognised only when a member name follows, so a type named Enum
+ * still aliases.  No two members may share a name (ASCII case ignored), and a
+ * display name may not be empty.
+ *
+ * TEnum.NameOf(V), TEnum.TryFromName(S, V) and TEnum.FromName(S) apply to
+ * every enumeration type and are ordinary calls in the grammar (a
+ * TypeName.Ident(...) designator); a member of the same name is still
+ * reached without arguments, TEnum.NameOf. *)
+EnumForm
+    = ENUM EnumFormMember { COMMA EnumFormMember } [ SEMICOLON ] END
+    ;
+
+EnumFormMember
+    = IDENT [ EQUALS LPAREN STRING_LIT RPAREN ]
+    ;
+
 (* A set's element type is either an enumeration (named or anonymous inline)
  * or a small ordinal type (Byte, Boolean).  Inline set types are accepted
  * anywhere a TypeName appears (var, parameter, record field, …), not only
@@ -1553,25 +1580,23 @@ ArgList
  * EXPRESSIONS
  * ═══════════════════════════════════════════════════════════════════════════ *)
 
-Expr
-    = Comparison [ ( IS | AS ) QualIdent ]
-    ;
-
-(* IS and AS have the lowest precedence.  QualIdent is the target type name,
+(* The lowest level holds the comparisons, IN, IS and AS.  It is
+ * non-associative: an expression has at most one of them, so `A = B = C`
+ * and `O is T = True` need parentheses.  QualIdent is the target type name,
  * optionally unit-qualified (O is nsu.EMine) so a program can test for a used
  * unit's class when it declares a namesake of its own. *)
+Expr
+    = Additive [ ( EQUALS | NOT_EQUALS | LESS | GREATER | LESS_EQ | GREATER_EQ | IN ) Additive
+               | ( IS | AS ) QualIdent ]
+    ;
 
 (* A Comparison of two records is a call of the record's declared comparison
  * operator (Equal, NotEqual, LessThan, ...); with no such operator it is a
  * semantic error.  Static arrays have no comparison operators.  A class
  * compares by identity under = and <>. *)
 
-Comparison
-    = Additive [ ( EQUALS | NOT_EQUALS | LESS | GREATER | LESS_EQ | GREATER_EQ ) Additive ]
-    ;
-
 Additive
-    = Term { ( PLUS | MINUS ) Term }
+    = Term { ( PLUS | MINUS | OR ) Term }
     ;
 
 (* MOD takes integer or float operands; a float X mod Y is the remainder

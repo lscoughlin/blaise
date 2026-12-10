@@ -648,6 +648,8 @@ gates compatibility on three checks, in order:
 `uUnitInterfaceIO.pas` is the authority and carries the per-version
 changelog; this list only orients the reader):
 
+* v43 — an `enum` TYPE entry carries its members' display names after the
+  members (ADR-0143).
 * v42 — new `IMPLROUT` / `IMPLVAR` / `IMPLCONST` sections carrying a
   unit's implementation-section free routines, vars, and consts, plus
   impl-only generic free routines as `GENROUT` templates, so a generic
@@ -656,7 +658,7 @@ changelog; this list only orients the reader):
 * v41 — a VAR entry carries `IsNativeTLS` after `IsTypedConst`, so a
   `[NativeTLS]` threadvar keeps the flag through a cached interface.
 
-**Trust rule** (unchanged by v42 — this lane adds no new invalidation
+**Trust rule** (unchanged by v43 — this lane adds no new invalidation
 logic). Cache entries are used only when the unit source is skipped;
 the existing staleness keying decides (`uUnitLoader.ValidateIface`):
 source on the search path → the FNV-1a hash (covering the source bytes

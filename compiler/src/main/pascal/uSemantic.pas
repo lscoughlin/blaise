@@ -196,6 +196,9 @@ type
       unchanged (BUG-20260918-generic-body-edit-skips-consumer-rebuild).
       Names only; the hashes are attached at export time. }
     FGenericSourceUnits:   TStringList;
+    { the routines behind TEnum.NameOf and FromName made so far, keyed
+      kind:descriptor (EnumNameRoutine); not owned }
+    FEnumNameRoutines:     TStringList;
     FDeferredConsts:       TObjectList;  { not owned: scalar TConstDecls that wait for
                                            the block's types (FoldScalarConst) }
     { frames of bare static-var names BindInstanceStaticVars bound, innermost
@@ -746,6 +749,11 @@ type
       value Dispose assigns to release a pointee's managed content }
     function ZeroGlobalOf(AType: TTypeDesc; ALine, ACol: Int): string;
     function  SynthAnonEnum(const AMemberList: string): TEnumTypeDesc;
+    { Enumeration names (ADR-0143) }
+    procedure CheckEnumDisplayNames(AEnum: TEnumTypeDesc; ALine, ACol: Int);
+    function  EnumNameRoutine(AEnum: TEnumTypeDesc; AKind: Int): string;
+    function  LowerEnumNameCall(AExpr: TMethodCallExpr;
+      AEnum: TEnumTypeDesc): TTypeDesc;
     procedure AnalyseStmts(ABlock: TBlock);
     { for X in C over a record or interface collection, or a class whose
       GetEnumerator returns a record or interface: lower the loop to
@@ -2057,6 +2065,7 @@ begin
   FContestedGlobals     := TStringList.Create();
   FShadowedRoutines     := TStringList.Create();
   FDeferredConsts       := TObjectList.Create(False);
+  FEnumNameRoutines := TStringList.Create();
   FContestedGlobals.Sorted := True;
   FShadowedRoutines.Sorted := True;
   FShadowedRoutines.Duplicates := dupIgnore;
@@ -2118,6 +2127,7 @@ begin
   FContestedGlobals.Free();
   FShadowedRoutines.Free();
   FDeferredConsts.Free();
+  FEnumNameRoutines.Free();
   FWarnings.Free();
   FSparseEnumWarned.Free();
   FUnitSymbols.Free();
@@ -2148,9 +2158,29 @@ begin
   inherited Destroy();
 end;
 
+{ What Blaise has in place of an FPC or Delphi type name no unit declares. }
+function AbsentTypeAdvice(const AName: string): string;
+begin
+  if SameText(AName, 'Currency') then
+    Result := 'use TDecimal (unit Numerics.Decimal), or TMoney (unit ' +
+      'Numerics.Money) for an amount in a currency'
+  else if SameText(AName, 'Variant') or SameText(AName, 'OleVariant') then
+    Result := 'use overloads or generics, a record ' +
+      'with a variant part, or array of const for a parameter that takes ' +
+      'values of several types'
+  else if SameText(AName, 'Char') or SameText(AName, 'AnsiChar') or
+          SameText(AName, 'WideChar') then
+    Result := 'a string''s byte S[N] is a Byte, ' +
+      'and a character is a string'
+  else
+    Result := 'Blaise has one string type, string, holding UTF-8';
+end;
+
 { D11: when a message reports an unknown type or identifier that is a classic
   Pascal type name, the guidance to append -- the width-stating name to use,
-  or the ClassicPascalTypes unit that still provides it; '' otherwise. }
+  or the ClassicPascalTypes unit that still provides it.  For an FPC or
+  Delphi type name that no Blaise unit declares (Char, AnsiString, Currency,
+  Variant ...), what Blaise has instead.  '' otherwise. }
 function ClassicTypeHint(const AMsg: string): string;
 const
   Names: array[0..16] of string = ('Integer', 'Cardinal', 'SmallInt',
@@ -2161,6 +2191,10 @@ const
     'UInt32', 'Int16', 'Int8', 'UInt16', 'Int32', 'UInt32', 'UInt64', 'Int',
     'UInt', 'Int', 'UInt', 'Float32', 'Float64', 'Float64', 'Float64',
     'Int64');
+  { Names no Blaise unit declares: what to write instead. }
+  AbsentNames: array[0..10] of string = ('Char', 'AnsiChar', 'WideChar',
+    'AnsiString', 'UnicodeString', 'WideString', 'ShortString',
+    'RawByteString', 'Currency', 'Variant', 'OleVariant');
 var
   I: Int;
 begin
@@ -2173,6 +2207,11 @@ begin
        (Pos('''' + LowerCase(Names[I]) + '''', LowerCase(AMsg)) >= 0) then
       Exit(Format(' (''%s'' is not a builtin type: use %s, or add uses ' +
         'ClassicPascalTypes)', [Names[I], Use[I]]));
+  for I := 0 to High(AbsentNames) do
+    if (Pos('''' + AbsentNames[I] + '''', AMsg) >= 0) or
+       (Pos('''' + LowerCase(AbsentNames[I]) + '''', LowerCase(AMsg)) >= 0) then
+      Exit(Format(' (''%s'' is not a Blaise type: %s)',
+        [AbsentNames[I], AbsentTypeAdvice(AbsentNames[I])]));
 end;
 
 procedure TSemanticAnalyser.SemanticError(const AMsg: string; ALine, ACol: Int);
@@ -12007,6 +12046,8 @@ begin
         EnumDesc.AddMember(MName, EnumDef.OrdinalAt(K));
         RegisterEnumMember(MName, EnumDesc, EnumDef.OrdinalAt(K));
       end;
+      EnumDesc.DisplayNames.AddStrings(EnumDef.DisplayNames);
+      Self.CheckEnumDisplayNames(EnumDesc, TD.Line, TD.Col);
       Sym := TSymbol.Create(TD.Name, skType, EnumDesc);
       DefineTypeLastWins(Sym, TD, TD.Line, TD.Col);
       Continue;
@@ -16873,7 +16914,14 @@ begin
     { an unanalysed copy, for an enumerator loop that is lowered }
     CollClone := CloneExpr(ForInS.CollExpr);
 
-    { 1. Analyse the collection expression }
+    { 1. Analyse the collection expression.  A bracketed list has no type of
+      its own here (a set, or an array in written order, is not decided),
+      so it is named rather than reaching the open-array path. }
+    if ForInS.CollExpr is TArrayLiteralExpr then
+      SemanticError('for-in over a bracketed list is not supported at ' +
+        'present: loop over a set or array variable, or a typed constant ' +
+        '(const Colours: array[0..1] of TColour = (Red, Blue))',
+        ForInS.Line, ForInS.Col);
     CollType := Self.AnalyseExprSlot(ForInS.CollExpr);
     if CollType = nil then
       SemanticError('for-in collection has unknown type',
@@ -18082,6 +18130,373 @@ begin
     else
       TMethodCallExpr(AExpr).ObjectName := ALhsType.Name;
   end;
+end;
+
+{ A diamond TFoo<> still unresolved when its call is analysed had no
+  assignment of its own type to take the type arguments from (ResolveDiamond
+  replaces the sentinel when it has); the message says so rather than call
+  TFoo<> undeclared.  Empty when AName is not a diamond. }
+function UnresolvedDiamondMessage(const AName: string): string;
+var
+  Base: string;
+begin
+  Result := '';
+  if (Length(AName) < 3) or
+     (StrCopyTail(AName, Length(AName) - 2) <> '<>') then Exit;
+  Base := StrHead(AName, Length(AName) - 2);
+  Result := Format(
+    '''%s'' takes its type arguments from the variable or Result it is ' +
+    'assigned to, and here it is not assigned to one of type %s<...>: ' +
+    'write them out, as %s<...>.Create()', [AName, Base, Base]);
+end;
+
+{ S as a Pascal string literal for generated source: quotes doubled, and a
+  byte below 32 written as #N between quoted runs. }
+function PascalStringLiteral(const S: string): string;
+var
+  I, B: Int;
+  InQuote: Boolean;
+begin
+  Result := '';
+  InQuote := False;
+  for I := 0 to Length(S) - 1 do
+  begin
+    B := StrAt(S, I);
+    if B < 32 then
+    begin
+      if InQuote then
+      begin
+        Result := Result + '''';
+        InQuote := False;
+      end;
+      Result := Result + '#' + IntToStr(B);
+    end
+    else
+    begin
+      if not InQuote then
+      begin
+        Result := Result + '''';
+        InQuote := True;
+      end;
+      if B = 39 then
+        Result := Result + ''''''
+      else
+        Result := Result + StrCopyFrom(S, I, 1);
+    end;
+  end;
+  if InQuote then
+    Result := Result + '''';
+  if Result = '' then
+    Result := '''''';
+end;
+
+{ Clear the line of AStmt and every statement inside it: a routine parsed
+  from generated text has the text's lines, which a debugger would show as
+  lines of the user's file.  A statement without a line has no line fact,
+  so a debugger steps over the routine. }
+procedure ClearStmtLines(AStmt: TASTStmt);
+var
+  I: Int;
+begin
+  if AStmt = nil then
+    Exit;
+  AStmt.Line := 0;
+  AStmt.Col := 0;
+  if AStmt is TCompoundStmt then
+    for I := 0 to TCompoundStmt(AStmt).Stmts.Count - 1 do
+      ClearStmtLines(TASTStmt(TCompoundStmt(AStmt).Stmts.Items[I]))
+  else if AStmt is TIfStmt then
+  begin
+    ClearStmtLines(TIfStmt(AStmt).ThenStmt);
+    ClearStmtLines(TIfStmt(AStmt).ElseStmt);
+  end
+  else if AStmt is TCaseStmt then
+  begin
+    for I := 0 to TCaseStmt(AStmt).Branches.Count - 1 do
+      ClearStmtLines(TCaseBranch(TCaseStmt(AStmt).Branches.Items[I]).Stmt);
+    ClearStmtLines(TCaseStmt(AStmt).ElseStmt);
+  end;
+end;
+
+{ Each member of an enum ... end type needs a name of its own, as FromName
+  looks members up by name: no display name may repeat another member's
+  name (its display name, or else its own), ignoring ASCII case. }
+procedure TSemanticAnalyser.CheckEnumDisplayNames(AEnum: TEnumTypeDesc;
+  ALine, ACol: Int);
+var
+  I, J: Int;
+  HasDisplay: Boolean;
+begin
+  HasDisplay := False;
+  for I := 0 to AEnum.DisplayNames.Count - 1 do
+    if AEnum.DisplayNames.Strings[I] <> '' then
+      HasDisplay := True;
+  if not HasDisplay then
+    Exit;
+  for I := 1 to AEnum.Members.Count - 1 do
+    for J := 0 to I - 1 do
+      if SameText(AEnum.NameAt(I), AEnum.NameAt(J)) then
+        SemanticError(Format(
+          '''%s'' names both %s and %s: each member of %s needs a name of ' +
+          'its own, as %s.FromName looks a member up by its name (ADR-0143)',
+          [AEnum.NameAt(I), AEnum.Members.Strings[J], AEnum.Members.Strings[I],
+           AEnum.Name, AEnum.Name]), ALine, ACol);
+end;
+
+{ The generated routine behind TEnum.NameOf, TryFromName or FromName
+  (AKind 0, 1, 2) for AEnum, made the first time this module asks for it
+  and then reused: a function of this module, named for the module so two
+  modules' routines never meet, analysed and emitted as a generic function
+  instance is.  Its source is parsed from text; inside it, __TEnum names
+  AEnum, bound in the routine's own scope, so a type local to a routine or
+  hidden by another of the same name is reached all the same (ADR-0143). }
+function TSemanticAnalyser.EnumNameRoutine(AEnum: TEnumTypeDesc;
+  AKind: Int): string;
+var
+  Key, Src, Lit, TryName: string;
+  I, Idx: Int;
+  Seen: TStringList;
+  Lx: TLexer;
+  Px: TParser;
+  Prog: TProgram;
+  MD: TMethodDecl;
+  Par: TMethodParam;
+  Sym: TSymbol;
+  GFI: TGenericFuncInstance;
+  HiddenStatics: TObjectList;
+  SavedHideFrom, SavedHideTo, SavedLoopDepth: Int;
+  SavedClass, SavedOwner: TRecordTypeDesc;
+  SavedMethod, SavedEncl: TMethodDecl;
+  SavedNested: Boolean;
+  SavedShared, SavedForIn: TStringList;
+  SavedCounters: TObjectList;
+  SavedSite: TObject;
+begin
+  if AKind = 2 then
+    TryName := Self.EnumNameRoutine(AEnum, 1)
+  else
+    TryName := '';
+  Key := IntToStr(AKind) + ':' + IntToStr(Int64(UInt(Pointer(AEnum))));
+  Idx := FEnumNameRoutines.IndexOf(Key);
+  if Idx >= 0 then
+    Exit(TMethodDecl(FEnumNameRoutines.Objects[Idx]).Name);
+  Result := '__enumname_' + CodegenMangle(FCurrentUnitName) + '_' +
+    IntToStr(FEnumNameRoutines.Count);
+  Seen := TStringList.Create();
+  try
+    case AKind of
+      0:
+        begin
+          Src := 'function ' + Result + '(V: __TEnum): string; begin case Ord(V) of ';
+          for I := 0 to AEnum.Members.Count - 1 do
+            if Seen.IndexOf(IntToStr(AEnum.OrdinalAt(I))) < 0 then
+            begin
+              Seen.Add(IntToStr(AEnum.OrdinalAt(I)));
+              Src := Src + IntToStr(AEnum.OrdinalAt(I)) + ': Result := ' +
+                PascalStringLiteral(AEnum.NameAt(I)) + '; ';
+            end;
+          Src := Src + 'end; end;';
+        end;
+      1:
+        begin
+          Src := 'function ' + Result +
+            '(const S: string; out V: __TEnum): Boolean; begin ';
+          for I := 0 to AEnum.Members.Count - 1 do
+          begin
+            Lit := PascalStringLiteral(AEnum.NameAt(I));
+            Src := Src + 'if SameText(S, ' + Lit + ') then begin V := __TEnum(' +
+              IntToStr(AEnum.OrdinalAt(I)) + '); Exit(True); end; ';
+          end;
+          Src := Src + 'V := __TEnum(' + IntToStr(AEnum.MinOrdinal()) +
+            '); Result := False; end;';
+        end;
+    else
+      Src := 'function ' + Result + '(const S: string): __TEnum; begin ' +
+        'if not ' + TryName + '(S, Result) then raise EConvertError.Create(''"'' + S + ' +
+        PascalStringLiteral('" is not a valid ' + AEnum.Name + ' name') +
+        '); end;';
+    end;
+  finally
+    Seen.Free();
+  end;
+  Lx := TLexer.Create('program _en; ' + Src + ' begin end.');
+  Px := TParser.Create(Lx);
+  try
+    Prog := Px.Parse();
+    try
+      MD := TMethodDecl(Prog.Block.ProcDecls.Extract(Prog.Block.ProcDecls.Items[0]));
+    finally
+      Prog.Free();
+    end;
+  finally
+    Px.Free();
+    Lx.Free();
+  end;
+  for I := 0 to MD.Body.Stmts.Count - 1 do
+    ClearStmtLines(TASTStmt(MD.Body.Stmts.Items[I]));
+  for I := 0 to MD.Params.Count - 1 do
+  begin
+    Par := TMethodParam(MD.Params.Items[I]);
+    if SameText(Par.ParamName, 'S') then
+      Par.ResolvedType := FTable.TypeString
+    else
+    begin
+      Par.TypeName := AEnum.Name;
+      Par.ResolvedType := AEnum;
+    end;
+  end;
+  case AKind of
+    0: MD.ResolvedReturnType := FTable.TypeString;
+    1: MD.ResolvedReturnType := FTable.TypeBoolean;
+  else
+    MD.ResolvedReturnType := AEnum;
+  end;
+  MD.ReturnTypeName := MD.ResolvedReturnType.Name;
+  FEnumNameRoutines.AddObject(Key, MD);
+
+  { analysed where the module is, not where it was asked for: as
+    InstantiateGenericFunc does for a generic function's instance }
+  HiddenStatics := Self.HideBoundStatics();
+  SavedHideFrom := FTable.HideFrom;
+  SavedHideTo := FTable.HideTo;
+  SavedClass := FCurrentClass;
+  SavedOwner := FCurrentMethodOwner;
+  SavedMethod := FCurrentMethodDecl;
+  SavedEncl := FCurrentEnclosingDecl;
+  SavedNested := FInNestedOfMethod;
+  SavedLoopDepth := FLoopDepth;
+  SavedShared := FLoopSharedNames;
+  SavedForIn := FForInLoopVars;
+  SavedCounters := FForCounters;
+  SavedSite := FCurrentBlockFirstSite;
+  FCurrentClass := nil;
+  FCurrentMethodOwner := nil;
+  FCurrentMethodDecl := nil;
+  FCurrentEnclosingDecl := nil;
+  FInNestedOfMethod := False;
+  FCurrentBlockFirstSite := nil;
+  FLoopDepth := 0;
+  FLoopSharedNames := TStringList.Create();
+  FLoopSharedNames.CaseSensitive := False;
+  FForInLoopVars := TStringList.Create();
+  FForInLoopVars.CaseSensitive := False;
+  FForCounters := TObjectList.Create(False);
+  FTable.PushScope();
+  try
+    FTable.HideScopes(FModuleScopeDepth, FTable.ScopeDepth - 1);
+    FTable.Define(TSymbol.Create('__TEnum', skType, AEnum));
+    AnalyseStandaloneDecl(MD);
+  finally
+    FTable.PopScope();
+    FCurrentBlockFirstSite := SavedSite;
+    FLoopSharedNames.Free();
+    FLoopSharedNames := SavedShared;
+    FForInLoopVars.Free();
+    FForInLoopVars := SavedForIn;
+    FForCounters.Free();
+    FForCounters := SavedCounters;
+    FLoopDepth := SavedLoopDepth;
+    FInNestedOfMethod := SavedNested;
+    FCurrentEnclosingDecl := SavedEncl;
+    FCurrentMethodDecl := SavedMethod;
+    FCurrentMethodOwner := SavedOwner;
+    FCurrentClass := SavedClass;
+    FTable.HideScopes(SavedHideFrom, SavedHideTo);
+    Self.RestoreBoundStatics(HiddenStatics);
+  end;
+
+  RegisterProcDecl(Result, MD);
+  Sym := TSymbol.Create(Result, skFunction, MD.ResolvedReturnType);
+  if not FTable.DefineGlobal(Sym) then
+    Sym.Free();
+  GFI := TGenericFuncInstance.Create();
+  GFI.InstName := Result;
+  GFI.MethodDecl := MD;
+  GFI.DefUnitName := '';
+  if FCurrentUnit <> nil then
+    FCurrentUnit.GenericFuncInstances.Add(GFI)
+  else
+    FProg.GenericFuncInstances.Add(GFI);
+end;
+
+{ TEnum.NameOf(V), TEnum.TryFromName(S, V) or TEnum.FromName(S): checked
+  here, then lowered to a call of the routine EnumNameRoutine makes, which
+  replaces AExpr in its slot (ADR-0143). }
+function TSemanticAnalyser.LowerEnumNameCall(AExpr: TMethodCallExpr;
+  AEnum: TEnumTypeDesc): TTypeDesc;
+var
+  Kind: Int;
+  Call: TFuncCallExpr;
+  What, Arg: string;
+  ArgT: TTypeDesc;
+  E: TASTExpr;
+begin
+  if AExpr.LoweredCall <> nil then
+    Exit(AExpr.LoweredCall.ResolvedType);
+  What := AEnum.Name + '.' + AExpr.Name;
+  if SameText(AExpr.Name, 'NameOf') then
+    Kind := 0
+  else if SameText(AExpr.Name, 'TryFromName') then
+    Kind := 1
+  else
+    Kind := 2;
+  case Kind of
+    0: if AExpr.Args.Count <> 1 then
+         SemanticError(What + ' takes one argument, a value of type ' +
+           AEnum.Name, AExpr.Line, AExpr.Col);
+    1: if AExpr.Args.Count <> 2 then
+         SemanticError(What + ' takes two arguments: a string, and a ' +
+           'variable of type ' + AEnum.Name + ' that receives the member',
+           AExpr.Line, AExpr.Col);
+  else
+    if AExpr.Args.Count <> 1 then
+      SemanticError(What + ' takes one argument, a string',
+        AExpr.Line, AExpr.Col);
+  end;
+  if (Kind = 2) and (FTable.Lookup('EConvertError') = nil) then
+    SemanticError(What + ' raises EConvertError for a name that is not one ' +
+      'of ' + AEnum.Name + '''s, so it needs SysUtils in the uses clause; ' +
+      AEnum.Name + '.TryFromName needs nothing', AExpr.Line, AExpr.Col);
+  { the arguments are checked as they are written, before the call is
+    built, so a message names What rather than the generated routine }
+  E := TASTExpr(AExpr.Args.Items[0]);
+  if Kind = 0 then
+  begin
+    ArgT := Self.AnalyseExprHinted(E, AEnum);
+    AExpr.Args.Items[0] := E;
+    if ArgT <> AEnum then
+    begin
+      Arg := '?';
+      if ArgT <> nil then
+        Arg := ArgT.Name;
+      SemanticError(What + ' takes a value of type ' + AEnum.Name +
+        ', not ' + Arg, AExpr.Line, AExpr.Col);
+    end;
+  end
+  else
+  begin
+    ArgT := Self.AnalyseListSlot(AExpr.Args, 0);
+    if (ArgT = nil) or not ArgT.IsString() then
+      SemanticError(What + ' takes a string', AExpr.Line, AExpr.Col);
+  end;
+  if Kind = 1 then
+  begin
+    E := TASTExpr(AExpr.Args.Items[1]);
+    ArgT := Self.AnalyseExprHinted(E, AEnum);
+    AExpr.Args.Items[1] := E;
+    if (ArgT <> AEnum) or not Self.IsAddressable(E) then
+      SemanticError(What + ' takes, after the name, a variable of type ' +
+        AEnum.Name + ' to receive the member', AExpr.Line, AExpr.Col);
+  end;
+  Call := TFuncCallExpr.Create();
+  Call.Line := AExpr.Line;
+  Call.Col := AExpr.Col;
+  Call.Name := Self.EnumNameRoutine(AEnum, Kind);
+  while AExpr.Args.Count > 0 do
+    Call.Args.Add(AExpr.Args.Extract(AExpr.Args.Items[0]));
+  AExpr.LoweredCall := Call;
+  Result := Self.AnalyseExpr(AExpr.LoweredCall);
+  AExpr.ResolvedType := Result;
 end;
 
 procedure TSemanticAnalyser.AnalyseAssignment(AAssign: TAssignment);
@@ -23515,6 +23930,20 @@ var
   StaticCall: TIndirectFuncCallExpr;
   StaticCallee: TFieldAccessExpr;
 begin
+  { TEnum.NameOf(V), TEnum.TryFromName(S, V), TEnum.FromName(S) }
+  if (AExpr.ObjExpr = nil) and (AExpr.ObjectName <> '') and
+     (SameText(AExpr.Name, 'NameOf') or SameText(AExpr.Name, 'FromName') or
+      SameText(AExpr.Name, 'TryFromName')) then
+  begin
+    ObjSym := FTable.Lookup(AExpr.ObjectName);
+    if (ObjSym <> nil) and (ObjSym.Kind = skType) and
+       (ObjSym.TypeDesc is TEnumTypeDesc) then
+      Exit(Self.LowerEnumNameCall(AExpr, TEnumTypeDesc(ObjSym.TypeDesc)));
+  end;
+  if AExpr.ObjExpr = nil then
+    if UnresolvedDiamondMessage(AExpr.ObjectName) <> '' then
+      SemanticError(UnresolvedDiamondMessage(AExpr.ObjectName),
+        AExpr.Line, AExpr.Col);
   { Call on an arbitrary expression (e.g. TCast(x).Method(y)) }
   if AExpr.ObjExpr <> nil then
   begin
@@ -25355,6 +25784,9 @@ begin
       AAccess.RecordName := '';
       Exit(Self.AnalyseFieldAccess(AAccess));
     end;
+    if UnresolvedDiamondMessage(AAccess.RecordName) <> '' then
+      SemanticError(UnresolvedDiamondMessage(AAccess.RecordName),
+        AAccess.Line, AAccess.Col);
     SemanticError(
       Format('Undeclared identifier ''%s''', [AAccess.RecordName]),
       AAccess.Line, AAccess.Col);

@@ -48,6 +48,7 @@ uses
   StrUtils.Tests,
   Scheduler.Tests,
   Reactor.Tests,
+  FiberHost.Tests,
   AsyncIo.Tests,
   Deque.Tests,
   Ring.Tests,

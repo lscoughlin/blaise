@@ -13,12 +13,12 @@
   needs a stable, parser-free way to materialise a TUnitInterface
   from a byte sequence.  This unit owns that mapping.
 
-  Format (v42 — see IFACE_VERSION below for the per-version changelog):
+  Format (v43 — see IFACE_VERSION below for the per-version changelog):
     Magic + version on a single line, then length-prefixed string
     records.  Lengths are decimal ASCII followed by ':' and the
     raw bytes (no escaping needed since lengths drive consumption).
 
-    BLAISE-IFACE 42\n
+    BLAISE-IFACE 43\n
     <unit-name lpstr>
     META / TYPE / CONST / VAR / ROUT /
     IMPLROUT / IMPLVAR / IMPLCONST /
@@ -56,7 +56,11 @@ uses
 
 const
   IFACE_MAGIC   = 'BLAISE-IFACE';
-  IFACE_VERSION = 42; { v42: new IMPLROUT / IMPLVAR / IMPLCONST sections carry
+  IFACE_VERSION = 43; { v43: an 'enum' TYPE entry carries its members'
+                          display names after the members (ADR-0143).
+                          (Numbered v41 upstream; renumbered on merging with
+                          the local v41/v42 changes below.)
+                        v42: new IMPLROUT / IMPLVAR / IMPLCONST sections carry
                           a unit's implementation-section free routines, vars
                           and consts, so a generic body instantiated from a
                           cached interface resolves them exactly as from
@@ -510,6 +514,19 @@ begin
     if I > 0 then Acc := Acc + ',';
     Acc := Acc + AEnum.Members.Strings[I] + '=' + IntToStr(AEnum.OrdinalAt(I));
   end;
+  Result := EncodeLpstr(Acc);
+end;
+
+{ Enum display names: one lpstr per member ('' where it has none) inside
+  the outer lpstr, so a name may hold any character. }
+function EncodeEnumDisplayNames(AEnum: TEnumTypeDef): string;
+var
+  I: Int;
+  Acc: string;
+begin
+  Acc := '';
+  for I := 0 to AEnum.Members.Count - 1 do
+    Acc := Acc + EncodeLpstr(AEnum.DisplayNameAt(I));
   Result := EncodeLpstr(Acc);
 end;
 
@@ -1094,7 +1111,8 @@ begin
       if Kind = 'enum' then
         SB.AppendLine(EncodeLpstr('enum') +
                EncodeLpstr(E.Name) +
-               EncodeEnumMembers(TEnumTypeDef(E.Def)))
+               EncodeEnumMembers(TEnumTypeDef(E.Def)) +
+               EncodeEnumDisplayNames(TEnumTypeDef(E.Def)))
       else if Kind = 'set' then
         SB.AppendLine(EncodeLpstr('set') +
                EncodeLpstr(E.Name) +
@@ -3277,6 +3295,8 @@ procedure ReadTypes(const AText: string; var APos: Int;
 var
   Count:    Int;
   I:        Int;
+  K:        Int;
+  NamePos:  Int;
   Kind:     string;
   Name:     string;
   Payload:  string;
@@ -3298,6 +3318,10 @@ begin
       Payload := ReadLpstrAt(AText, APos);
       EnumDef := TEnumTypeDef.Create();
       LoadEnumMembers(Payload, EnumDef);
+      Payload := ReadLpstrAt(AText, APos);
+      NamePos := 0;
+      for K := 0 to EnumDef.Members.Count - 1 do
+        EnumDef.SetDisplayName(K, ReadLpstrAt(Payload, NamePos));
       Entry.Def := EnumDef;
     end
     else if Kind = 'set' then
