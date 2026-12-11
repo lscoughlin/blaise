@@ -134,6 +134,7 @@ type
     function SymbolRva(AObjIdx, ASymIdx: Int; out AAbsolute: Boolean;
       const ACtx: string): Int64;
     function DefinedRva(const AName: string; out AFound: Boolean): Int64;
+    function InternalReference(const AName: string): string;
     function IsSynthName(const AName: string): Boolean;
     function SynthRva(const AName: string): Int64;
     function DllOf(const ALib: string): string;
@@ -452,6 +453,22 @@ begin
     (AName = '_tls_index') or (AName = '__tls_template_start');
 end;
 
+{ Marker emitted for a library-less external using Blaise's internal ABI.
+  A project-defined C entry names a Win64 thunk; its cbody is the matching
+  internal entry. Ordinary internal definitions retain their original name. }
+function TPeLinker.InternalReference(const AName: string): string;
+const Prefix = '__blaise_internal_';
+var Base: string;
+begin
+  Result := AName;
+  if Copy(AName, 0, Length(Prefix)) <> Prefix then Exit;
+  Base := Copy(AName, Length(Prefix), Length(AName) - Length(Prefix));
+  if FCEntries.ContainsKey(Base) and FDefIndex.ContainsKey(Base + '.cbody') then
+    Result := Base + '.cbody'
+  else
+    Result := Base;
+end;
+
 { Every strong undefined reference that no object defines must be an
   import named by a .blaise.imports pair. }
 procedure TPeLinker.CollectImports;
@@ -460,7 +477,7 @@ var
   Obj: TElfObjectFile;
   Rel: TRdReloc;
   Sym: TRdSymbol;
-  Lib: string;
+  Lib, Name: string;
 begin
   for Oi := 0 to FObjs.Count - 1 do
   begin
@@ -471,24 +488,25 @@ begin
       if FSecStream[FSecFirst[Oi] + Rel.TargetSection] < 0 then Continue;
       Sym := Obj.Symbols[Rel.SymIndex];
       if Sym.Shndx <> SHN_UNDEF then Continue;
-      if Sym.Name = '_tls_index' then
+      Name := InternalReference(Sym.Name);
+      if Name = '_tls_index' then
         FWantTlsIndex := True;
-      if IsSynthName(Sym.Name) then
+      if IsSynthName(Name) then
         Continue;
-      if FDefIndex.ContainsKey(Sym.Name) and
-         not ImportOverridesDefinition(Oi, Sym.Name) then
+      if FDefIndex.ContainsKey(Name) and
+         not ImportOverridesDefinition(Oi, Name) then
         Continue;
-      if FImpIndex.TryGetValue(Sym.Name, D) then Continue;
-      if not FImportLib.TryGetValue(Sym.Name, Lib) then
+      if FImpIndex.TryGetValue(Name, D) then Continue;
+      if not FImportLib.TryGetValue(Name, Lib) then
       begin
         if Sym.Bind = STB_WEAK then Continue;
         raise EPeLinker.Create(Obj.SourceName + ': undefined symbol ''' +
-          Sym.Name + ''': no object defines it and no library is named ' +
-          'for it; declare it external ''<dll>'' name ''' + Sym.Name + '''');
+          Name + ''': no object defines it and no library is named ' +
+          'for it; declare it external ''<dll>'' name ''' + Name + '''');
       end;
-      FImpIndex.Add(Sym.Name, FImpNames.Count);
-      FImpNames.Add(Sym.Name);
-      FImpTable.Add(DllOf(Lib), Sym.Name);
+      FImpIndex.Add(Name, FImpNames.Count);
+      FImpNames.Add(Name);
+      FImpTable.Add(DllOf(Lib), Name);
     end;
   end;
 end;
@@ -811,10 +829,14 @@ var
   Sym: TRdSymbol;
   Flat, Imp: Int;
   Found: Boolean;
+  Name: string;
 begin
   AAbsolute := False;
   Obj := FObjs[AObjIdx];
   Sym := Obj.Symbols[ASymIdx];
+  Name := Sym.Name;
+  if Sym.Shndx = SHN_UNDEF then
+    Name := InternalReference(Name);
   if Sym.Shndx = SHN_ABS then
   begin
     AAbsolute := True;
@@ -827,7 +849,7 @@ begin
       reaches the same copy }
     if Sym.Bind <> STB_LOCAL then
     begin
-      Result := DefinedRva(Sym.Name, Found);
+      Result := DefinedRva(Name, Found);
       if Found then Exit;
     end;
     Flat := FSecFirst[AObjIdx] + Sym.Shndx;
@@ -837,24 +859,24 @@ begin
     Result := FStreamRva[FSecStream[Flat]] + FSecOff[Flat] + Sym.Value;
     Exit;
   end;
-  if not ImportOverridesDefinition(AObjIdx, Sym.Name) then
+  if not ImportOverridesDefinition(AObjIdx, Name) then
   begin
-    Result := DefinedRva(Sym.Name, Found);
+    Result := DefinedRva(Name, Found);
     if Found then Exit;
   end;
-  if IsSynthName(Sym.Name) then
+  if IsSynthName(Name) then
   begin
-    if (Sym.Name = '__tls_template_start') and not FHasTls then
+    if (Name = '__tls_template_start') and not FHasTls then
     begin
       { no threadvar: the locator carries 0, not the image base }
       AAbsolute := True;
       Result := 0;
       Exit;
     end;
-    Result := SynthRva(Sym.Name);
+    Result := SynthRva(Name);
     Exit;
   end;
-  if FImpIndex.TryGetValue(Sym.Name, Imp) then
+  if FImpIndex.TryGetValue(Name, Imp) then
   begin
     Result := FTextRva + FThunkOff + Imp * ThunkSize;
     Exit;

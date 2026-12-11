@@ -53,6 +53,7 @@ type
     procedure TestRecord12_ByReferenceToCopy;
     { Which calls are foreign (D6). }
     procedure TestLibraryLessExternal_KeepsInternalConvention;
+    procedure TestLibraryLessExternal_EntryAddresses;
     procedure TestCdeclExternal_IsForeign;
     procedure TestLinux_ExternalLibCall_StaysSystemV;
     { Record results from a foreign routine: 1, 2, 4 or 8 bytes in RAX,
@@ -303,6 +304,23 @@ begin
     'begin H(5); end.');
   AssertHas(A, #9'movq %rax, %rdi');
   AssertLacks(A, #9'movq 32(%rsp), %rcx');
+end;
+
+procedure TWin64CallTests.TestLibraryLessExternal_EntryAddresses;
+var
+  A: string;
+begin
+  A := WinAsm(
+    'program p;' + NL +
+    'type TI = function(A: Int64): Int64;' + NL +
+    '  TC = function(A: Int64): Int64; cdecl;' + NL +
+    'function I(A: Int64): Int64; external name ''entry'';' + NL +
+    'function C(A: Int64): Int64; cdecl; external name ''entry'';' + NL +
+    'var FI: TI; FC: TC; V: Int64;' + NL +
+    'begin V := I(1); FI := @I; FC := @C; V := FI(2); V := FC(3); end.');
+  AssertHas(A, 'callq __blaise_internal_entry');
+  AssertHas(A, '__blaise_internal_entry(%rip)');
+  AssertHas(A, #9'leaq entry(%rip), %rax');
 end;
 
 procedure TWin64CallTests.TestCdeclExternal_IsForeign;

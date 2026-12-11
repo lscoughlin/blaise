@@ -1024,6 +1024,7 @@ type
       C convention differs from the internal one: the routine is declared
       cdecl, or named in a library (design decisions D5 and D6). }
     function IsForeignCall(ADecl: TMethodDecl): Boolean;
+    function InternalExternalSymbol(const ASymbol: string; ADecl: TMethodDecl): string;
     { Lower a call to a foreign routine: evaluate every argument into a
       temporary, then move each where the boundary strategy says.
       ARecordResult: the caller handles the routine's record result (see
@@ -12601,7 +12602,8 @@ begin
         external name (@c_strlen is the address of strlen) }
       if AOE.ResolvedFreeRoutine <> nil then
         Self.Emit(Format(#9'leaq %s(%%rip), %%rax',
-          [FuncSymbolFromDecl(TMethodDecl(AOE.ResolvedFreeRoutine))]))
+          [Self.InternalExternalSymbol(FuncSymbolFromDecl(TMethodDecl(AOE.ResolvedFreeRoutine)),
+            TMethodDecl(AOE.ResolvedFreeRoutine))]))
       else if Self.IsLocal(TIdentExpr(AOE.Expr).Name) and
               not Self.IsCaptured(TIdentExpr(AOE.Expr).Name) then
         { @F with F a LOCAL variable of procedural type (a closure / method
@@ -25366,11 +25368,24 @@ begin
     end;
   end;
 
-  Self.Emit(#9'callq ' + AFuncSym);
+  Self.Emit(#9'callq ' + Self.InternalExternalSymbol(AFuncSym, ADecl));
   Self.EmitHoistEpilogue(AArgs, OALD, OALK, OALTotal, OverflowBytes, True);
   OALD.Free();
   OALK.Free();
   OverflowOffs.Free();
+end;
+
+{ A library-less non-cdecl external uses the internal ABI. Mark the
+  relocation so the PE linker can select a local cdecl definition's internal
+  body instead of its foreign entry, without changing ordinary C calls. }
+function TX86_64Backend.InternalExternalSymbol(const ASymbol: string;
+  ADecl: TMethodDecl): string;
+begin
+  Result := ASymbol;
+  if (ADecl <> nil) and ADecl.IsExternal and (ADecl.ExternalLib = '') and
+     (ADecl.CallingConv <> 'cdecl') and (FBoundaryAbi <> nil) and
+     FBoundaryAbi.ForeignDiffers() then
+    Result := '__blaise_internal_' + ASymbol;
 end;
 
 function TX86_64Backend.IsForeignCall(ADecl: TMethodDecl): Boolean;
@@ -28863,7 +28878,11 @@ begin
   begin
     Self.EmitForeignEntry(ADecl, EntrySym, Sym, AExported);
     if AExported then
+    begin
+      { A bare internal external may refer to this body from another object. }
+      Self.Emit('.weak ' + Sym);
       Self.NoteCEntry(EntrySym);
+    end;
   end
   else if AExported then
   begin
