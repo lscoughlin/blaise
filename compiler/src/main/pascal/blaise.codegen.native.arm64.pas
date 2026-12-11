@@ -20374,7 +20374,10 @@ begin
           { an ABSTRACT interface method (no implementation) points at the
             abort stub; otherwise the vtable-slot ImplName (correct across
             units and for generic-instance clones). }
-          if IsAbstractClassMethod(ClassRT, ID.MethodName(K)) then
+          ISym := ClassRT.InterfaceImpl(ID, K);
+          if ISym <> '' then
+            Self.Emit(#9'.quad ' + DarwinSym(CodegenMangle(ISym)))
+          else if IsAbstractClassMethod(ClassRT, ID.MethodName(K)) then
             Self.Emit(#9'.quad ' + DarwinSym('_AbstractMethodError'))
           else
             Self.Emit(Format(#9'.quad %s',

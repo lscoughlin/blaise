@@ -22,6 +22,13 @@ type
   protected
     procedure SetUp; override;
   published
+    procedure TestRun_OptionalClosureArgument;
+    procedure TestRun_StackClosurePreservesFollowingArguments;
+    procedure TestRun_InterfaceResultAcrossLargeFrame;
+    procedure TestRun_InheritedInterfaceOverloads;
+    procedure TestRun_InterfaceOverloadsDifferInParamCount;
+    procedure TestRun_InterfaceDefaultArguments;
+    procedure TestRun_NilInterfaceArgumentAtRegisterBoundary;
     { a property that shares its name with an inherited parameterless method
       hides it for a bare read, on an interface and on a class receiver --
       the method stays reachable as X.Size().  The interface read called the
@@ -3133,6 +3140,195 @@ begin
       H.Free()
     end.
     ''', '114' + LE, 0);
+end;
+
+procedure TE2EInterfaceTests.TestRun_OptionalClosureArgument;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertRunsOnAll('''
+    program P;
+    type
+      TCallback = reference to procedure;
+      IConsumer = interface
+        function Present(const Callback: TCallback): Boolean;
+      end;
+      TConsumer = class(IConsumer)
+        function Present(const Callback: TCallback): Boolean;
+      end;
+    function TConsumer.Present(const Callback: TCallback): Boolean;
+    begin
+      Result := Assigned(Callback)
+    end;
+    var
+      C: TConsumer;
+      I: IConsumer;
+      Callback: TCallback;
+    begin
+      C := TConsumer.Create();
+      I := C;
+      if C.Present(nil) or I.Present(nil) or I.Present(Callback) then Halt(1);
+      WriteLn('ok')
+    end.
+    ''', 'ok' + LE, 0);
+end;
+
+procedure TE2EInterfaceTests.TestRun_NilInterfaceArgumentAtRegisterBoundary;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertRunsOnAll('''
+    program P;
+    type
+      IWake = interface procedure Wake; end;
+      TProbe = class
+        constructor Create(A, B, C, D, E: Int; const Wake: IWake;
+          Deadline: Int64 = 0; Budget: Int = 65536);
+      end;
+    constructor TProbe.Create(A, B, C, D, E: Int; const Wake: IWake;
+      Deadline: Int64; Budget: Int);
+    begin
+      inherited Create();
+      if Wake <> nil then Halt(1);
+      WriteLn(Deadline, ' ', Budget)
+    end;
+    var
+      Probe: TProbe;
+      Empty: IWake;
+    begin
+      Probe := TProbe.Create(1, 2, 3, 4, 5, Empty, 777, 888);
+      Probe := TProbe.Create(1, 2, 3, 4, 5, nil, 777, 888);
+      Probe := TProbe.Create(1, 2, 3, 4, 5, nil)
+    end.
+    ''', '777 888' + LE + '777 888' + LE + '0 65536' + LE, 0);
+end;
+
+procedure TE2EInterfaceTests.TestRun_InterfaceDefaultArguments;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertRunsOnAll('''
+    program P;
+    type
+      IBase = interface
+        function Value(A: Int; B: Int64 = 10; C: Int = 2): Int64;
+        procedure Show(N: Int = -7);
+      end;
+      IChild = interface(IBase) end;
+      TImpl = class(IChild)
+        function Value(A: Int; B: Int64 = 30; C: Int = 4): Int64;
+        procedure Show(N: Int);
+      end;
+    function TImpl.Value(A: Int; B: Int64; C: Int): Int64;
+    begin Result := A + B + C end;
+    procedure TImpl.Show(N: Int); begin WriteLn(N) end;
+    var C: TImpl; I: IChild;
+    begin
+      C := TImpl.Create(); I := C;
+      WriteLn(C.Value(1));
+      WriteLn(I.Value(1));
+      WriteLn(I.Value(1, 100));
+      WriteLn(I.Value(1, 100, 8));
+      I.Show()
+    end.
+    ''', '35' + LE + '13' + LE + '103' + LE + '109' + LE + '-7' + LE, 0);
+end;
+
+procedure TE2EInterfaceTests.TestRun_InheritedInterfaceOverloads;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertRunsOnAll('''
+    program P;
+    type
+      TNumber = Int;
+      IBase = interface
+        function Pick(Value: Int): TNumber; overload;
+      end;
+      IChild = interface(IBase)
+        function Pick(const Value: string): string; overload;
+        function Pick(A, B: Int): Int; overload;
+      end;
+      TImpl = class(IChild)
+        function Pick(A, B: Int): Int; overload;
+        function Pick(const Value: string): string; overload;
+        function Pick(Value: Int): Int; overload;
+      end;
+    function TImpl.Pick(Value: Int): Int; begin Result := Value + 1 end;
+    function TImpl.Pick(const Value: string): string; begin Result := Value + '!' end;
+    function TImpl.Pick(A, B: Int): Int; begin Result := A * B end;
+    var C: TImpl; Base: IBase; Child: IChild;
+    begin
+      C := TImpl.Create(); Base := C; Child := C;
+      WriteLn(Base.Pick(5));
+      WriteLn(Child.Pick('text'));
+      WriteLn(Child.Pick(2, 4));
+      WriteLn(Child.Pick(9))
+    end.
+    ''', '6' + LE + 'text!' + LE + '8' + LE + '10' + LE, 0);
+end;
+
+procedure TE2EInterfaceTests.TestRun_InterfaceOverloadsDifferInParamCount;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  { the second overload extends the first with a trailing parameter; a call
+    through the interface must pick by argument count, as a direct call does }
+  AssertRunsOnAll('''
+    program P;
+    type
+      IW = interface
+        procedure Send(Status: Int); overload;
+        procedure Send(Status: Int; const Extra: string); overload;
+      end;
+      TW = class(IW)
+        procedure Send(Status: Int); overload;
+        procedure Send(Status: Int; const Extra: string); overload;
+      end;
+    procedure TW.Send(Status: Int); begin Write('one;') end;
+    procedure TW.Send(Status: Int; const Extra: string); begin Write('two;') end;
+    var W: TW; I: IW;
+    begin
+      W := TW.Create(); I := W;
+      I.Send(1); I.Send(2, 'x'); W.Send(3, 'y');
+      WriteLn()
+    end.
+    ''', 'one;two;two;' + LE, 0);
+end;
+
+procedure TE2EInterfaceTests.TestRun_StackClosurePreservesFollowingArguments;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertRunsOnAll('''
+    program P;
+    type
+      ISample = interface function Value: Int; end;
+      TNotify = reference to procedure;
+      TTarget = class
+        constructor Create(Role: Int; const A, B: ISample; const Notify: TNotify; First, Second: Int);
+      end;
+    constructor TTarget.Create(Role: Int; const A, B: ISample; const Notify: TNotify; First, Second: Int);
+    begin inherited Create(); Notify(); WriteLn(First); WriteLn(Second) end;
+    procedure Run;
+    var N: Int; Callback: TNotify; Target: TTarget;
+    begin
+      N := 17; Callback := procedure begin WriteLn(N) end;
+      Target := TTarget.Create(0, nil, nil, Callback, 283, 761)
+    end;
+    begin Run() end.
+    ''', '17' + LE + '283' + LE + '761' + LE, 0);
+end;
+
+procedure TE2EInterfaceTests.TestRun_InterfaceResultAcrossLargeFrame;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertRunsOnAll('''
+    program P;
+    type
+      TBlock = record Data: array[0..319] of Byte; end;
+      IValue = interface function Value: Int; end;
+      TItem = class(IValue) function Value: Int; end;
+    function TItem.Value: Int; begin Result := 17 end;
+    function Make(const Block: TBlock): IValue;
+    begin if Block.Data[319] = 9 then Result := TItem.Create() else Result := nil end;
+    var Block: TBlock; Item: IValue;
+    begin Block.Data[319] := 9; Item := Make(Block); WriteLn(Item.Value()) end.
+    ''', '17' + LE, 0);
 end;
 
 initialization

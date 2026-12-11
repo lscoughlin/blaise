@@ -5862,7 +5862,10 @@ begin
         for K := 0 to IntfDesc.MethodCount() - 1 do
         begin
           MethName := IntfDesc.MethodName(K);
-          if Self.IsAbstractClassMethod(ClassRT, MethName) then
+          MethRef := ClassRT.InterfaceImpl(IntfDesc, K);
+          if MethRef <> '' then
+            MethRef := NativeMangle(MethRef)
+          else if Self.IsAbstractClassMethod(ClassRT, MethName) then
             MethRef := '_AbstractMethodError'
           else
             { Resolve via the vtable so an inherited (non-overridden) method
@@ -5915,7 +5918,10 @@ begin
       for K := 0 to IntfDesc.MethodCount() - 1 do
       begin
         MethName := IntfDesc.MethodName(K);
-        if Self.IsAbstractClassMethod(ClassRT, MethName) then
+        MethRef := ClassRT.InterfaceImpl(IntfDesc, K);
+        if MethRef <> '' then
+          MethRef := NativeMangle(MethRef)
+        else if Self.IsAbstractClassMethod(ClassRT, MethName) then
           MethRef := '_AbstractMethodError'
         else
         begin

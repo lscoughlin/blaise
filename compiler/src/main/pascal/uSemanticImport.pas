@@ -841,7 +841,7 @@ begin
           IntfDesc.Parent.MethodName(I),
           IntfDesc.Parent.MethodReturnTypeName(I),
           IntfDesc.Parent.MethodParamVarFlagsStr(I),
-          IntfDesc.Parent.CloneMethodParams(I));
+          IntfDesc.Parent.CloneMethodParams(I), IntfDesc.Parent.MethodResultType(I));
     end;
   end;
 
@@ -849,7 +849,7 @@ begin
   begin
     M := TMethodDecl(IntfDef.Methods.Items[I]);
     IntfDesc.AddMethod(M.Name, M.ReturnTypeName, ParamVarFlags(M),
-      ImportIntfParamInfos(M, ATable));
+      ImportIntfParamInfos(M, ATable), ResolveTypeName(M.ReturnTypeName, ATable));
   end;
 
   { Register interface properties.  Accessors are always interface methods
@@ -1121,6 +1121,8 @@ begin
         how a free routine looks, and arm64's statement-call path dropped
         Self for an inherited method imported from a cached .bif. }
       MDecl.OwnerTypeName := AEntry.Name;
+      if not MDecl.IsStatic then
+        RT.AddMethodSym(InterfaceImplSignature(MDecl), MDecl.ResolvedEmitName);
       ATable.OwnImportedDecl(MDecl);
       ASemantic.RegisterImportedMethod(AEntry.Name, MDecl);
     end;

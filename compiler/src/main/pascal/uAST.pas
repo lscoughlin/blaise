@@ -1767,6 +1767,7 @@ procedure DecodeRecordImageEntry(const AEntry: string; out AOffset: Int;
   out AKind: Int; out ASize: Int; out AValue: string);
 function CloneConstDecl(ASrc: TConstDecl): TConstDecl;
 function CloneMethodDecl(ASrc: TMethodDecl): TMethodDecl;
+function InterfaceImplSignature(AMethod: TMethodDecl): string;
 function CloneMethodParam(ASrc: TMethodParam): TMethodParam;
 function CloneTypeDef(ASrc: TASTTypeDef): TASTTypeDef;
 function CloneClassTypeDef(ASrc: TClassTypeDef): TClassTypeDef;
@@ -3399,6 +3400,24 @@ begin
   end;
   Result.ResolvedSetEmitName := ASrc.ResolvedSetEmitName;
   Result.IsExportedConst := ASrc.IsExportedConst;
+end;
+
+function InterfaceImplSignature(AMethod: TMethodDecl): string;
+var
+  I: Int;
+  P: TMethodParam;
+begin
+  Result := AMethod.Name + ':';
+  if (AMethod.ReturnTypeName <> '') and (AMethod.ResolvedReturnType <> nil) then
+    Result := Result + TypeKeyName(AMethod.ResolvedReturnType)
+  else
+    Result := Result + AMethod.ReturnTypeName;
+  for I := 0 to AMethod.Params.Count - 1 do
+  begin
+    P := TMethodParam(AMethod.Params.Items[I]);
+    Result := Result + InterfaceParamKey(P.TypeName, P.ResolvedType,
+      P.IsVarParam, P.IsConstParam, P.IsOpenArray);
+  end;
 end;
 
 function CloneMethodParam(ASrc: TMethodParam): TMethodParam;

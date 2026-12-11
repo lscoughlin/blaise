@@ -1022,8 +1022,10 @@ type
       is an error. }
     procedure AppendIntfDefaultArgs(AArgs, AParams: TObjectList;
       const AName: string; ALine, ACol: Int);
+    function SelectInterfaceOverload(AIntf: TInterfaceTypeDesc; const AName: string;
+      AArgs: TObjectList; ALine, ACol: Int): string;
     procedure ValidateIntfMethodVarArgs(AArgs: TObjectList;
-      AIntf: TInterfaceTypeDesc; const AName: string; ALine, ACol: Int);
+      AIntf: TInterfaceTypeDesc; var AName: string; ALine, ACol: Int);
     function IntfParamInfosFor(AMethod: TMethodDecl;
       AParamNames, AArgs: TStringList): TObjectList;
     function ResolveIntfParam(AInfo: TIntfParamInfo): TTypeDesc;
@@ -1302,6 +1304,8 @@ type
     procedure AnalyseDefaultSetLiteral(APar: TMethodParam;
       AExpr: TArrayLiteralExpr; ALine, ACol: Int);
     function  IsDefaultSetConstNode(AExpr: TASTExpr): Boolean;
+    procedure AppendDefaultArg(AArgs: TObjectList; Par: TMethodParam;
+      const AContext: string; ALine, ACol: Int);
     procedure AppendDefaultArgs(AArgs: TObjectList; ADecl: TMethodDecl;
       const AContext: string; ALine, ACol: Int);
 
@@ -8440,6 +8444,7 @@ begin
         method has no vtable slot, and the descendant's own class def does not
         declare it, so the itab emitters climb Parent querying FindMethodSym. }
       RT.AddMethodSym(NewMDecl.Name, NewMDecl.ResolvedEmitName);
+      RT.AddMethodSym(InterfaceImplSignature(NewMDecl), NewMDecl.ResolvedEmitName);
       if SameText(NewMDecl.Name, 'Destroy') then
       begin
         RT.HasDestroyMethod := True;
@@ -8970,7 +8975,7 @@ begin
         Result.AddMethod(Result.Parent.MethodName(I),
           Result.Parent.MethodReturnTypeName(I),
           Result.Parent.MethodParamVarFlagsStr(I),
-          Result.Parent.CloneMethodParams(I));
+          Result.Parent.CloneMethodParams(I), Result.Parent.MethodResultType(I));
     end;
 
     { Register interface method names with substituted return types + var-param flags }
@@ -8987,7 +8992,8 @@ begin
       end;
       Result.AddMethod(MDecl.Name,
         SubstTypeParam(MDecl.ReturnTypeName, Templ.ParamNames, Args),
-        VarFlags, IntfParamInfosFor(MDecl, Templ.ParamNames, Args));
+        VarFlags, IntfParamInfosFor(MDecl, Templ.ParamNames, Args),
+        FTable.FindType(SubstTypeParam(MDecl.ReturnTypeName, Templ.ParamNames, Args)));
     end;
 
     { Register the template's own properties with substituted types.  The
@@ -12540,7 +12546,7 @@ begin
           IntfDesc.AddMethod(IntfDesc.Parent.MethodName(J),
             IntfDesc.Parent.MethodReturnTypeName(J),
             IntfDesc.Parent.MethodParamVarFlagsStr(J),
-            IntfDesc.Parent.CloneMethodParams(J));
+            IntfDesc.Parent.CloneMethodParams(J), IntfDesc.Parent.MethodResultType(J));
       end;
       for J := 0 to ITD.Methods.Count - 1 do
       begin
@@ -12554,7 +12560,7 @@ begin
                             else VarFlags := VarFlags + '0';
         end;
         IntfDesc.AddMethod(MDecl.Name, MDecl.ReturnTypeName, VarFlags,
-          IntfParamInfosFor(MDecl, nil, nil));
+          IntfParamInfosFor(MDecl, nil, nil), FTable.FindType(MDecl.ReturnTypeName));
       end;
       { Register interface properties.  Accessors must be methods of the
         interface itself (or an inherited one) — interfaces have no fields,
@@ -13028,7 +13034,13 @@ begin
           backend that later has to name it from a DESCENDANT's itab (the
           descendant may be in another unit and never see this AST). }
         if RT <> nil then
+        begin
           RT.AddMethodSym(MDecl.Name, MDecl.ResolvedEmitName);
+          if MDecl.IsAbstract then
+            RT.AddMethodSym(InterfaceImplSignature(MDecl), '_AbstractMethodError')
+          else if not MDecl.IsStatic then
+            RT.AddMethodSym(InterfaceImplSignature(MDecl), MDecl.ResolvedEmitName);
+        end;
 
         { Resolve method-level custom attributes and reify them.  The name
           must resolve to a TCustomAttribute descendant (the [Weak] field
@@ -13323,6 +13335,10 @@ begin
         for J := 0 to IntfDesc.MethodCount() - 1 do
         begin
           Key := IntfDesc.MethodName(J);
+          if (IntfDesc.MethodNameCount(Key) > 1) and
+             (RT.InterfaceImpl(IntfDesc, J) = '') then
+            SemanticError(Format('Class ''%s'' does not implement ''%s'' from interface ''%s''',
+              [TD.Name, IntfDesc.MethodSignature(J), IntfName]), TD.Line, TD.Col);
           if RT.FindField(Key) = nil then
           begin
             { Check method exists in class — search method list }
@@ -19586,8 +19602,58 @@ begin
   end;
 end;
 
+function TSemanticAnalyser.SelectInterfaceOverload(AIntf: TInterfaceTypeDesc;
+  const AName: string; AArgs: TObjectList; ALine, ACol: Int): string;
+var
+  Candidates, Params: TObjectList;
+  Seen: TStringList;
+  Decl, Best: TMethodDecl;
+  Par: TMethodParam;
+  Info: TIntfParamInfo;
+  I, J: Int;
+  Key: string;
+begin
+  Candidates := TObjectList.Create(True);
+  Seen := TStringList.Create();
+  try
+    for I := 0 to AIntf.MethodCount() - 1 do
+    begin
+      if not SameText(AIntf.MethodName(I), AName) then Continue;
+      Params := AIntf.MethodParams(I);
+      if Params = nil then Continue;
+      Decl := TMethodDecl.Create();
+      Decl.Name := AName;
+      Decl.VTableSlot := I;
+      for J := 0 to Params.Count - 1 do
+      begin
+        Info := TIntfParamInfo(Params.Items[J]);
+        Par := TMethodParam.Create();
+        Par.ResolvedType := ResolveIntfParam(Info);
+        Par.TypeName := Info.TypeName;
+        Par.IsVarParam := Info.IsVar;
+        Par.IsConstParam := Info.IsConst;
+        Par.IsOpenArray := Info.IsOpenArray;
+        Par.HasDefault := Info.DefaultParam <> nil;
+        Decl.Params.Add(Par);
+      end;
+      Key := AIntf.MethodSignature(I);
+      if Seen.IndexOf(Key) < 0 then
+      begin
+        Seen.Add(Key);
+        Candidates.Add(Decl);
+      end;
+    end;
+    Best := ResolveOverloadInGroup(Candidates, AName, AArgs.Count, AArgs,
+      ALine, ACol, '');
+    Result := AIntf.MethodSignature(Best.VTableSlot);
+  finally
+    Seen.Free();
+    Candidates.Free();
+  end;
+end;
+
 procedure TSemanticAnalyser.ValidateIntfMethodVarArgs(AArgs: TObjectList;
-  AIntf: TInterfaceTypeDesc; const AName: string; ALine, ACol: Int);
+  AIntf: TInterfaceTypeDesc; var AName: string; ALine, ACol: Int);
 var
   I: Int;
   MIdx: Int;
@@ -19596,14 +19662,16 @@ var
   Slot: TASTExpr;
   ParT: TTypeDesc;
 begin
-  { A '->' lambda argument was deferred (AnalyseArgSlot): type it from the
-    declared parameter -- the one place an interface call knows them -- or
+  { Resolve the complete overload before contextualising a deferred lambda.
+    Type it from the selected interface parameter or
     let it fail with the ordinary "Cannot infer" diagnostic. }
   if AIntf <> nil then
   begin
+    if AIntf.MethodNameCount(AName) > 1 then
+      AName := SelectInterfaceOverload(AIntf, AName, AArgs, ALine, ACol);
     MIdx := AIntf.MethodIndex(AName);
     Params := nil;
-    if (MIdx >= 0) and (AIntf.MethodNameCount(AName) = 1) then
+    if MIdx >= 0 then
       Params := AIntf.MethodParams(MIdx);
     for I := 0 to AArgs.Count - 1 do
       if IsPendingArrow(TASTExpr(AArgs.Items[I])) then
@@ -19638,11 +19706,9 @@ begin
     does (BUG-20261004-intf-call-args-unchecked): only the var flags were
     checked, so G.Scale(2, 4) against Scale(D: Double; N: Integer) passed 2
     in an integer register to a callee reading a float one.  The resolved
-    types also drive the backends' argument classification.  A method name
-    registered twice (a redeclared inherited method) is left to the var
-    check above, as is a parameter whose type cannot be resolved here. }
+    types also drive the backends' argument classification. }
   Params := AIntf.MethodParams(MIdx);
-  if (Params = nil) or (AIntf.MethodNameCount(AName) <> 1) then
+  if Params = nil then
     Exit;
   if AArgs.Count > Params.Count then
     SemanticError(Format(
@@ -21043,31 +21109,31 @@ begin
   end;
 end;
 
+procedure TSemanticAnalyser.AppendDefaultArg(AArgs: TObjectList;
+  Par: TMethodParam; const AContext: string; ALine, ACol: Int);
+begin
+  if Par.DefaultValue = nil then
+    SemanticError(
+      Format('No default value for parameter ''%s'' of ''%s''',
+        [Par.ParamName, AContext]), ALine, ACol);
+  FXrefSuspended := FXrefSuspended + 1;
+  try
+    AnalyseDefaultValueExpr(Par, AContext, ALine, ACol);
+  finally
+    FXrefSuspended := FXrefSuspended - 1;
+  end;
+  AArgs.Add(CloneDefaultExprNode(Par.DefaultValue));
+end;
+
 procedure TSemanticAnalyser.AppendDefaultArgs(AArgs: TObjectList;
   ADecl: TMethodDecl; const AContext: string; ALine, ACol: Int);
 var
-  I:        Int;
-  Par:      TMethodParam;
-  CloneEx:  TASTExpr;
+  I: Int;
 begin
   if ADecl = nil then Exit;
   for I := AArgs.Count to ADecl.Params.Count - 1 do
-  begin
-    Par := TMethodParam(ADecl.Params.Items[I]);
-    if Par.DefaultValue = nil then
-      SemanticError(
-        Format('No default value for parameter ''%s'' of ''%s''',
-          [Par.ParamName, AContext]),
-        ALine, ACol);
-    FXrefSuspended := FXrefSuspended + 1;
-    try
-      AnalyseDefaultValueExpr(Par, AContext, ALine, ACol);
-    finally
-      FXrefSuspended := FXrefSuspended - 1;
-    end;
-    CloneEx := CloneDefaultExprNode(Par.DefaultValue);
-    AArgs.Add(CloneEx);
-  end;
+    AppendDefaultArg(AArgs, TMethodParam(ADecl.Params.Items[I]), AContext,
+      ALine, ACol);
 end;
 
 { After overload resolution: any bracket-literal argument matched against a
