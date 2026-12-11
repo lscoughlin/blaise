@@ -842,6 +842,31 @@ var
   TLS design (L4) is chosen partly for the same reason.
 |===
 
+=== Private reactors
+
+The target adapter unit (`async.reactor.epoll`, `async.reactor.kqueue`, or
+`async.reactor.poll`) exports `CreateOsReactor: TReactor`. Import the adapter
+selected for the target and call this factory for each independent I/O owner.
+The returned object is caller-owned; it is separate from the scheduler's lazy
+`GetReactor` singleton. Stop and join every waiter and wake producer, remove
+registrations, then free the private reactor. The owner closes its sockets; the
+reactor closes only its own wake and readiness descriptors.
+
+Use a non-nil token for caller registrations; nil is reserved for internal
+wake events. An empty interest set suspends readiness for that registration.
+One owner drives `Wait` on each private instance, and other threads may call
+`Wake`. Publish a command before waking, and inspect the command queue again
+after each return before waiting. Wakes may coalesce, including a wake racing
+with a return from `Wait`, and are not a count of commands. A wake posted before
+waiting makes the next wait return promptly unless consumed by an in-progress
+wait. A timeout or interruption returns zero ready entries; recompute the
+remaining time against the caller's monotonic deadline.
+
+Remove a registration before closing or reusing its descriptor. An entry
+already returned in a ready list remains caller-owned and is not revoked by
+Remove; the transport must invalidate tokens with a generation or equivalent
+lifetime check before dispatching that list. Reuse must supply a fresh token.
+
 === Listener scaling: `SO_REUSEPORT`
 
 For the server path, each worker opens its *own* listening socket on the same

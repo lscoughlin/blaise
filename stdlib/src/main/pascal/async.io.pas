@@ -248,20 +248,24 @@ begin
     Ctx.Millis := ADeadlineMs;
     Helper := SpawnFiber(@DeadlineHelper, Pointer(Ctx));
   end;
-  R.Add(AFd, AInterest, Pointer(Me));
-  FiberParkCurrent();          { resumed by reactor readiness or the helper }
-  R.Remove(AFd);
-  if Ctx <> nil then
-  begin
-    Result := not Ctx.Fired;
-    { Whichever side we are on, retire the helper: if it already fired it is
-      finishing; if the fd woke us first, cancel its sleep so it exits. }
-    Ctx.Cancel := True;
-    if not Ctx.Fired then
-      FiberCancel(Helper);
-  end
-  else
-    Result := True;
+  try
+    R.Add(AFd, AInterest, Pointer(Me));
+    try
+      FiberParkCurrent();
+      Result := (Ctx = nil) or not Ctx.Fired;
+    finally
+      { Cancellation raises from the park. Remove the borrowed task token
+        before the caller can close the fd and release the task. }
+      R.Remove(AFd);
+    end;
+  finally
+    if Ctx <> nil then
+    begin
+      Ctx.Cancel := True;
+      if not Ctx.Fired then
+        FiberCancel(Helper);
+    end;
+  end;
 end;
 
 { Wait for AInterest on AFd, honouring an optional deadline: park the fiber

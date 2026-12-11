@@ -261,6 +261,8 @@ type
     destructor Destroy; override;
     procedure Execute(AProc: TTaskProc);
     function Enqueue(AProc: TTaskProc): ISubmission;
+    { Nonblocking admission with a handle to cancel queued or running work. }
+    function TryEnqueue(AProc: TTaskProc; out ASubmission: ISubmission): Boolean;
     function TrySubmit(AProc: TTaskProc): Boolean;
     procedure Shutdown;
     function AwaitTermination(ATimeoutMs: Int32): Boolean;
@@ -805,6 +807,17 @@ var
 begin
   Self.FCore.Admit(AProc, True, S);
   Result := S;
+end;
+
+function TThreadPool.TryEnqueue(AProc: TTaskProc; out ASubmission: ISubmission): Boolean;
+var
+  S: TSubmission;
+begin
+  Result := Self.FCore.Admit(AProc, False, S);
+  if Result then
+    ASubmission := S
+  else
+    ASubmission := nil;
 end;
 
 function TThreadPool.TrySubmit(AProc: TTaskProc): Boolean;

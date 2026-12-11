@@ -89,6 +89,9 @@ type
 
 implementation
 
+uses
+  async.reactor;
+
 const
   { Bound on every fibre wait, in FiberSleep(1) steps (about two seconds). }
   WAIT_STEPS  = 2000;
@@ -827,8 +830,12 @@ end;
 procedure TCrossThreadWakeTests.TestForeignResumeWakesSchedulerInReactor;
 var
   Ms: Int64;
+  Before: Int;
 begin
+  Before := ReactorFdCount();
   Ms := RunCrossThreadWake(True);
+  AssertEquals('cancelling the parked accept removes its registration',
+    Before, ReactorFdCount());
   AssertTrue('the resumed fibre ran', Ms >= 0);
   AssertTrue('the foreign resume was prompt (' + IntToStr(Ms) + ' ms)', Ms < 1000);
 end;

@@ -169,9 +169,38 @@ var
   GMigBadVal: Int32;     { resumes that saw another value }
   GMigBadAddr: Int32;    { resumes that saw another address }
   GMigResumes: Int32;    { every resume checked }
-  GMigMoved: Int32;      { resumes on an OS thread other than the starting one }
   GMigFibres: Int32;     { fibres that resumed on another thread at least once }
   GMigDone: Int32;       { fibres that ran to the end of their loop }
+
+  GMigWitness: TFiberTask;
+  GMigPeerReady, GMigOriginHeld, GMigWitnessDone, GMigBarrierTimeouts: Int32;
+
+{ These two short barriers deliberately occupy their OS worker. The peer
+  holds the second worker until the parked witness's original worker has
+  entered HoldMigrationOrigin. Only the peer can then resume the witness. }
+function WaitMigrationFlag(var Flag: Int32): Boolean;
+var Deadline: Int64;
+begin
+  Deadline := MonotonicNowNs() + Int64(5000000000);
+  while (MonotonicNowNs() < Deadline) and (_AtomicAddInt32(@Flag, 0) = 0) do ;
+  Result := _AtomicAddInt32(@Flag, 0) <> 0;
+end;
+
+procedure HoldMigrationOrigin(Arg: Pointer);
+begin
+  _AtomicAddInt32(@GMigOriginHeld, 1);
+  if not WaitMigrationFlag(GMigWitnessDone) then
+    _AtomicAddInt32(@GMigBarrierTimeouts, 1);
+end;
+
+procedure ResumeMigrationWitness(Arg: Pointer);
+begin
+  _AtomicAddInt32(@GMigPeerReady, 1);
+  if not WaitMigrationFlag(GMigOriginHeld) then
+    _AtomicAddInt32(@GMigBarrierTimeouts, 1);
+  { Always wake the witness, including on a barrier timeout. }
+  FiberResume(GMigWitness);
+end;
 
 procedure MigFibre(Arg: Pointer);
 var
@@ -183,7 +212,7 @@ var
   Moved: Boolean;
 begin
   Me := Int32(Arg);
-  GMig := Me;
+  GMig := 100 + Me;
   P := Pointer(@GMig);
   StartTid := FibreOsThreadId();
   Moved := False;
@@ -193,18 +222,27 @@ begin
     { A little work between yields so the peer workers can steal. }
     for I := 1 to 200 do
       Spin := Spin + I;
-    FiberYield();
+    if (Me = 0) and (K = 1) then
+    begin
+      if WaitMigrationFlag(GMigPeerReady) then
+      begin
+        SpawnFiber(@HoldMigrationOrigin, nil);
+        FiberParkCurrent();
+      end
+      else
+        _AtomicAddInt32(@GMigBarrierTimeouts, 1);
+    end
+    else
+      FiberYield();
     _AtomicAddInt32(@GMigResumes, 1);
-    if GMig <> Me then
+    if GMig <> 100 + Me then
       _AtomicAddInt32(@GMigBadVal, 1);
     if Pointer(@GMig) <> P then
       _AtomicAddInt32(@GMigBadAddr, 1);
     if FibreOsThreadId() <> StartTid then
-    begin
       Moved := True;
-      _AtomicAddInt32(@GMigMoved, 1);
-    end;
   end;
+  if Me = 0 then _AtomicAddInt32(@GMigWitnessDone, 1);
   if Moved then
     _AtomicAddInt32(@GMigFibres, 1);
   _AtomicAddInt32(@GMigDone, 1);
@@ -217,21 +255,29 @@ begin
   GMigBadVal := 0;
   GMigBadAddr := 0;
   GMigResumes := 0;
-  GMigMoved := 0;
   GMigFibres := 0;
   GMigDone := 0;
+  GMigBarrierTimeouts := 0;
+  GMigPeerReady := 0;
+  GMigOriginHeld := 0;
+  GMigWitnessDone := 0;
+  GMigWitness := SpawnFiber(@MigFibre, nil);
+  SpawnFiber(@ResumeMigrationWitness, nil);
+  RunSchedulerMC(2);
+  ResetScheduler();
+  GMigWitness := nil;
+  AssertEquals('both workers completed the handoff within the deadline', 0,
+    GMigBarrierTimeouts);
+  AssertEquals('the witness resumed on another OS thread', 1, GMigFibres);
   for I := 1 to MIG_FIBRES do
     SpawnFiber(@MigFibre, Pointer(I));
   RunSchedulerMC(4);
   ResetScheduler();
-  AssertEquals('every fibre ran its whole loop', MIG_FIBRES, GMigDone);
+  AssertEquals('every fibre ran its whole loop', MIG_FIBRES + 1, GMigDone);
   AssertEquals('every resume saw the fibre''s own value', 0, GMigBadVal);
   AssertEquals('every resume saw the fibre''s own address', 0, GMigBadAddr);
-  AssertEquals('every resume was checked', MIG_FIBRES * MIG_YIELDS,
+  AssertEquals('every resume was checked', (MIG_FIBRES + 1) * MIG_YIELDS,
     GMigResumes);
-  AssertTrue('no fibre resumed on a different OS thread than it started on: '
-    + 'the migration test proved nothing (moved resumes '
-    + IntToStr(GMigMoved) + ')', GMigFibres > 0);
 end;
 
 { --- 3. a fresh fibre starts from the declared initial value ---------------- }

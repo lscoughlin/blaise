@@ -212,7 +212,15 @@ end;
 
 procedure TKqueueReactor.Add(AFd: Int; AInterest: TIoInterests; AToken: Pointer);
 begin
-  Self.ApplyInterest(AFd, AInterest, AToken);
+  try
+    Self.ApplyInterest(AFd, AInterest, AToken);
+  except
+    { Add owns a fresh descriptor. A successful read filter must be removed
+      if the same kernel object rejects the subsequent write filter. }
+    Self.Change(AFd, FILT_READ_U16, EV_DELETE, 0, nil);
+    Self.Change(AFd, FILT_WRITE_U16, EV_DELETE, 0, nil);
+    raise;
+  end;
   { Atomic: fibres on different workers Add and Remove concurrently, and a
     lost update left the count at 0 with an fd registered, so no worker polled
     the reactor and the fibre slept to its deadline (card B5c). }

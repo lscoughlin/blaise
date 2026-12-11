@@ -269,6 +269,7 @@ function Submit<T>(const AExecutor: IExecutor;
   AFunc: TTaskFunc<T>): IPromise<T>;
 
   TThreadPool = class(IExecutor)
+    function TryEnqueue(AProc: TTaskProc; out ASubmission: ISubmission): Boolean;
   public
     constructor Create(AWorkers: Int32; AQueueBound: Int32);
     destructor Destroy; override;
@@ -283,6 +284,7 @@ function Submit<T>(const AExecutor: IExecutor;
   end;
 ----
 
+* `TThreadPool.TryEnqueue` returns immediately. On success it supplies the same cancellation handle as `Enqueue`. A full or shutting-down pool returns False and clears the handle.
 * `Execute` queues `AProc`; `Enqueue` does the same and returns the submission's handle.  Both raise `EExecutorRejected` when the executor is shutting down.  On a full bounded executor they wait for room (a cancellation point) and raise only if the executor shuts down meanwhile.  `TrySubmit` queues `AProc` unless the executor is full or shutting down and returns whether it was accepted; it never blocks and never raises for those two reasons.
 * `Submit<T>(Executor, Func)` queues `Func` and returns its promise; it raises `EExecutorRejected` like `Execute`.  A failure of `Func` reaches only the returned promise; it does not cancel other submissions.  `Promise.Cancel` calls `ISubmission.Cancel`.
 * `ISubmission.Cancel` removes the submission from the queue if it has not started; otherwise it requests cooperative cancellation of the fibre running it, as `IThread.Terminate` does.

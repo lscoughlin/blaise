@@ -2422,6 +2422,15 @@ begin
     if P <> nil then
       Exit(P);
   end;
+  { A yielded fibre returns to the bottom of its owner's deque. Give an
+    older runnable fibre a turn even when every worker is busy yielding and
+    none can steal. Offset this pick from the injector fairness check. }
+  if (AW.PickTick and (INJECTOR_EVERY - 1)) = 1 then
+  begin
+    P := AW.Deque.Steal();
+    if P <> nil then
+      Exit(P);
+  end;
   { 1. LIFO hand-off slot (the just-woken fiber, kept hot on the waker). }
   if AW.Handoff <> nil then
   begin

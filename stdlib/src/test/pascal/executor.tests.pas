@@ -51,6 +51,7 @@ type
     procedure TestSubmitValue_RoundTrip;
     procedure TestFailure_ReachesOnlyItsOwnPromise;
     procedure TestExecute_FailureDoesNotEndTheWorker;
+    procedure TestTryEnqueue_QueuedHandleAndRejection;
     procedure TestTrySubmit_FalseWhenFull;
     procedure TestTrySubmit_FalseWhenShuttingDown;
     procedure TestExecute_FullWaitsForRoom;
@@ -84,6 +85,7 @@ type
     procedure TestMany_BoundedQueueConservation;
     procedure TestDestroy_DrainsAndJoins;
     procedure TestOneWorker_InterleavesManyLiveFibres;
+    procedure TestOneWorker_YieldResumesOlderRunnableFibre;
     procedure TestParkedFibre_FreesItsWorker;
     procedure TestBlockingOsWait_RaisesOnSharedWorker;
     procedure TestBoundFibre_StaysOnItsOsThread;
@@ -478,6 +480,40 @@ begin
 end;
 
 { --- admission --------------------------------------------------------------- }
+
+procedure TExecutorTests.TestTryEnqueue_QueuedHandleAndRejection;
+var
+  Pool: TThreadPool;
+  Block, Work: TTaskProc;
+  Queued, Rejected: ISubmission;
+begin
+  ResetState();
+  Pool := TThreadPool.Create(1, 1);
+  Block := MakeBlocker();
+  Work := procedure
+    begin
+      _AtomicAddInt32(@GSum, 1);
+    end;
+  try
+    Pool.Execute(Block);
+    AssertTrue('the worker took the blocker', WaitCount(GStarted, 1, GET_MS));
+    AssertTrue('queued task accepted', Pool.TryEnqueue(Work, Queued));
+    AssertTrue('accepted handle', Queued <> nil);
+    Rejected := Queued;
+    AssertFalse('full pool rejects without waiting', Pool.TryEnqueue(Work, Rejected));
+    AssertTrue('rejection clears the handle', Rejected = nil);
+    Queued.Cancel();
+    AssertTrue('cancellation returned the reserved slot', Pool.TryEnqueue(Work, Queued));
+    Pool.Shutdown();
+    AssertFalse('shutdown rejects', Pool.TryEnqueue(Work, Rejected));
+  finally
+    OpenGate();
+    Pool.Shutdown();
+  end;
+  AssertTrue('drained', Pool.AwaitTermination(GET_MS));
+  AssertEquals('only replacement ran', 1, Load(GSum));
+  Pool.Free();
+end;
 
 procedure TExecutorTests.TestTrySubmit_FalseWhenFull;
 var
@@ -1409,6 +1445,36 @@ begin
   AssertTrue('drained', Pool.AwaitTermination(GET_MS));
   AssertEquals('all finished', N, Load(GCount));
   Pool.Free();
+end;
+
+procedure TFiberPoolTests.TestOneWorker_YieldResumesOlderRunnableFibre;
+var
+  Pool: TFiberPool;
+begin
+  ResetState();
+  Pool := MakeFiberPool(1, 0);
+  Pool.Execute(procedure
+    begin
+      while Load(GGate) = 0 do FiberYield();
+      _AtomicAddInt32(@GCount, 1);
+    end);
+  Pool.Execute(procedure
+    var I: Int32;
+    begin
+      OpenGate();
+      for I := 1 to 10000 do
+      begin
+        FiberYield();
+        if Load(GCount) > 0 then
+        begin
+          _AtomicAddInt32(@GSeen, 1);
+          Break;
+        end;
+      end;
+    end);
+  Pool.Shutdown();
+  AssertTrue('both fibres drained', Pool.AwaitTermination(GET_MS));
+  AssertEquals('the older fibre resumed while its peer yielded', 1, Load(GSeen));
 end;
 
 procedure TFiberPoolTests.TestParkedFibre_FreesItsWorker;
