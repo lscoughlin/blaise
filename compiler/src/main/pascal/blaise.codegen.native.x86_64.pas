@@ -6330,17 +6330,15 @@ begin
   end
   else if AFA.IsClassAccess then
   begin
-    Self.Emit(Format(#9'movq %s, %s', [Self.VarOperand(AFA.RecordName), ADstReg]));
+    Self.EmitVarBaseToReg(AFA.RecordName, False, ADstReg);
     if AFA.IsVarParam then
       { var-param class: slot -> caller var -> instance }
       Self.Emit(Format(#9'movq (%s), %s', [ADstReg, ADstReg]));
   end
   else if AFA.IsVarParam then
-  begin
-    Self.Emit(Format(#9'movq %s, %s', [Self.VarOperand(AFA.RecordName), ADstReg]));
-  end
+    Self.EmitVarBaseToReg(AFA.RecordName, False, ADstReg)
   else
-    Self.EmitVarAddr(AFA.RecordName, ADstReg);
+    Self.EmitVarBaseToReg(AFA.RecordName, True, ADstReg);
   { Add the field offset to reach the fat pointer's obj slot. }
   if AFA.FieldInfo.Offset > 0 then
     Self.Emit(Format(#9'addq $%d, %s', [AFA.FieldInfo.Offset, ADstReg]));
@@ -7397,6 +7395,14 @@ begin
       begin
         if IntIdx2 < 6 then
           Self.AddSlot(P.ParamName, P.ResolvedType, Offset)
+        else if IsMethodPtrType(P.ResolvedType) and not P.IsVarParam then
+        begin
+          { A closure arrives as one pointer. Its by-value copy occupies two
+            words and must live in the callee's frame. }
+          FFrame.Add('$incoming.' + P.ParamName, StackOff);
+          Self.AddSlot(P.ParamName, P.ResolvedType, Offset);
+          Inc(StackOff, 8);
+        end
         else
         begin
           { Stack-passed param: lives at +StackOff(%rbp), pushed by caller. }
@@ -14281,6 +14287,11 @@ begin
       ParamIntf := DeclaredIntfParamAt(
         AIntf.MethodParams(AIntf.MethodIndex(AMethName)), I);
       Self.PushIntfArg(Arg, ParamIntf);
+    end
+    else if IsMethodPtrType(Self.IntfParamTypeAt(AIntf, AMethName, I, Arg)) then
+    begin
+      Self.EmitFatArgAddrToRax(Arg);
+      Self.Emit(#9'pushq %rax');
     end
     else if IsFloatFamily(Self.IntfParamTypeAt(AIntf, AMethName, I, Arg)) then
     begin
@@ -29142,7 +29153,10 @@ begin
     P := TMethodParam(ADecl.Params.Items[I]);
     if P.IsOpenArray or P.IsVarParam then Continue;
     if not IsMethodPtrType(P.ResolvedType) then Continue;
-    Self.Emit(Format(#9'movq %s, %%rsi', [Self.VarOperand(P.ParamName)]));
+    if FFrame.ContainsKey('$incoming.' + P.ParamName) then
+      Self.Emit(Format(#9'movq %s, %%rsi', [Self.VarOperand('$incoming.' + P.ParamName)]))
+    else
+      Self.Emit(Format(#9'movq %s, %%rsi', [Self.VarOperand(P.ParamName)]));
     Self.Emit(Format(#9'leaq %s, %%rdx', [Self.VarOperand(P.ParamName)]));
     Self.Emit(#9'movq (%rsi), %rax');
     Self.Emit(#9'movq 8(%rsi), %rcx');

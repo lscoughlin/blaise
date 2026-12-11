@@ -17763,11 +17763,12 @@ begin
   else if FIsFunction and
           (ADecl.ResolvedReturnType.Kind = tyInterface) then
   begin
-    EmitLoadSlot('x9', '__sret');
+    { Large frame offsets use x9 as a scratch register. Load the complete
+      interface before placing the caller's result address there. }
     EmitLoadSlot('x0', 'Result');
-    Self.Emit(#9'str x0, [x9]');
-    EmitLoadSlot('x0', 'Result_itab');
-    Self.Emit(#9'str x0, [x9, #8]');
+    EmitLoadSlot('x1', 'Result_itab');
+    EmitLoadSlot('x9', '__sret');
+    Self.Emit(#9'stp x0, x1, [x9]');
   end
   else if FIsFunction and FResultSingle then
   begin
@@ -20057,7 +20058,7 @@ begin
      (TMethodParam(ADecl.Params.Items[AIndex]).ResolvedType <> nil) and
      (TMethodParam(ADecl.Params.Items[AIndex]).ResolvedType.Kind = tyInterface) and
      (AArg.ResolvedType <> nil) and
-     (AArg.ResolvedType.Kind in [tyClass, tyPointer]) then
+     (AArg.ResolvedType.Kind in [tyClass, tyPointer, tyNil]) then
     Result := True;
 end;
 

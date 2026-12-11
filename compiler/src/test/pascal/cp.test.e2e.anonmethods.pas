@@ -371,6 +371,7 @@ type
       garbage Self and a segfault outside it
       (BUG-20261106-captured-property-getter). }
     procedure TestRun_PropertyOnCapturedLocal;
+    procedure TestRun_CapturedObjectInterfaceFieldArgument;
     { A literal in a STATIC method calls the type's static methods and reads
       its static vars bare, as the method itself may -- directly, from a
       literal nested in it, and from a nested routine's literal
@@ -4683,6 +4684,31 @@ begin
   if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
   AssertLeakFreeOnAll(Src, 'True 7 8' + LineEnding + 'show 7' + LineEnding +
     '8 7' + LineEnding + '6 8 6' + LineEnding + '14' + LineEnding);
+end;
+
+procedure TE2EAnonMethodTests.TestRun_CapturedObjectInterfaceFieldArgument;
+const
+  Src = '''
+    program CapturedInterface;
+    type
+      IValue = interface function Value: Int; end;
+      TValue = class(IValue) function Value: Int; end;
+      THolder = class Field: IValue; end;
+      TProc = reference to procedure;
+    function TValue.Value: Int; begin Result := 42 end;
+    procedure Use(const V: IValue); begin WriteLn(V.Value()) end;
+    procedure Test;
+    var H: THolder; P: TProc;
+    begin
+      H := THolder.Create(); H.Field := TValue.Create();
+      P := procedure begin Use(H.Field) end;
+      Use(H.Field); P()
+    end;
+    begin Test() end.
+    ''';
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertLeakFreeOnAll(Src, '42' + LineEnding + '42' + LineEnding)
 end;
 
 procedure TE2EAnonMethodTests.TestRun_PropertyOnCapturedLocal;
