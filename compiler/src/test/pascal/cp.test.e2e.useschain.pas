@@ -98,6 +98,17 @@ type
       exported by a unit it does not use, even when that unit was compiled
       first in the same build ("Ambiguous overload of 'JoinPath'"). }
     procedure TestRun_PrivateRoutine_IgnoresUnusedUnitsExport;
+    { A unit's private routine named like a System routine is that unit's
+      alone: another unit, and the program, still call the System routine
+      (BUG-20261128-impl-routine-leaks-into-other-units). }
+    procedure TestRun_PrivateRoutine_NamedLikeBuiltin_StaysPrivate;
+    { ADR-0147: a unit's routine named like a built-in function is called in
+      the unit and in its users; a unit that does not use it gets System's }
+    procedure TestRun_UnitFunction_NamedLikeBuiltin_ShadowsForItsUsers;
+    { Units exporting a procedure and a function in one overload set, one
+      in each order: the program calls each by its arguments
+      (BUG-20261128-mixed-overload-proc-func). }
+    procedure TestRun_UnitMixedProcFuncOverloads_EitherOrder;
     { An inherited property's accessors are named after the class that
       declares them, even when the derived class's unit is not used by the
       code that reaches it through another unit's property (it linked
@@ -1198,6 +1209,167 @@ begin
   if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
   AssertTrue('compile+run: ' + Output, CompileAndRunWithUnits(UJX, UJY, Prog, Output, RCode));
   AssertEquals('each unit''s own JoinPath', 'x|y' + LE + 'a/b' + LE, Output);
+end;
+
+procedure TE2EUsesChainTests.TestRun_UnitFunction_NamedLikeBuiltin_ShadowsForItsUsers;
+const
+  UA = '''
+    unit ushba;
+    interface
+    function DirectoryExists(const ADir: string): Boolean;
+    procedure A();
+    implementation
+    function DirectoryExists(const ADir: string): Boolean;
+    begin
+      Result := True
+    end;
+    function Trim(const S: string): string;
+    begin
+      Result := '[' + S + ']'
+    end;
+    procedure A();
+    begin
+      WriteLn('A: ', DirectoryExists('/blaise-none-xyz'), ' ', Trim(' x '))
+    end;
+    end.
+    ''';
+  UB = '''
+    unit ushbb;
+    interface
+    procedure B();
+    implementation
+    uses SysUtils;
+    procedure B();
+    begin
+      WriteLn('B: ', DirectoryExists('/blaise-none-xyz'), ' ', Trim(' x '))
+    end;
+    end.
+    ''';
+  Prog = '''
+    program P;
+    uses SysUtils, ushba, ushbb;
+    begin
+      A();
+      B();
+      WriteLn('P: ', DirectoryExists('/blaise-none-xyz'), ' ', Trim(' x '))
+    end.
+    ''';
+var Output: string; RCode: Int;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertTrue('compile+run: ' + Output, CompileAndRunWithUnits(UA, UB, Prog, Output, RCode));
+  AssertEquals('ushba''s DirectoryExists in ushba and P; System''s in ushbb',
+    'A: True [ x ]' + LE + 'B: False x' + LE + 'P: True x' + LE, Output);
+end;
+
+procedure TE2EUsesChainTests.TestRun_PrivateRoutine_NamedLikeBuiltin_StaysPrivate;
+const
+  UA = '''
+    unit upba;
+    interface
+    procedure A();
+    implementation
+    procedure RemoveDir(const ADir: string);
+    begin
+      WriteLn('private RemoveDir')
+    end;
+    procedure A();
+    begin
+      RemoveDir('/x')
+    end;
+    end.
+    ''';
+  UB = '''
+    unit upbb;
+    interface
+    procedure B();
+    implementation
+    procedure B();
+    begin
+      RemoveDir('/blaise-none-xyz');
+      WriteLn('B: System RemoveDir')
+    end;
+    end.
+    ''';
+  Prog = '''
+    program P;
+    uses upba, upbb;
+    begin
+      A();
+      B();
+      RemoveDir('/blaise-none-xyz');
+      WriteLn('P: System RemoveDir')
+    end.
+    ''';
+var Output: string; RCode: Int;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertTrue('compile+run: ' + Output, CompileAndRunWithUnits(UA, UB, Prog, Output, RCode));
+  AssertEquals('upba''s own RemoveDir, System''s elsewhere',
+    'private RemoveDir' + LE + 'B: System RemoveDir' + LE +
+    'P: System RemoveDir' + LE, Output);
+end;
+
+procedure TE2EUsesChainTests.TestRun_UnitMixedProcFuncOverloads_EitherOrder;
+const
+  UF = '''
+    unit umixf;
+    interface
+    function ReadLineF(out S: string): Boolean; overload;
+    procedure ReadLineF(); overload;
+    implementation
+    var N: Int;
+    function ReadLineF(out S: string): Boolean;
+    begin
+      Inc(N);
+      S := 'f' + IntToStr(N);
+      Result := N <= 2
+    end;
+    procedure ReadLineF();
+    begin
+      WriteLn('f proc')
+    end;
+    end.
+    ''';
+  UP = '''
+    unit umixp;
+    interface
+    procedure ReadLineP(); overload;
+    function ReadLineP(out S: string): Boolean; overload;
+    implementation
+    var N: Int;
+    procedure ReadLineP();
+    begin
+      WriteLn('p proc')
+    end;
+    function ReadLineP(out S: string): Boolean;
+    begin
+      Inc(N);
+      S := 'p' + IntToStr(N);
+      Result := N <= 2
+    end;
+    end.
+    ''';
+  Prog = '''
+    program P;
+    uses umixf, umixp;
+    var L: string;
+    begin
+      while ReadLineF(L) do
+        WriteLn(L);
+      ReadLineF();
+      while ReadLineP(L) do
+        WriteLn(L);
+      ReadLineP()
+    end.
+    ''';
+var Output: string; RCode: Int;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertTrue('compile+run: ' + Output, CompileAndRunWithUnits(UF, UP, Prog, Output, RCode));
+  AssertEquals('each call by its arguments',
+    'f1' + LE + 'f2' + LE + 'f proc' + LE +
+    'p1' + LE + 'p2' + LE + 'p proc' + LE, Output);
 end;
 
 procedure TE2EUsesChainTests.TestRun_CrossUnitVar_LastWins;

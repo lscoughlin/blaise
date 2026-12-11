@@ -1012,6 +1012,13 @@ type
       which never returns.  Both registers are preserved; x16 is
       clobbered. }
     procedure EmitDynIndexCheck(const ABase, AIdx: string);
+    { The failing branch of a range check: releases a parked owned value
+      (FRngFailLoad), then calls _Raise_RangeError, which never returns. }
+    procedure EmitRangeFail();
+    { x0 := the index of an index check (IsIndexCheck), raising a range
+      error when it is outside the array's bounds (ADR-0144).  x16 and x17
+      are clobbered. }
+    procedure EmitIndexCheck(ACall: TFuncCallExpr);
     procedure EmitNonOwningFieldStore(AFld: TFieldInfo; const ABase: string);
     { ABaseInfo describes the CONTAINING field for a nested Self path
       (Self.FIntermediate.SubField) — AFld then describes only SubField, whose
@@ -3887,6 +3894,7 @@ begin
   Self.Emit(#9'str x0, [x19]');
   Self.Emit(#9'ldr x19, [sp], #16');
   EmitPopTo('x1');
+  EmitDynIndexCheck('x0', 'x1');                 { ADR-0145 }
   Self.Emit(#9'add x0, x0, x1');
 end;
 
@@ -5776,6 +5784,7 @@ begin
     Self.Emit(#9'ldr x19, [sp], #16');
     EmitPopTo('x0');                               { byte }
     EmitPopTo('x1');                               { index }
+    EmitDynIndexCheck('x9', 'x1');                 { ADR-0145 }
     Self.Emit(#9'add x9, x9, x1');
     Self.Emit(#9'strb w0, [x9]');
     Exit;
@@ -6436,6 +6445,11 @@ begin
   Dest := FIntDest;
   DestW := FIntDestW;
   FIntDest := '';
+  if IsIndexCheck(AExpr) then
+  begin
+    EmitIndexCheck(TFuncCallExpr(AExpr));
+    Exit;
+  end;
   { ClassCreate carries the resolved CONSTRUCTOR in ResolvedDecl, so it must
     be claimed before any arm that lowers a resolved call as a plain call }
   if (AExpr is TFuncCallExpr) and
@@ -8342,6 +8356,7 @@ begin
     EmitRecFieldAddrToX0(TFieldAccessExpr(AExpr));
     Self.Emit(#9'ldr x0, [x0]');
     EmitPopTo('x1');
+    EmitDynIndexCheck('x0', 'x1');               { ADR-0145 }
     Self.Emit(#9'add x0, x0, x1');
     Self.Emit(#9'ldrb w0, [x0]');
     Exit;
@@ -8414,6 +8429,10 @@ begin
       Self.Emit(#9'mov x1, x0');
       EmitPopTo('x0');
     end;
+    { a string's index is checked against its length (ADR-0145); a PChar
+      is a pointer, unchecked }
+    if TStringSubscriptExpr(AExpr).StrExpr.ResolvedType.IsString() then
+      EmitDynIndexCheck('x0', 'x1');
     Self.Emit(#9'add x0, x0, x1');
     Self.Emit(#9'ldrb w0, [x0]');
     Exit;
@@ -12642,6 +12661,7 @@ begin
       EmitPopTo('x0');                             { byte value }
       EmitPopTo('x1');                             { index }
       Self.Emit(#9'add sp, sp, #16');              { drop the slot }
+      EmitDynIndexCheck('x9', 'x1');               { ADR-0145 }
       Self.Emit(#9'add x9, x9, x1');
       Self.Emit(#9'strb w0, [x9]');
       Exit;
@@ -12682,6 +12702,7 @@ begin
     Self.Emit(#9'ldr x19, [sp], #16');             { restore x19 }
     EmitPopTo('x0');                               { byte value }
     EmitPopTo('x1');                               { index }
+    EmitDynIndexCheck('x9', 'x1');                 { ADR-0145 }
     Self.Emit(#9'add x9, x9, x1');
     Self.Emit(#9'strb w0, [x9]');
     Exit;
@@ -21346,6 +21367,12 @@ begin
   Self.Emit(Format(#9'cmp %s, x16', [AIdx]));
   Self.Emit(Format(#9'b.lo %s', [OkL]));
   Self.Emit(FailL + ':');
+  EmitRangeFail();
+  Self.Emit(OkL + ':');
+end;
+
+procedure TArm64Backend.EmitRangeFail();
+begin
   { an owned value parked for the store this check guards is released
     first: the raise skips the store that would have taken it over }
   if FRngFailLoad <> '' then
@@ -21361,6 +21388,39 @@ begin
   end;
   EmitCallSym('_Raise_RangeError');
   Self.Emit(#9'brk #1');
+end;
+
+procedure TArm64Backend.EmitIndexCheck(ACall: TFuncCallExpr);
+var
+  OkL: string;
+  Lo, Hi: Int64;
+begin
+  { x0 := the index, checked (ADR-0144).  One unsigned compare of
+    index - Lo against Hi - Lo rejects an index below Lo too: it wraps to a
+    huge unsigned value.  An open array's count, High + 1, is 0 when it is
+    empty, so every index fails. }
+  OkL := NewLabel('rngok');
+  Self.EmitExprToX0(TASTExpr(ACall.Args.Items[0]));
+  if ACall.Args.Count = 3 then
+  begin
+    Lo := TIntLiteral(ACall.Args.Items[1]).Value;
+    Hi := TIntLiteral(ACall.Args.Items[2]).Value;
+    EmitIntLiteral('x16', Lo);
+    Self.Emit(#9'sub x16, x0, x16');
+    EmitIntLiteral('x17', Hi - Lo);
+    Self.Emit(#9'cmp x16, x17');
+    Self.Emit(Format(#9'b.ls %s', [OkL]));
+  end
+  else
+  begin
+    EmitPushX0();
+    Self.EmitExprToX0(TASTExpr(ACall.Args.Items[1]));
+    Self.Emit(#9'add x17, x0, #1');
+    EmitPopTo('x0');
+    Self.Emit(#9'cmp x0, x17');
+    Self.Emit(Format(#9'b.lo %s', [OkL]));
+  end;
+  EmitRangeFail();
   Self.Emit(OkL + ':');
 end;
 

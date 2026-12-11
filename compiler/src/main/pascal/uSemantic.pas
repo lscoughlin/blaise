@@ -633,14 +633,22 @@ type
       when the base is not a simple named entity. }
     function  IndexBaseDescr(AExpr: TASTExpr): string;
     { Reject a compile-time-constant static-array index that falls outside the
-      declared bounds (BUG-20260921-const-array-index-out-of-bounds).  A
-      non-constant index is left alone: there is no runtime range check, so
-      the bounds are only knowable here when the index folds.  ADescr names
-      the array in the diagnostic (may be empty). }
+      declared bounds (BUG-20260921-const-array-index-out-of-bounds,
+      ADR-0133).  A non-constant index is checked at run time instead
+      (CheckedIndex, ADR-0144).  ADescr names the array in the diagnostic
+      (may be empty). }
     procedure CheckConstArrayIndexInRange(AIndexExpr: TASTExpr;
                                           AArrType: TTypeDesc;
                                           const ADescr: string;
                                           ALine, ACol: Int);
+    { The index to use for AIndex into an array of type AArrType (ADR-0144):
+      AIndex itself when no check is needed, else an index check
+      (INDEX_CHECK_NAME) around it.  A static array's index is checked
+      against its declared bounds unless it is a constant (which
+      CheckConstArrayIndexInRange has checked); an open array's always,
+      against High(AOpenName).  A dynamic array checks its own (ADR-0134). }
+    function  CheckedIndex(AIndex: TASTExpr; AArrType: TTypeDesc;
+                           const AOpenName: string): TASTExpr;
     { Reject a compile-time-constant value stored into a SUBRANGE or ENUM
       destination when it falls outside that type's range
       (BUG-20260921-no-compile-time-range-check).  Covers stores, value
@@ -834,6 +842,24 @@ type
     function  ResolveStandaloneOverload(const AName: string;
       AArity: Int; AArgs: TObjectList;
       ALine, ACol: Int; const AQualUnit: string = ''): TMethodDecl;
+    { Whether the code being analysed sees some standalone routine named
+      AName: a candidate ResolveStandaloneOverload would consider.  The
+      global index holds every unit's routines, the private ones too.
+      AFunctionsOnly: only a function counts. }
+    function  HasVisibleStandalone(const AName, AQualUnit: string;
+      AFunctionsOnly: Boolean = False): Boolean;
+    { Whether a call in an expression may name the routine symbol ASym: a
+      function, or an overload set holding one.  A set may mix procedures
+      and functions, and the symbol a lookup returns is only one of them, so
+      the set's other members are asked too: the NextOverload chain of a
+      scope's set, and the visible standalone routines of the name. }
+    function  NamesFunction(ASym: TSymbol; const AName,
+      AQualUnit: string): Boolean;
+    { Whether ACand, one of the global overload group of its name, is a
+      candidate for a call in the code being analysed; AWinUnit as for
+      ResolveOverloadInGroup }
+    function  IsVisibleOverloadCand(ACand: TMethodDecl;
+      const AWinUnit: string): Boolean;
     { ResolveStandaloneOverload's scoring over the candidates AGrp (a list
       of TMethodDecl); AWinUnit, when set, admits only that unit's }
     function  ResolveOverloadInGroup(AGrp: TObjectList; const AName: string;
@@ -1084,8 +1110,14 @@ type
       method leaves FCurrentClass unset -- it has no Self) }
     function  BareMemberOwner: TRecordTypeDesc;
     function  NestedRoutineSym(const AName, AQualifierUnit: string): TSymbol;
+    { AExpr, a call in an expression, chose MDecl from an overload set that
+      may mix procedures and functions: it must be a function }
+    procedure CheckCallYieldsValue(MDecl: TMethodDecl; AExpr: TFuncCallExpr);
     function  AnalyseDirectFuncCall(AExpr: TFuncCallExpr;
       ASym: TSymbol): TTypeDesc;
+    function  AnalyseStandaloneFuncCall(AExpr: TFuncCallExpr;
+      AArgsAnalysed: Boolean): TTypeDesc;
+    function  ShadowingUserRoutine(const AName, AQualUnit: string): TSymbol;
     function  BareStaticCallExpr(AOwner: TRecordTypeDesc; AMDecl: TMethodDecl;
       AExpr: TFuncCallExpr): TMethodCallExpr;
     function  BareStaticCallStmt(AOwner: TRecordTypeDesc; AMDecl: TMethodDecl;
@@ -1899,6 +1931,23 @@ end;
 { The suffix for an "Undeclared function/procedure" error when the name
   is a routine of the Math unit, so a program that calls Sin without
   'uses Math' is told where it lives. }
+{ The intrinsics the analyser recognises by name only, with no System
+  symbol: a unit's or program's routine of the name is called instead
+  (ADR-0147), as for a System routine. }
+function IsNamedIntrinsic(const AName: string): Boolean;
+const
+  Names: array[0..11] of string = ('High', 'Low', 'SizeOf', 'Succ', 'Pred',
+    'Concat', 'HasClassAttribute', 'GetClassAttribute', 'HasMethodAttribute',
+    'GetMethodAttribute', 'MethodAttributeCount', 'GetMethodAttributeAt');
+var
+  I: Int;
+begin
+  for I := 0 to High(Names) do
+    if SameText(Names[I], AName) then
+      Exit(True);
+  Result := False;
+end;
+
 function MathUnitHint(const AName: string): string;
 const
   Names: array[0..27] of string = (
@@ -2178,9 +2227,11 @@ begin
     Result := 'use TDecimal (unit Numerics.Decimal), or TMoney (unit ' +
       'Numerics.Money) for an amount in a currency'
   else if SameText(AName, 'Variant') or SameText(AName, 'OleVariant') then
-    Result := 'use overloads or generics, a record ' +
-      'with a variant part, or array of const for a parameter that takes ' +
-      'values of several types'
+    { Blaise has no variant parts (ADR-0106): a value of one of several
+      kinds is a record with a kind field and a field for each kind }
+    Result := 'use overloads or generics, array of const for a ' +
+      'parameter that takes values of several types, or a record with a ' +
+      'kind field and a field for each kind'
   else if SameText(AName, 'Char') or SameText(AName, 'AnsiChar') or
           SameText(AName, 'WideChar') then
     Result := 'a string''s byte S[N] is a Byte, ' +
@@ -10558,8 +10609,8 @@ begin
   if (AIndexExpr = nil) or (AArrType = nil) or
      (AArrType.Kind <> tyStaticArray) then
     Exit;
-  { Only a folding index is checkable — a variable index has no
-    compile-time value, and Blaise has no runtime range check. }
+  { Only a folding index is checkable here -- a variable index has no
+    compile-time value, and is checked at run time (CheckedIndex). }
   if not Self.TryEvalConstIntExpr(AIndexExpr, Idx) then
     Exit;
   Arr := TStaticArrayTypeDesc(AArrType);
@@ -10573,6 +10624,62 @@ begin
     Format('Array index %d is out of bounds%s (valid range is %d..%d)',
       [Idx, Who, Arr.LowBound, Arr.HighBound]),
     ALine, ACol);
+end;
+
+function TSemanticAnalyser.CheckedIndex(AIndex: TASTExpr; AArrType: TTypeDesc;
+                                        const AOpenName: string): TASTExpr;
+var
+  Idx: Int64;
+  Call, HighCall: TFuncCallExpr;
+  Lit: TIntLiteral;
+  Base: TIdentExpr;
+begin
+  Result := AIndex;
+  if (AIndex = nil) or (AArrType = nil) or IsIndexCheck(AIndex) then
+    Exit;
+  if not (AArrType.Kind in [tyStaticArray, tyOpenArray]) then
+    Exit;
+  if (AArrType.Kind = tyOpenArray) and (AOpenName = '') then
+    Exit;
+  Call := TFuncCallExpr.Create();
+  Call.Name := INDEX_CHECK_NAME;
+  Call.Line := AIndex.Line;
+  Call.Col := AIndex.Col;
+  if AArrType.Kind = tyStaticArray then
+  begin
+    if Self.TryEvalConstIntExpr(AIndex, Idx) then
+    begin
+      Call.Free();
+      Exit;
+    end;
+    Call.Args.Add(AIndex);
+    Lit := TIntLiteral.Create();
+    Lit.Value := TStaticArrayTypeDesc(AArrType).LowBound;
+    Lit.ResolvedType := FTable.TypeInt64;
+    Call.Args.Add(Lit);
+    Lit := TIntLiteral.Create();
+    Lit.Value := TStaticArrayTypeDesc(AArrType).HighBound;
+    Lit.ResolvedType := FTable.TypeInt64;
+    Call.Args.Add(Lit);
+  end
+  else
+  begin
+    Call.Args.Add(AIndex);
+    HighCall := TFuncCallExpr.Create();
+    HighCall.Name := 'High';
+    HighCall.QualifierUnit := 'System';
+    HighCall.Line := AIndex.Line;
+    HighCall.Col := AIndex.Col;
+    Base := TIdentExpr.Create();
+    Base.Name := AOpenName;
+    Base.Line := AIndex.Line;
+    Base.Col := AIndex.Col;
+    HighCall.Args.Add(Base);
+    Self.AnalyseExpr(HighCall);
+    Call.Args.Add(HighCall);
+  end;
+  Call.ResolvedType := AIndex.ResolvedType;
+  Result := Call;
 end;
 
 procedure TSemanticAnalyser.EnumIndexBounds(AIdxType: TTypeDesc;
@@ -11544,6 +11651,12 @@ var
 begin
   { a System constant of the same name is shadowed, as a constant does }
   FTable.DisplaceBuiltin(ASym.Name);
+  { and so is a System routine (ADR-0147): the displaced symbol is kept for
+    the code that cannot see this declaration, and for System.Name }
+  Prev := FTable.CurrentScope.LookupLocal(ASym.Name);
+  if (Prev <> nil) and Prev.IsBuiltin and
+     (Prev.Kind in [skProcedure, skFunction]) then
+    FTable.ExtractLocal(ASym.Name);
   if FTable.Define(ASym) then
     Exit(True);
   Prev := FTable.CurrentScope.LookupLocal(ASym.Name);
@@ -16670,6 +16783,7 @@ begin
       Alloc.Line := ACall.Line;
       Alloc.Col := ACall.Col;
       Alloc.Name := 'GetMem';
+      Alloc.QualifierUnit := 'System';
       Alloc.Args.Add(Size);
       Addr := TAddrOfExpr.Create();
       Addr.Line := ACall.Line;
@@ -16689,6 +16803,7 @@ begin
       Call.Line := ACall.Line;
       Call.Col := ACall.Col;
       Call.Name := 'ZeroMem';
+      Call.QualifierUnit := 'System';
       Call.Args.Add(CloneExpr(Arg));
       Call.Args.Add(Size);
       Block.Stmts.Add(Call);
@@ -16714,6 +16829,7 @@ begin
       Call.Line := ACall.Line;
       Call.Col := ACall.Col;
       Call.Name := 'FreeMem';
+      Call.QualifierUnit := 'System';
       Call.Args.Add(CloneExpr(Arg));
       Block.Stmts.Add(Call);
     end;
@@ -19952,6 +20068,7 @@ begin
     SemanticError('Array index must be an ordinal type', AAssign.Line, AAssign.Col);
   Self.CheckConstArrayIndexInRange(AAssign.PropIndexExpr, AFieldType,
     AAssign.FieldName, AAssign.Line, AAssign.Col);
+  AAssign.PropIndexExpr := Self.CheckedIndex(AAssign.PropIndexExpr, AFieldType, '');
   { Hint a bracket set literal against the element set type — a plain-variable
     array element write already does this (AnalyseExprHinted), but the
     field-array element destination (R.Arr[0] := [3, 200]) went through the
@@ -21803,6 +21920,85 @@ begin
     AArity, AArgs, ALine, ACol, WinUnit);
 end;
 
+function TSemanticAnalyser.IsVisibleOverloadCand(ACand: TMethodDecl;
+  const AWinUnit: string): Boolean;
+var
+  EffUnit: string;
+begin
+  { Inside a generic view an implementation-section routine of the VIEWED
+    unit is visible (F1): the view analyses the declaring unit's bodies, so
+    its unit is the "current" one for the privacy check below. }
+  EffUnit := FCurrentUnitName;
+  if (FGenericViews.Count > 0) and (FTable <> nil) and
+     (FTable.GenericViewUnit <> '') then
+    EffUnit := FTable.GenericViewUnit;
+  { Impl-only (implementation-section) routines are PRIVATE to their unit.
+    When several units each declare a same-named private helper (e.g.
+    DiagAbort in both blaise_arc and blaise_exc), only the one owned by the
+    unit currently being analysed is a valid candidate -- the others are not
+    visible here and must not count toward ambiguity.  Routines exported
+    from an interface (IsImplOnly=False) remain globally visible as before. }
+  if ACand.IsImplOnly and (ACand.OwningUnit <> '') and
+     (EffUnit <> '') and
+     not SameText(ACand.OwningUnit, EffUnit) then
+    Exit(False);
+  if (AWinUnit <> '') and not SameText(ACand.OwningUnit, AWinUnit) then
+    Exit(False);
+  { An exported routine of a unit the current code does not use is not
+    visible here either: a unit compiled earlier in the same build must not
+    make another unit's call ambiguous. }
+  if (ACand.OwningUnit <> '') and (FCurrentUnitName <> '') and
+     not SameText(ACand.OwningUnit, FCurrentUnitName) and
+     not Self.IsUnitVisible(ACand.OwningUnit) then
+    Exit(False);
+  { A generic function instance belongs to the module that instantiated it:
+    each module emits its own weak copy, so another module's same-named
+    instance is not a second candidate. }
+  if (StrPos('<', ACand.Name) >= 0) and
+     not SameText(ACand.OwningUnit, FCurrentUnitName) then
+    Exit(False);
+  Result := True;
+end;
+
+function TSemanticAnalyser.HasVisibleStandalone(const AName,
+  AQualUnit: string; AFunctionsOnly: Boolean): Boolean;
+var
+  Grp: TObjectList;
+  WinUnit: string;
+  I: Int;
+begin
+  Result := False;
+  Grp := GroupOf(FProcGroups, AName);
+  if Grp = nil then Exit;
+  if AQualUnit <> '' then
+    WinUnit := AQualUnit
+  else
+    WinUnit := ShadowWinnerUnit(AName);
+  for I := 0 to Grp.Count - 1 do
+    if Self.IsVisibleOverloadCand(TMethodDecl(Grp.Items[I]), WinUnit) and
+       (not AFunctionsOnly or
+        (TMethodDecl(Grp.Items[I]).ResolvedReturnType <> nil)) then
+      Exit(True);
+end;
+
+function TSemanticAnalyser.NamesFunction(ASym: TSymbol; const AName,
+  AQualUnit: string): Boolean;
+var
+  S: TSymbol;
+begin
+  S := ASym;
+  while S <> nil do
+  begin
+    if S.Kind = skFunction then
+      Exit(True);
+    S := S.NextOverload;
+  end;
+  { a user routine -- not a System procedure, which has no declaration }
+  Result := (ASym.Kind = skProcedure) and (ASym.Decl is TMethodDecl) and
+    (TMethodDecl(ASym.Decl).EnclosingDecl = nil) and
+    Self.HasVisibleStandalone(AName, AQualUnit, True);
+end;
+
 function TSemanticAnalyser.ResolveNestedOverload(ASym: TSymbol;
   AArgs: TObjectList; const AName: string; ALine, ACol: Int): TMethodDecl;
 var
@@ -21849,18 +22045,10 @@ var
   FixedN:      Int;
   DefaultedN:  Int;
   WinUnit:     string;
-  EffUnit:     string;
 begin
   Result    := nil;
   TotalCnt  := 0;
   WinUnit := AWinUnit;
-  { Inside a generic view an implementation-section routine of the VIEWED
-    unit is visible (F1): the view analyses the declaring unit's bodies,
-    so its unit is the "current" one for the privacy check below. }
-  EffUnit := FCurrentUnitName;
-  if (FGenericViews.Count > 0) and (FTable <> nil) and
-     (FTable.GenericViewUnit <> '') then
-    EffUnit := FTable.GenericViewUnit;
   ArityMatch := TObjectList.Create(False);
   try
     Grp := AGrp;
@@ -21868,31 +22056,7 @@ begin
       for I := 0 to Grp.Count - 1 do
       begin
         Cand := TMethodDecl(Grp.Items[I]);
-        { Impl-only (implementation-section) routines are PRIVATE to their
-          unit.  When several units each declare a same-named private helper
-          (e.g. DiagAbort in both blaise_arc and blaise_exc), only the one
-          owned by the unit currently being analysed is a valid candidate —
-          the others are not visible here and must not count toward
-          ambiguity.  Routines exported from an interface (IsImplOnly=False)
-          remain globally visible as before. }
-        if Cand.IsImplOnly and (Cand.OwningUnit <> '') and
-           (EffUnit <> '') and
-           not SameText(Cand.OwningUnit, EffUnit) then
-          Continue;
-        if (WinUnit <> '') and not SameText(Cand.OwningUnit, WinUnit) then
-          Continue;
-        { An exported routine of a unit the current code does not use is not
-          visible here either: a unit compiled earlier in the same build must
-          not make another unit's call ambiguous. }
-        if (Cand.OwningUnit <> '') and (FCurrentUnitName <> '') and
-           not SameText(Cand.OwningUnit, FCurrentUnitName) and
-           not Self.IsUnitVisible(Cand.OwningUnit) then
-          Continue;
-        { A generic function instance belongs to the module that
-          instantiated it: each module emits its own weak copy, so another
-          module's same-named instance is not a second candidate. }
-        if (StrPos('<', Cand.Name) >= 0) and
-           not SameText(Cand.OwningUnit, FCurrentUnitName) then
+        if not Self.IsVisibleOverloadCand(Cand, WinUnit) then
           Continue;
         Inc(TotalCnt);
         { A varargs external accepts any argument count >= its fixed
@@ -22286,7 +22450,6 @@ var
   MDecl:   TMethodDecl;
   Par:     TMethodParam;
   ArgType: TTypeDesc;
-  Idx:     Int;
   I:       Int;
   PT:      TProceduralTypeDesc;
   FldInfo: TFieldInfo;
@@ -22513,9 +22676,10 @@ begin
   { For user-defined procs/funcs, validate arg count and types.
     Phase B: analyse all args FIRST so overload resolution can score
     them by type, then re-validate the chosen overload's parameter
-    modes (var/out arguments). }
-  Idx := FProcIndex.IndexOf(ACall.Name);
-  if Idx >= 0 then
+    modes (var/out arguments).  Only a routine visible here counts: another
+    unit's private routine of a System routine's name is in the global
+    index too, and must leave the call to the System routine. }
+  if Self.HasVisibleStandalone(ACall.Name, ACall.QualifierUnit) then
   begin
     { Steer a bare shared enum member to the enum this proc expects before
       bottom-up analysis pins it by last-wins. }
@@ -22566,6 +22730,8 @@ begin
       ValidateVarArgsExtras(ACall.Args, MDecl, ACall.Name, ACall.Line, ACall.Col);
     AppendDefaultArgs(ACall.Args, MDecl, ACall.Name, ACall.Line, ACall.Col);
     ACall.ResolvedDecl := MDecl;
+    { the user's routine, never a built-in of the same name (ADR-0147) }
+    ACall.ResolvesToUserRoutine := True;
   end
   else
   begin
@@ -22940,6 +23106,7 @@ begin
   Arr.Col := AExpr.Col;
   Arr.Elements.Add(Value);
   AExpr.Name := 'Format';
+  AExpr.QualifierUnit := 'System';
   AExpr.Args.Add(Spec);
   AExpr.Args.Add(Arr);
   Result := Self.AnalyseFuncCallExpr(AExpr);
@@ -22979,6 +23146,16 @@ begin
   AExpr.ResolvedType := Result;
 end;
 
+procedure TSemanticAnalyser.CheckCallYieldsValue(MDecl: TMethodDecl;
+  AExpr: TFuncCallExpr);
+begin
+  if MDecl.ResolvedReturnType = nil then
+    SemanticError(
+      Format('''%s'' is not a function: the overload its arguments fit ' +
+        'is a procedure', [AExpr.Name]),
+      AExpr.Line, AExpr.Col);
+end;
+
 { AExpr calls the single routine MDecl, which is not in the global overload
   index -- a nested routine, or a scoped one: check and bind the arguments
   against MDecl alone. }
@@ -23010,6 +23187,7 @@ begin
       Format('No matching overload for ''%s'' with %d argument(s)',
         [AExpr.Name, AExpr.Args.Count]),
       AExpr.Line, AExpr.Col);
+  Self.CheckCallYieldsValue(MDecl, AExpr);
   ResolveDeferredArrowArgs(AExpr.Args, MDecl);
   if (AExpr.Args.Count < MinArity(MDecl)) or
      (AExpr.Args.Count > MDecl.Params.Count) then
@@ -23063,6 +23241,110 @@ begin
     Result := nil;
 end;
 
+{ AExpr calls a unit- or program-level routine: resolve it among the
+  visible overloads of its name, by its arguments.  AArgsAnalysed: the
+  arguments are analysed already. }
+function TSemanticAnalyser.AnalyseStandaloneFuncCall(AExpr: TFuncCallExpr;
+  AArgsAnalysed: Boolean): TTypeDesc;
+var
+  MDecl: TMethodDecl;
+  Par: TMethodParam;
+  ArgType: TTypeDesc;
+  I: Int;
+begin
+  if FProcIndex.IndexOf(AExpr.Name) < 0 then
+    SemanticError(
+      Format('Cannot find declaration for function ''%s''', [AExpr.Name]),
+      AExpr.Line, AExpr.Col);
+
+  { Phase B: analyse args first, then score overloads by argument type.
+    A bare shared enum member is first steered to the enum the target expects
+    at its position, so the right ordinal is pinned before bottom-up analysis. }
+  if not AArgsAnalysed then
+  begin
+    HintBareEnumArgs(AExpr.Name, AExpr.Args);
+    for I := 0 to AExpr.Args.Count - 1 do
+      Self.AnalyseArgSlot(AExpr.Args, I);
+  end;
+
+  MDecl := ResolveStandaloneOverload(AExpr.Name, AExpr.Args.Count,
+    AExpr.Args, AExpr.Line, AExpr.Col, AExpr.QualifierUnit);
+  if MDecl = nil then
+    SemanticError(
+      Format('No matching overload for ''%s'' with %d argument(s)',
+        [AExpr.Name, AExpr.Args.Count]),
+      AExpr.Line, AExpr.Col);
+  Self.CheckCallYieldsValue(MDecl, AExpr);
+  ResolveDeferredArrowArgs(AExpr.Args, MDecl);
+
+  { Var-param actuals must be L-values with exactly matching types — mirrors
+    the statement form (AnalyseProcCall); the expression form skipped this,
+    so a non-lvalue slipped through to codegen (BUG-011). }
+  for I := 0 to AExpr.Args.Count - 1 do
+  begin
+    if I >= MDecl.Params.Count then Break;   { varargs extras }
+    Par := TMethodParam(MDecl.Params.Items[I]);
+    if Par.IsVarParam then
+    begin
+      if not IsVarArgLValue(TASTExpr(AExpr.Args.Items[I])) then
+        SemanticError(
+          Format('var argument %d of ''%s'' must be a variable',
+            [I + 1, AExpr.Name]),
+          AExpr.Line, AExpr.Col);
+      CheckVarArgWidth(Par.ResolvedType, TASTExpr(AExpr.Args.Items[I]),
+        I, AExpr.Name, AExpr.Line, AExpr.Col);
+      WarnIfVarArgIsForInLoopVar(TASTExpr(AExpr.Args.Items[I]));
+      ArgType := TASTExpr(AExpr.Args.Items[I]).ResolvedType;
+      CheckValueMatches(Par.ResolvedType, TASTExpr(AExpr.Args.Items[I]), ArgType,
+        Format('var argument %d of ''%s''', [I + 1, AExpr.Name]),
+        AExpr.Line, AExpr.Col);
+    end;
+  end;
+
+  RetypeSetLiteralArgs(AExpr.Args, MDecl);
+  CheckConstArgsInRange(AExpr.Args, MDecl, AExpr.Line, AExpr.Col);
+  if MDecl.IsVarArgs then
+    ValidateVarArgsExtras(AExpr.Args, MDecl, AExpr.Name, AExpr.Line, AExpr.Col);
+  AppendDefaultArgs(AExpr.Args, MDecl, AExpr.Name, AExpr.Line, AExpr.Col);
+  AExpr.ResolvedDecl := MDecl;
+  { the user's routine, never a built-in of the same name (ADR-0147) }
+  AExpr.ResolvesToUserRoutine := True;
+  Result := MDecl.ResolvedReturnType;
+end;
+
+{ The user routine a bare call to AName reaches instead of the compiler's
+  routine of that name (ADR-0147): a unit- or program-level routine visible
+  here, when AName also names a System routine or an intrinsic the analyser
+  recognises by name.  nil when the call is the compiler's, as for every
+  other name: System.Name, a local or a member of the same name, or no such
+  routine in sight. }
+function TSemanticAnalyser.ShadowingUserRoutine(const AName,
+  AQualUnit: string): TSymbol;
+var
+  Sym: TSymbol;
+  BareOwner: TRecordTypeDesc;
+begin
+  Result := nil;
+  if SameText(AQualUnit, 'System') or (StrPos('<', AName) >= 0) then
+    Exit;
+  if not FTable.IsSystemRoutine(AName) and not IsNamedIntrinsic(AName) then
+    Exit;
+  Sym := FTable.Lookup(AName);
+  if (Sym = nil) or Sym.IsBuiltin or
+     not (Sym.Kind in [skProcedure, skFunction]) or
+     not (Sym.Decl is TMethodDecl) or
+     (TMethodDecl(Sym.Decl).EnclosingDecl <> nil) then
+    Exit;
+  { an implicit-Self method of the name still comes first }
+  BareOwner := BareMemberOwner();
+  if (BareOwner <> nil) and (AQualUnit = '') and
+     (FindMethodDecl(BareOwner.Name, AName) <> nil) then
+    Exit;
+  if not Self.HasVisibleStandalone(AName, AQualUnit) then
+    Exit;
+  Result := Sym;
+end;
+
 function TSemanticAnalyser.AnalyseFuncCallExpr(AExpr: TFuncCallExpr): TTypeDesc;
 var
   BareOwner: TRecordTypeDesc;
@@ -23078,6 +23360,9 @@ var
   PT:      TProceduralTypeDesc;
   FldInfo: TFieldInfo;
 begin
+  { an index check this pass made (ADR-0144) is analysed already }
+  if IsIndexCheck(AExpr) then
+    Exit(AExpr.ResolvedType);
   if SameText(AExpr.Name, '__WriteFmt') then
     Exit(Self.AnalyseWriteFmt(AExpr));
   { A nested routine is reached before any built-in of the same name: a
@@ -23085,11 +23370,24 @@ begin
     the built-in arms below and the backends recognise built-ins by name, so
     the call is marked to keep them all off it. }
   Sym := Self.NestedRoutineSym(AExpr.Name, AExpr.QualifierUnit);
-  if (Sym <> nil) and (Sym.Kind = skFunction) then
+  if (Sym <> nil) and Self.NamesFunction(Sym, AExpr.Name, '') then
   begin
     NoteNameXref(AExpr.Line, AExpr.Col, AExpr.Name, Sym, True);
     AExpr.ResolvesToUserRoutine := True;
     Exit(Self.AnalyseDirectFuncCall(AExpr, Sym));
+  end;
+  { So is a unit's or program's own routine named like a System routine or
+    an intrinsic (ADR-0147) }
+  Sym := Self.ShadowingUserRoutine(AExpr.Name, AExpr.QualifierUnit);
+  if Sym <> nil then
+  begin
+    NoteNameXref(AExpr.Line, AExpr.Col, AExpr.Name, Sym, True);
+    AExpr.Name := Sym.Name;
+    if not Self.NamesFunction(Sym, AExpr.Name, AExpr.QualifierUnit) then
+      SemanticError(
+        Format('''%s'' is not a function', [AExpr.Name]),
+        AExpr.Line, AExpr.Col);
+    Exit(Self.AnalyseStandaloneFuncCall(AExpr, False));
   end;
   { HasClassAttribute(AClass, AAttrClass): Boolean — runtime query of the custom
     attribute RTTI stored in slot 7 of the class's typeinfo.  Both arguments
@@ -23566,7 +23864,7 @@ begin
     Exit;
   end;
 
-  if Sym.Kind <> skFunction then
+  if not Self.NamesFunction(Sym, AExpr.Name, AExpr.QualifierUnit) then
     SemanticError(
       Format('''%s'' is not a function', [AExpr.Name]),
       AExpr.Line, AExpr.Col);
@@ -24249,62 +24547,7 @@ begin
      (Sym.Decl <> nil) and (Sym.Decl is TMethodDecl) then
     Exit(Self.AnalyseDirectFuncCall(AExpr, Sym));
 
-  Idx := FProcIndex.IndexOf(AExpr.Name);
-  if Idx < 0 then
-    SemanticError(
-      Format('Cannot find declaration for function ''%s''', [AExpr.Name]),
-      AExpr.Line, AExpr.Col);
-
-  { Phase B: analyse args first, then score overloads by argument type.
-    A bare shared enum member is first steered to the enum the target expects
-    at its position, so the right ordinal is pinned before bottom-up analysis. }
-  if not ArgsAnalysed then
-  begin
-    HintBareEnumArgs(AExpr.Name, AExpr.Args);
-    for I := 0 to AExpr.Args.Count - 1 do
-      Self.AnalyseArgSlot(AExpr.Args, I);
-  end;
-
-  MDecl := ResolveStandaloneOverload(AExpr.Name, AExpr.Args.Count,
-    AExpr.Args, AExpr.Line, AExpr.Col, AExpr.QualifierUnit);
-  if MDecl = nil then
-    SemanticError(
-      Format('No matching overload for ''%s'' with %d argument(s)',
-        [AExpr.Name, AExpr.Args.Count]),
-      AExpr.Line, AExpr.Col);
-  ResolveDeferredArrowArgs(AExpr.Args, MDecl);
-
-  { Var-param actuals must be L-values with exactly matching types — mirrors
-    the statement form (AnalyseProcCall); the expression form skipped this,
-    so a non-lvalue slipped through to codegen (BUG-011). }
-  for I := 0 to AExpr.Args.Count - 1 do
-  begin
-    if I >= MDecl.Params.Count then Break;   { varargs extras }
-    Par := TMethodParam(MDecl.Params.Items[I]);
-    if Par.IsVarParam then
-    begin
-      if not IsVarArgLValue(TASTExpr(AExpr.Args.Items[I])) then
-        SemanticError(
-          Format('var argument %d of ''%s'' must be a variable',
-            [I + 1, AExpr.Name]),
-          AExpr.Line, AExpr.Col);
-      CheckVarArgWidth(Par.ResolvedType, TASTExpr(AExpr.Args.Items[I]),
-        I, AExpr.Name, AExpr.Line, AExpr.Col);
-      WarnIfVarArgIsForInLoopVar(TASTExpr(AExpr.Args.Items[I]));
-      ArgType := TASTExpr(AExpr.Args.Items[I]).ResolvedType;
-      CheckValueMatches(Par.ResolvedType, TASTExpr(AExpr.Args.Items[I]), ArgType,
-        Format('var argument %d of ''%s''', [I + 1, AExpr.Name]),
-        AExpr.Line, AExpr.Col);
-    end;
-  end;
-
-  RetypeSetLiteralArgs(AExpr.Args, MDecl);
-  CheckConstArgsInRange(AExpr.Args, MDecl, AExpr.Line, AExpr.Col);
-  if MDecl.IsVarArgs then
-    ValidateVarArgsExtras(AExpr.Args, MDecl, AExpr.Name, AExpr.Line, AExpr.Col);
-  AppendDefaultArgs(AExpr.Args, MDecl, AExpr.Name, AExpr.Line, AExpr.Col);
-  AExpr.ResolvedDecl := MDecl;
-  Result := MDecl.ResolvedReturnType;
+  Result := Self.AnalyseStandaloneFuncCall(AExpr, ArgsAnalysed);
 end;
 
 function TSemanticAnalyser.AnalyseMethodCallExpr(AExpr: TMethodCallExpr): TTypeDesc;
@@ -24776,6 +25019,7 @@ begin
     begin
       FmtCall := TFuncCallExpr.Create();
       FmtCall.Name := 'Format';
+      FmtCall.QualifierUnit := 'System';
       FmtCall.Line := AExpr.Line;
       FmtCall.Col  := AExpr.Col;
       FmtCall.Args.Add(AExpr.Args.Extract(AExpr.Args.Items[0]));
@@ -26014,8 +26258,12 @@ begin
           if (AAccess.PropIndexExpr <> nil) and
              (Sym.TypeDesc <> nil) and
              (Sym.TypeDesc.Kind = tyStaticArray) then
+          begin
             Self.CheckConstArrayIndexInRange(AAccess.PropIndexExpr,
               Sym.TypeDesc, AAccess.FieldName, AAccess.Line, AAccess.Col);
+            AAccess.PropIndexExpr := Self.CheckedIndex(AAccess.PropIndexExpr,
+              Sym.TypeDesc, '');
+          end;
         end;
         AAccess.ResolvedType := Sym.TypeDesc;
         Exit(Sym.TypeDesc);
@@ -26257,6 +26505,8 @@ begin
               to return the element type without ever checking the index). }
             Self.CheckConstArrayIndexInRange(AAccess.PropIndexExpr,
               Sym.TypeDesc, AAccess.FieldName, AAccess.Line, AAccess.Col);
+            AAccess.PropIndexExpr := Self.CheckedIndex(AAccess.PropIndexExpr,
+              Sym.TypeDesc, '');
             AAccess.ResolvedType := TStaticArrayTypeDesc(Sym.TypeDesc).ElementType;
             Exit(AAccess.ResolvedType);
           end;
@@ -26514,6 +26764,8 @@ begin
             the same omission. }
           Self.CheckConstArrayIndexInRange(AAccess.PropIndexExpr,
             Sym.TypeDesc, AAccess.FieldName, AAccess.Line, AAccess.Col);
+          AAccess.PropIndexExpr := Self.CheckedIndex(AAccess.PropIndexExpr,
+            Sym.TypeDesc, '');
           AAccess.ResolvedType := TStaticArrayTypeDesc(Sym.TypeDesc).ElementType;
           Exit(AAccess.ResolvedType);
         end;
@@ -26644,6 +26896,7 @@ begin
     AnalyseElementIndex('Static array', True);
     Self.CheckConstArrayIndexInRange(AAccess.PropIndexExpr,
       AFldType, AAccess.FieldName, AAccess.Line, AAccess.Col);
+    AAccess.PropIndexExpr := Self.CheckedIndex(AAccess.PropIndexExpr, AFldType, '');
     AAccess.IsArrayAccess := True;
     Result := TStaticArrayTypeDesc(AFldType).ElementType;
   end
@@ -29542,6 +29795,7 @@ begin
         AExpr.Line, AExpr.Col);
     Self.CheckConstArrayIndexInRange(AExpr.IndexExpr, StrType,
       IndexBaseDescr(AExpr.StrExpr), AExpr.Line, AExpr.Col);
+    AExpr.IndexExpr := Self.CheckedIndex(AExpr.IndexExpr, StrType, '');
     Result := TStaticArrayTypeDesc(StrType).ElementType;
     AExpr.ResolvedType := Result;
     Exit;
@@ -29554,6 +29808,9 @@ begin
       SemanticError(
         Format('Open-array index must be an integer, got ''%s''', [IdxType.Name]),
         AExpr.Line, AExpr.Col);
+    if AExpr.StrExpr is TIdentExpr then
+      AExpr.IndexExpr := Self.CheckedIndex(AExpr.IndexExpr, StrType,
+        TIdentExpr(AExpr.StrExpr).Name);
     Result := TOpenArrayTypeDesc(StrType).ElementType;
     AExpr.ResolvedType := Result;
     Exit;
@@ -29848,6 +30105,8 @@ begin
       SemanticError('Array index must be an ordinal type', AStmt.Line, AStmt.Col);
     Self.CheckConstArrayIndexInRange(AStmt.IndexExpr, AStmt.ResolvedArrayType,
       AStmt.ArrayName, AStmt.Line, AStmt.Col);
+    AStmt.IndexExpr := Self.CheckedIndex(AStmt.IndexExpr,
+      AStmt.ResolvedArrayType, '');
     ValType := AnalyseExprHinted(AStmt.ValueExpr, ElemT);
     Self.CheckConstValueInRange(ElemT, AStmt.ValueExpr,
       AStmt.Line, AStmt.Col);
@@ -29899,6 +30158,8 @@ begin
           SemanticError('Array index must be an ordinal type', AStmt.Line, AStmt.Col);
         Self.CheckConstArrayIndexInRange(AStmt.IndexExpr, BaseInfo.TypeDesc,
           AStmt.ArrayName, AStmt.Line, AStmt.Col);
+        AStmt.IndexExpr := Self.CheckedIndex(AStmt.IndexExpr,
+          BaseInfo.TypeDesc, '');
         ValType := AnalyseExprHinted(AStmt.ValueExpr, ElemT);
         Self.CheckConstValueInRange(ElemT, AStmt.ValueExpr,
           AStmt.Line, AStmt.Col);
@@ -30127,6 +30388,8 @@ begin
     IdxType := Self.AnalyseExprSlot(AStmt.IndexExpr);
     if not IdxType.IsNumeric() or IdxType.IsFloat() then
       SemanticError('Open array index must be an integer', AStmt.Line, AStmt.Col);
+    AStmt.IndexExpr := Self.CheckedIndex(AStmt.IndexExpr, Sym.TypeDesc,
+      AStmt.ArrayName);
     ValType := AnalyseExprHinted(AStmt.ValueExpr,
       TOpenArrayTypeDesc(Sym.TypeDesc).ElementType);
     Self.CheckConstValueInRange(TOpenArrayTypeDesc(Sym.TypeDesc).ElementType, AStmt.ValueExpr,
@@ -30148,6 +30411,7 @@ begin
     SemanticError('Array index must be an ordinal type', AStmt.Line, AStmt.Col);
   Self.CheckConstArrayIndexInRange(AStmt.IndexExpr, ArrType,
     AStmt.ArrayName, AStmt.Line, AStmt.Col);
+  AStmt.IndexExpr := Self.CheckedIndex(AStmt.IndexExpr, ArrType, '');
   ValType := AnalyseExprHinted(AStmt.ValueExpr, ArrType.ElementType);
   Self.CheckConstValueInRange(ArrType.ElementType, AStmt.ValueExpr,
     AStmt.Line, AStmt.Col);

@@ -480,6 +480,13 @@ type
       shape every element read parks it in); clobbers %rcx, which those
       readers pop the base into next. }
     procedure EmitDynIndexCheckTOS;
+    { The failing branch of a range check: releases a parked owned value
+      (FRngFailLoad), then calls _Raise_RangeError, which never returns. }
+    procedure EmitRangeFail;
+    { %rax := the index of an index check (IsIndexCheck), raising a range
+      error when it is outside the array's bounds (ADR-0144).  %r10 and
+      %r11 are clobbered. }
+    procedure EmitIndexCheck(ACall: TFuncCallExpr);
     { Register a global integer slot of the given type (idempotent; the first
       registration's type wins).  The width and signedness drive both the
       .data directive and every load/store of the slot. }
@@ -2222,6 +2229,14 @@ begin
   Self.Emit(Format(#9'cmpq -8(%s), %%rax', [ABaseReg]));
   Self.Emit(#9'jb ' + OkL);
   Self.Emit(FailL + ':');
+  Self.EmitRangeFail();
+  Self.Emit(OkL + ':');
+  if FRngFailSlot = '' then
+    DisarmRngFailRelease();
+end;
+
+procedure TX86_64Backend.EmitRangeFail;
+begin
   { an owned value parked for the store this check guards is released
     first: the raise skips the store that would have taken it over }
   if FRngFailLoad <> '' then
@@ -2233,9 +2248,42 @@ begin
       Self.Emit(#9'callq ' + FRngFailSym);
   end;
   Self.Emit(#9'callq _Raise_RangeError');
+end;
+
+procedure TX86_64Backend.EmitIndexCheck(ACall: TFuncCallExpr);
+var
+  OkL: string;
+  Lo, Hi: Int64;
+begin
+  { %rax := the index, checked (ADR-0144).  One unsigned compare of
+    index - Lo against Hi - Lo rejects an index below Lo too: it wraps to a
+    huge unsigned value.  An open array's count, High + 1, is 0 when it is
+    empty, so every index fails.  The check leaves an armed release (a
+    value parked for a later dynamic-array check) armed. }
+  OkL := Self.NewLabel('rngok');
+  Self.EmitExprToEax(TASTExpr(ACall.Args.Items[0]));
+  if ACall.Args.Count = 3 then
+  begin
+    Lo := TIntLiteral(ACall.Args.Items[1]).Value;
+    Hi := TIntLiteral(ACall.Args.Items[2]).Value;
+    Self.Emit(#9'movq %rax, %r11');
+    Self.Emit(Format(#9'movabsq $%d, %%r10', [Lo]));
+    Self.Emit(#9'subq %r10, %r11');
+    Self.Emit(Format(#9'movabsq $%d, %%r10', [Hi - Lo]));
+    Self.Emit(#9'cmpq %r10, %r11');
+    Self.Emit(#9'jbe ' + OkL);
+  end
+  else
+  begin
+    Self.Emit(#9'pushq %rax');
+    Self.EmitExprToEax(TASTExpr(ACall.Args.Items[1]));
+    Self.Emit(#9'leaq 1(%rax), %r11');
+    Self.Emit(#9'popq %rax');
+    Self.Emit(#9'cmpq %r11, %rax');
+    Self.Emit(#9'jb ' + OkL);
+  end;
+  Self.EmitRangeFail();
   Self.Emit(OkL + ':');
-  if FRngFailSlot = '' then
-    DisarmRngFailRelease();
 end;
 
 procedure TX86_64Backend.ArmRngFailReleaseSticky(AElem: TTypeDesc;
@@ -9857,6 +9905,11 @@ begin
     Self.Emit(#9'xorq %rax, %rax');
     Exit;
   end;
+  if IsIndexCheck(AExpr) then
+  begin
+    Self.EmitIndexCheck(TFuncCallExpr(AExpr));
+    Exit;
+  end;
 
   if IsDynArrayCopyCall(AExpr) then
   begin
@@ -11902,8 +11955,13 @@ begin
       Self.Emit(#9'movq %rax, %rsi');
       Self.Emit(#9'popq %rdi');
     end;
-    Self.Emit(#9'callq _OrdAt');
-    Self.Emit(#9'movslq %eax, %rax');
+    { the index is checked against the length (ADR-0145), then the byte
+      read inline }
+    Self.Emit(#9'movq %rsi, %rax');
+    Self.Emit(#9'movq %rdi, %rcx');
+    Self.EmitDynIndexCheck('%rcx');
+    Self.Emit(#9'addq %rcx, %rax');
+    Self.Emit(#9'movzbl (%rax), %eax');
     Exit;
   end;
 
@@ -12195,6 +12253,7 @@ begin
     Self.Emit(#9'pushq %rcx');
     Self.EmitExprToEax(FAE.PropIndexExpr);
     Self.Emit(#9'popq %rcx');
+    Self.EmitDynIndexCheck('%rcx');         { ADR-0145 }
     Self.Emit(#9'addq %rcx, %rax');
     Self.Emit(#9'movzbq (%rax), %rax');
     Exit;
@@ -12541,7 +12600,9 @@ begin
       Self.Emit(#9'callq _StringUnique');
       Self.Emit(#9'movq %rax, (%rbx)');
       Self.Emit(#9'popq %rbx');
-      Self.Emit(#9'popq %rcx');                  { index }
+      Self.Emit(#9'movq %rax, %rcx');            { the unique string }
+      Self.Emit(#9'popq %rax');                  { index }
+      Self.EmitDynIndexCheck('%rcx');            { ADR-0145 }
       Self.Emit(#9'addq %rcx, %rax');
       Exit;
     end;
@@ -20572,6 +20633,7 @@ begin
       Self.Emit(#9'popq %rbx');
       Self.Emit(#9'popq %rdx');                   { byte value }
       Self.Emit(#9'popq %rax');                   { index }
+      Self.EmitDynIndexCheck('%rcx');           { ADR-0145 }
       Self.Emit(#9'addq %rax, %rcx');
       Self.Emit(#9'movb %dl, (%rcx)');
       Exit;
@@ -21787,6 +21849,7 @@ begin
         Self.Emit(#9'popq %rdx');                 { byte value }
         Self.Emit(#9'popq %rax');                 { index }
         Self.Emit(#9'addq $8, %rsp');             { drop the slot }
+        Self.EmitDynIndexCheck('%rcx');           { ADR-0145 }
         Self.Emit(#9'addq %rax, %rcx');
         Self.Emit(#9'movb %dl, (%rcx)');
         Exit;
@@ -21824,6 +21887,7 @@ begin
       Self.Emit(#9'popq %rbx');                   { restore %rbx }
       Self.Emit(#9'popq %rdx');                   { byte value }
       Self.Emit(#9'popq %rax');                   { index }
+      Self.EmitDynIndexCheck('%rcx');           { ADR-0145 }
       Self.Emit(#9'addq %rax, %rcx');
       Self.Emit(#9'movb %dl, (%rcx)');
       Exit;
@@ -21916,13 +21980,22 @@ begin
         Self.EmitDynWriteBaseToRcx(SSA, 0);
         Self.EmitDynIndexCheck('%rcx');
         Self.Emit(Format(#9'movq %%rax, %s', [IdxTmp]));
+      end
+      else
+      begin
+        { An open array's index carries its own check against High (ADR-0144):
+          evaluate it first too, so an owned value is never computed for a
+          store that raises (it leaked) }
+        IdxTmp := Self.NewScratchOperand(8);
+        Self.EmitExprToEax(SSA.IndexExpr);
+        Self.Emit(Format(#9'movq %%rax, %s', [IdxTmp]));
       end;
       { Record-returning call into a DYNAMIC array: the call writes its
         result into a scratch buffer first (it may resize the array), then
         the element is derived fresh, its old fields released and the
         result moved in -- its +1 references transfer. }
       if (DAElemType.Kind = tyRecord) and Self.IsNativeRecordCall(SSA.ValueExpr) and
-         (IdxTmp <> '') then
+         (SSA.ResolvedArrayType.Kind = tyDynArray) then
       begin
         RecBuf := Self.NewScratchOperand(DAElemType.RawSize());
         Self.Emit(#9'pushq %rbx');
@@ -21955,7 +22028,8 @@ begin
         16-byte stack temp first (retain-new against a nil old, as the
         array-field arm does), then the element is derived fresh, its old
         obj released and the owned pair moved in. }
-      if (DAElemType.Kind = tyInterface) and (IdxTmp <> '') then
+      if (DAElemType.Kind = tyInterface) and
+         (SSA.ResolvedArrayType.Kind = tyDynArray) then
       begin
         Self.Emit(#9'pushq %rbx');
         Self.Emit(#9'subq $16, %rsp');
@@ -21990,7 +22064,7 @@ begin
       if (DAElemType.Kind = tyRecord) and Self.IsNativeRecordCall(SSA.ValueExpr) then
       begin
         Self.Emit(#9'pushq %rbx');
-        Self.EmitExprToEax(SSA.IndexExpr);
+        Self.Emit(Format(#9'movq %s, %%rax', [IdxTmp]));
         if SSA.BaseExpr <> nil then
           { Base ptr pushed before %rbx: now at 8(%rsp). }
           Self.Emit(#9'movq 8(%rsp), %rcx')
@@ -22039,7 +22113,7 @@ begin
       if DAElemType.Kind = tyInterface then
       begin
         Self.Emit(#9'pushq %r14');
-        Self.EmitExprToEax(SSA.IndexExpr);
+        Self.Emit(Format(#9'movq %s, %%rax', [IdxTmp]));
         if SSA.BaseExpr <> nil then
           Self.Emit(#9'movq 8(%rsp), %r14')     { base ptr pushed before %r14 }
         else if SSA.IsImplicitSelf then

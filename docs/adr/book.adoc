@@ -42,6 +42,8 @@ include::0115-conditional-compilation-symbol-presence-ifdef-predefined.adoc[leve
 
 include::0130-embedded-resources-embed-embedstr-not-fpc-s-r.adoc[leveloffset=+2]
 
+include::0146-the-migration-analyser-rewrites-only-what-keeps-its-meaning.adoc[leveloffset=+2]
+
 == Units and programs
 
 include::0053-unit-initialization-initialization-only-no-bare-begin-block.adoc[leveloffset=+2]
@@ -66,6 +68,8 @@ include::0121-implementation-section-declarations-are-unit-private.adoc[leveloff
 
 include::0122-uses-clause-visibility.adoc[leveloffset=+2]
 
+include::0147-unit-and-program-routines-may-shadow-built-in-routines.adoc[leveloffset=+2]
+
 == Strings
 
 include::0001-string.adoc[leveloffset=+2]
@@ -87,6 +91,8 @@ include::0008-numeric-char-literals-n.adoc[leveloffset=+2]
 include::0009-pchar.adoc[leveloffset=+2]
 
 include::0052-triple-single-quote-text-blocks.adoc[leveloffset=+2]
+
+include::0145-string-indices-are-always-bounds-checked.adoc[leveloffset=+2]
 
 == Numbers
 
@@ -171,6 +177,8 @@ include::0133-constant-array-indices-are-range-checked-at-compile-time.adoc[leve
 include::0134-dynamic-array-indices-are-always-bounds-checked.adoc[leveloffset=+2]
 
 include::0136-an-explicitly-numbered-enum-indexes-an-array-over-its.adoc[leveloffset=+2]
+
+include::0144-static-and-open-array-indices-are-always-bounds-checked.adoc[leveloffset=+2]
 
 == Records
 
