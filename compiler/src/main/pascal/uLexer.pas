@@ -15,7 +15,7 @@ unit uLexer;
 interface
 
 uses
-  SysUtils, Classes, Contnrs,   { Contnrs — TObjectList (the FPending queue) }
+  SysUtils, Classes, Contnrs, Generics.Collections,   { Contnrs — TObjectList (the FPending queue) }
   streams, uPasTokeniser, uStrCompat;
 
 type
@@ -121,11 +121,39 @@ type
                        depend on stable ordinals). }
   );
 
+  ISourceProvider = interface
+    function SourceExists(const APath: string): Boolean;
+    function ReadSource(const APath: string; out AContent: string): Boolean;
+  end;
+
+  TLexTriviaKind = (ltkWhitespace, ltkLineEnding, ltkComment, ltkDirective, ltkInactiveSource);
+
+  TLexTrivia = record
+    Kind: TLexTriviaKind;
+    ByteStart, ByteEnd, Line, Col: Int;
+    Text: string;
+  end;
+
+  TEmbedOrigin = record
+    DirectiveByteStart, DirectiveByteEnd, Line, Col: Int;
+    AssetPath: string;
+    IsStringEmbed: Boolean;
+    FirstTokenIndex, TokenCount: Int;
+  end;
+
+  TLexDiagnostic = record
+    Code, Message: string;
+    ByteStart, ByteEnd, Line, Col: Int;
+  end;
+
   TToken = record
     Kind:  TTokenKind;
     Value: string;   { parsed value: ident text, int digits, unescaped string }
     Line:  Int;
     Col:   Int;
+    ByteStart: Int;
+    ByteEnd: Int;
+    RawText: string;
   end;
 
   { One synthetic token queued by an EMBED/EMBEDSTR expansion.  A class
@@ -137,6 +165,8 @@ type
     Value: string;
     Line:  Int;
     Col:   Int;
+    ByteStart: Int;
+    ByteEnd: Int;
   end;
 
   TLexer = class
@@ -155,32 +185,56 @@ type
       cached .o exactly as editing the source does. }
     FEmbedded:     TStringList;
     FDiscoverEmbedsOnly: Boolean;
+    FSourceProvider: ISourceProvider;
+    FToolingMode: Boolean;
+    FTrivia: TList<TLexTrivia>;
+    FEmbedOrigins: TList<TEmbedOrigin>;
+    FDiagnostics: TList<TLexDiagnostic>;
+    FEmittedTokenCount: Int;
+    procedure RecordTrivia(AKind: TLexTriviaKind; AByteStart, AByteEnd,
+                           ALine, ACol: Int; const AText: string);
+    procedure RecordDiagnostic(const ACode, AMessage: string;
+                               AByteStart, AByteEnd, ALine, ACol: Int);
+    procedure CheckUnterminatedComment(const AText: string;
+                                       AByteStart, AByteEnd, ALine, ACol: Int);
     function MapKeyword(const AUpper: string): TTokenKind;
     function CodepointToUtf8(ACodepoint: Int32): string;
-    function UnescapeString(const ARaw: string): string;
-    function ProcessTextBlock(const ARaw: string): string;
+    function UnescapeString(const ARaw: string;
+                            AByteStart, AByteEnd, ALine, ACol: Int): string;
+    function ProcessTextBlock(const ARaw: string;
+                              AByteStart, AByteEnd, ALine, ACol: Int): string;
     function DirectiveName(const AText: string): string;
     function DirectiveArg(const AText: string): string;
     function DirectiveRawArg(const AText: string): string;
     function ResolveEmbedPath(const APath: string): string;
-    function ReadEmbedFile(const APath: string; ALine, ACol: Int;
-                           const ADirective: string): string;
+    function ReadEmbedFile(const APath: string; ALine, ACol,
+                           AByteStart, AByteEnd: Int;
+                           const ADirective: string;
+                           var AFound: Boolean): string;
     procedure QueueToken(AKind: TTokenKind; const AValue: string;
-                         ALine, ACol: Int);
-    procedure ExpandEmbed(const AText: string; ALine, ACol: Int);
-    procedure ExpandEmbedStr(const AText: string; ALine, ACol: Int);
+                         ALine, ACol, AByteStart, AByteEnd: Int);
+    procedure ExpandEmbed(const AText: string; ALine, ACol,
+                          AByteStart, AByteEnd: Int);
+    procedure ExpandEmbedStr(const AText: string; ALine, ACol,
+                             AByteStart, AByteEnd: Int);
     function IsDefined(const ASym: string): Boolean;
     procedure DefineSymbol(const ASym: string);
     procedure UndefSymbol(const ASym: string);
     procedure SeedPredefines;
     procedure SkipToElseOrEndif;
     procedure SkipToEndif;
-    procedure RejectUnsupportedDirective(const AName: string; ALine, ACol: Int);
+    procedure RejectUnsupportedDirective(const AName: string; ALine, ACol,
+                                         AByteStart, AByteEnd: Int);
     function ReadAsmBody: string;
   public
     constructor Create(const ASource: string; const AFilename: string = '');
     destructor Destroy; override;
     property Filename: string read FFilename;
+    property SourceProvider: ISourceProvider read FSourceProvider write FSourceProvider;
+    property ToolingMode: Boolean read FToolingMode write FToolingMode;
+    property Trivia: TList<TLexTrivia> read FTrivia;
+    property EmbedOrigins: TList<TEmbedOrigin> read FEmbedOrigins;
+    property Diagnostics: TList<TLexDiagnostic> read FDiagnostics;
     { Absolute paths of files pulled in by EMBED/EMBEDSTR while lexing.
       Read after a full lex to extend the unit-cache staleness key. }
     property EmbeddedFiles: TStringList read FEmbedded;
@@ -225,11 +279,70 @@ begin
   FPending := TObjectList.Create(True);   { owns the queued tokens }
   FPendingIdx := 0;
   FEmbedded := TStringList.Create();
+  FTrivia := TList<TLexTrivia>.Create();
+  FEmbedOrigins := TList<TEmbedOrigin>.Create();
+  FDiagnostics := TList<TLexDiagnostic>.Create();
+  FEmittedTokenCount := 0;
   Self.SeedPredefines();
+end;
+
+procedure TLexer.RecordTrivia(AKind: TLexTriviaKind; AByteStart, AByteEnd,
+                              ALine, ACol: Int; const AText: string);
+var
+  Tr: TLexTrivia;
+begin
+  if not FToolingMode then Exit;
+  Tr.Kind      := AKind;
+  Tr.ByteStart := AByteStart;
+  Tr.ByteEnd   := AByteEnd;
+  Tr.Line      := ALine;
+  Tr.Col       := ACol;
+  Tr.Text      := AText;
+  FTrivia.Add(Tr);
+end;
+
+procedure TLexer.RecordDiagnostic(const ACode, AMessage: string;
+                                  AByteStart, AByteEnd, ALine, ACol: Int);
+var
+  Diag: TLexDiagnostic;
+begin
+  if not FToolingMode then Exit;
+  Diag.Code      := ACode;
+  Diag.Message   := AMessage;
+  Diag.ByteStart := AByteStart;
+  Diag.ByteEnd   := AByteEnd;
+  Diag.Line      := ALine;
+  Diag.Col       := ACol;
+  FDiagnostics.Add(Diag);
+end;
+
+procedure TLexer.CheckUnterminatedComment(const AText: string;
+                                          AByteStart, AByteEnd, ALine, ACol: Int);
+var
+  Len: Int;
+begin
+  if not FToolingMode then Exit;
+  Len := Length(AText);
+  if Len = 0 then Exit;
+  if StrAt(AText, 0) = 123 then  // opening brace
+  begin
+    if (Len < 2) or (StrAt(AText, Len - 1) <> 125) then  // closing brace
+      Self.RecordDiagnostic('LEX002', 'Unterminated comment',
+        AByteStart, AByteEnd, ALine, ACol);
+  end
+  else if (Len >= 2) and (StrAt(AText, 0) = 40) and (StrAt(AText, 1) = 42) then  // opening paren-star
+  begin
+    if (Len < 4) or (StrAt(AText, Len - 2) <> 42) or (StrAt(AText, Len - 1) <> 41) then  // closing star-paren
+      Self.RecordDiagnostic('LEX002', 'Unterminated comment',
+        AByteStart, AByteEnd, ALine, ACol);
+  end;
 end;
 
 destructor TLexer.Destroy;
 begin
+  FDiagnostics.Free();
+  FEmbedOrigins.Free();
+  FTrivia.Free();
   FEmbedded.Free();
   FPending.Free();
   FDefines.Free();
@@ -457,7 +570,8 @@ begin
            + Chr($80 or (N and $3F));
 end;
 
-function TLexer.UnescapeString(const ARaw: string): string;
+function TLexer.UnescapeString(const ARaw: string;
+  AByteStart, AByteEnd, ALine, ACol: Int): string;
 { ARaw is the full source span. Handles: 'text' with '' → ' escaping,
   #nnnn / #$hhhh Unicode-codepoint literals (decimal or hex, UTF-8 encoded),
   and concatenated runs like 'abc'#13#10'def'. Uses OrdAt (0-based) so the body
@@ -465,6 +579,7 @@ function TLexer.UnescapeString(const ARaw: string): string;
 var
   I, Len, N, C: Int;
   Digits:       string;
+  Closed:       Boolean;
 begin
   Result := '';
   Len := Length(ARaw);
@@ -474,6 +589,7 @@ begin
     C := OrdAt(ARaw, I);
     if C = 39 then  { single quote }
     begin
+      Closed := False;
       I := I + 1;
       while I < Len do
       begin
@@ -487,6 +603,7 @@ begin
           end
           else
           begin
+            Closed := True;
             I := I + 1;
             Break;
           end;
@@ -497,6 +614,9 @@ begin
           I := I + 1;
         end;
       end;
+      if (not Closed) and FToolingMode then
+        Self.RecordDiagnostic('LEX001', 'Unterminated string literal',
+          AByteStart, AByteEnd, ALine, ACol);
     end
     else if C = 35 then  { '#' — a Unicode codepoint, decimal #nnnn or hex #$hhhh }
     begin
@@ -535,17 +655,36 @@ begin
         end;
       end;
       if N > $10FFFF then
-        raise Exception.Create(Format(
-          'Invalid Unicode codepoint in character literal: #%s (must be ' +
-          '0..$10FFFF, excluding surrogates $D800..$DFFF)', [Digits]));
-      Result := Result + CodepointToUtf8(Int32(N));
+      begin
+        if FToolingMode then
+          Self.RecordDiagnostic('LEX003',
+            Format('Invalid Unicode codepoint in character literal: #%s (must be ' +
+              '0..$10FFFF, excluding surrogates $D800..$DFFF)', [Digits]),
+            AByteStart, AByteEnd, ALine, ACol)
+        else
+          raise Exception.Create(Format(
+            'Invalid Unicode codepoint in character literal: #%s (must be ' +
+            '0..$10FFFF, excluding surrogates $D800..$DFFF)', [Digits]));
+      end
+      else if FToolingMode and ((N >= $D800) and (N <= $DFFF)) then
+        Self.RecordDiagnostic('LEX003',
+          Format('Invalid Unicode codepoint in character literal: #%s (must be ' +
+            '0..$10FFFF, excluding surrogates $D800..$DFFF)', [Digits]),
+          AByteStart, AByteEnd, ALine, ACol)
+      else if FToolingMode and ((Digits = '') or (Digits = '$')) then
+        Self.RecordDiagnostic('LEX003',
+          Format('Invalid character escape literal: #%s', [Digits]),
+          AByteStart, AByteEnd, ALine, ACol)
+      else
+        Result := Result + CodepointToUtf8(Int32(N));
     end
     else
       I := I + 1;
   end;
 end;
 
-function TLexer.ProcessTextBlock(const ARaw: string): string;
+function TLexer.ProcessTextBlock(const ARaw: string;
+  AByteStart, AByteEnd, ALine, ACol: Int): string;
 var
   Len, I, C, Margin, Skip: Int;
   Body: string;
@@ -556,6 +695,15 @@ begin
     I := I + 1;
   if (I < Len) and (OrdAt(ARaw, I) = 10) then
     I := I + 1;
+  if FToolingMode and
+     ((Len < I + 3) or (StrAt(ARaw, Len - 1) <> 39) or
+      (StrAt(ARaw, Len - 2) <> 39) or (StrAt(ARaw, Len - 3) <> 39)) then
+  begin
+    Self.RecordDiagnostic('LEX001', 'Unterminated string literal',
+      AByteStart, AByteEnd, ALine, ACol);
+    Result := StrCopyTail(ARaw, I);
+    Exit;
+  end;
   Body := StrCopyFrom(ARaw, I, Len - 3 - I);
 
   Margin := 0;
@@ -745,21 +893,59 @@ end;
 { Read an embedded file whole, as raw bytes.  Deliberately NOT via
   TStringList, which would normalise line endings and drop a trailing
   newline -- an embedded asset must arrive byte-for-byte. }
-function TLexer.ReadEmbedFile(const APath: string; ALine, ACol: Int;
-                              const ADirective: string): string;
+function TLexer.ReadEmbedFile(const APath: string; ALine, ACol,
+                              AByteStart, AByteEnd: Int;
+                              const ADirective: string;
+                              var AFound: Boolean): string;
 var
-  Full:  string;
-  FIn:   TFileInputStream;
-  N:     Int;
-  Got:   Int;
-  Chunk: Int;
+  Full:    string;
+  Content: string;
+  FIn:     TFileInputStream;
+  N:       Int;
+  Got:     Int;
+  Chunk:   Int;
 begin
   Result := '';
+  AFound := False;
   Full := Self.ResolveEmbedPath(APath);
+
+  { Check SourceProvider overlay first when configured. }
+  if FSourceProvider <> nil then
+  begin
+    if FSourceProvider.SourceExists(Full) and
+       FSourceProvider.ReadSource(Full, Content) then
+    begin
+      Result := Content;
+      AFound := True;
+      if FEmbedded.IndexOf(Full) < 0 then
+        FEmbedded.Add(Full);
+      Exit;
+    end;
+    if (APath <> Full) and FSourceProvider.SourceExists(APath) and
+       FSourceProvider.ReadSource(APath, Content) then
+    begin
+      Result := Content;
+      AFound := True;
+      if FEmbedded.IndexOf(APath) < 0 then
+        FEmbedded.Add(APath);
+      Exit;
+    end;
+  end;
+
   if not FileExists(Full) then
+  begin
+    if FToolingMode then
+    begin
+      Self.RecordDiagnostic('LEX004',
+        Format('%s: file not found ''%s'' (resolved to ''%s'') at line %d col %d in %s',
+          [ADirective, APath, Full, ALine, ACol, FFilename]),
+        AByteStart, AByteEnd, ALine, ACol);
+      Exit;
+    end;
     raise Exception.Create(Format(
       '%s: file not found ''%s'' (resolved to ''%s'') at line %d col %d in %s',
       [ADirective, APath, Full, ALine, ACol, FFilename]));
+  end;
   try
     FIn := TFileInputStream.Create(Full);
     try
@@ -784,12 +970,24 @@ begin
     end;
   except
     on E: Exception do
+    begin
+      if FToolingMode then
+      begin
+        Self.RecordDiagnostic('LEX004',
+          Format('%s: cannot read ''%s'' at line %d col %d in %s: %s',
+            [ADirective, Full, ALine, ACol, FFilename, E.Message]),
+          AByteStart, AByteEnd, ALine, ACol);
+        Result := '';
+        Exit;
+      end;
       { Keep the underlying reason -- an EACCES and an EIO read very
         differently to whoever has to fix the build. }
       raise Exception.Create(Format(
         '%s: cannot read ''%s'' at line %d col %d in %s: %s',
         [ADirective, Full, ALine, ACol, FFilename, E.Message]));
+    end;
   end;
+  AFound := True;
   { Record the resolved path so the unit's cache key can cover it. }
   if FEmbedded.IndexOf(Full) < 0 then
     FEmbedded.Add(Full);
@@ -797,15 +995,17 @@ end;
 
 { Append one synthetic token to the pending queue. }
 procedure TLexer.QueueToken(AKind: TTokenKind; const AValue: string;
-                            ALine, ACol: Int);
+                            ALine, ACol, AByteStart, AByteEnd: Int);
 var
   PT: TPendingToken;
 begin
   PT := TPendingToken.Create();
-  PT.Kind  := AKind;
-  PT.Value := AValue;
-  PT.Line  := ALine;
-  PT.Col   := ACol;
+  PT.Kind      := AKind;
+  PT.Value     := AValue;
+  PT.Line      := ALine;
+  PT.Col       := ACol;
+  PT.ByteStart := AByteStart;
+  PT.ByteEnd   := AByteEnd;
   FPending.Add(PT);
 end;
 
@@ -822,32 +1022,88 @@ end;
   Bytes are emitted unsigned (0..255).  Masking matters: a high byte that
   round-trips through a signed path is the classic way this expansion turns
   200 into -56. }
-procedure TLexer.ExpandEmbed(const AText: string; ALine, ACol: Int);
+procedure TLexer.ExpandEmbed(const AText: string; ALine, ACol,
+                             AByteStart, AByteEnd: Int);
 var
-  Data: string;
-  I, N: Int;
+  RawPath:    string;
+  Data:       string;
+  Found:      Boolean;
+  I, N:       Int;
+  StartCount: Int;
+  AddedCount: Int;
+  Origin:     TEmbedOrigin;
 begin
-  Data := Self.ReadEmbedFile(DirectiveRawArg(AText), ALine, ACol, 'EMBED');
-  N := Length(Data);
-  Self.QueueToken(tkLParen, '(', ALine, ACol);
-  for I := 0 to N - 1 do
+  RawPath := DirectiveRawArg(AText);
+  Found := False;
+  Data := Self.ReadEmbedFile(RawPath, ALine, ACol, AByteStart, AByteEnd, 'EMBED', Found);
+  StartCount := FPending.Count;
+  if Found then
   begin
-    if I > 0 then
-      Self.QueueToken(tkComma, ',', ALine, ACol);
-    Self.QueueToken(tkIntLit, IntToStr(OrdAt(Data, I) and 255), ALine, ACol);
+    N := Length(Data);
+    Self.QueueToken(tkLParen, '(', ALine, ACol, AByteStart, AByteEnd);
+    for I := 0 to N - 1 do
+    begin
+      if I > 0 then
+        Self.QueueToken(tkComma, ',', ALine, ACol, AByteStart, AByteEnd);
+      Self.QueueToken(tkIntLit, IntToStr(OrdAt(Data, I) and 255),
+                      ALine, ACol, AByteStart, AByteEnd);
+    end;
+    Self.QueueToken(tkRParen, ')', ALine, ACol, AByteStart, AByteEnd);
+  end
+  else if FToolingMode then
+  begin
+    Self.QueueToken(tkLParen, '(', ALine, ACol, AByteStart, AByteEnd);
+    Self.QueueToken(tkRParen, ')', ALine, ACol, AByteStart, AByteEnd);
   end;
-  Self.QueueToken(tkRParen, ')', ALine, ACol);
+  AddedCount := FPending.Count - StartCount;
+  if FToolingMode then
+  begin
+    Origin.DirectiveByteStart := AByteStart;
+    Origin.DirectiveByteEnd   := AByteEnd;
+    Origin.Line               := ALine;
+    Origin.Col                := ACol;
+    Origin.AssetPath          := RawPath;
+    Origin.IsStringEmbed      := False;
+    Origin.FirstTokenIndex    := FEmittedTokenCount;
+    Origin.TokenCount         := AddedCount;
+    FEmbedOrigins.Add(Origin);
+  end;
 end;
 
 { Expand EMBEDSTR into a single string literal carrying the file's bytes
   verbatim -- no encoding conversion, no newline translation, no BOM
   stripping.  Blaise strings are length-counted, so a NUL byte survives. }
-procedure TLexer.ExpandEmbedStr(const AText: string; ALine, ACol: Int);
+procedure TLexer.ExpandEmbedStr(const AText: string; ALine, ACol,
+                                AByteStart, AByteEnd: Int);
 var
-  Data: string;
+  RawPath:    string;
+  Data:       string;
+  Found:      Boolean;
+  StartCount: Int;
+  AddedCount: Int;
+  Origin:     TEmbedOrigin;
 begin
-  Data := Self.ReadEmbedFile(DirectiveRawArg(AText), ALine, ACol, 'EMBEDSTR');
-  Self.QueueToken(tkStringLit, Data, ALine, ACol);
+  RawPath := DirectiveRawArg(AText);
+  Found := False;
+  Data := Self.ReadEmbedFile(RawPath, ALine, ACol, AByteStart, AByteEnd, 'EMBEDSTR', Found);
+  StartCount := FPending.Count;
+  if Found then
+    Self.QueueToken(tkStringLit, Data, ALine, ACol, AByteStart, AByteEnd)
+  else if FToolingMode then
+    Self.QueueToken(tkStringLit, '', ALine, ACol, AByteStart, AByteEnd);
+  AddedCount := FPending.Count - StartCount;
+  if FToolingMode then
+  begin
+    Origin.DirectiveByteStart := AByteStart;
+    Origin.DirectiveByteEnd   := AByteEnd;
+    Origin.Line               := ALine;
+    Origin.Col                := ACol;
+    Origin.AssetPath          := RawPath;
+    Origin.IsStringEmbed      := True;
+    Origin.FirstTokenIndex    := FEmittedTokenCount;
+    Origin.TokenCount         := AddedCount;
+    FEmbedOrigins.Add(Origin);
+  end;
 end;
 
 // Directives that open and close a conditional block.  A skipped branch counts
@@ -869,26 +1125,115 @@ end;
 // ELSE or ENDIF at depth 1 (handles nesting). Stops after consuming the token.
 procedure TLexer.SkipToElseOrEndif;
 var
-  raw:   TFpgPasToken;
-  depth: Int;
-  dname: string;
+  raw:         TFpgPasToken;
+  depth:       Int;
+  dname:       string;
+  dtext:       string;
+  HasInactive: Boolean;
+  InactStart:  Int;
+  InactEnd:    Int;
+  InactLine:   Int;
+  InactCol:    Int;
 begin
   depth := 1;
+  HasInactive := False;
+  InactStart := 0;
+  InactEnd := 0;
+  InactLine := 0;
+  InactCol := 0;
   while depth > 0 do
   begin
     raw := FTok.NextToken();
-    if raw.Kind = fptkEOF then Break;
+    if raw.Kind = fptkEOF then
+    begin
+      if FToolingMode and HasInactive then
+        Self.RecordTrivia(ltkInactiveSource, InactStart, InactEnd,
+          InactLine, InactCol, Copy(FTok.Source, InactStart, InactEnd - InactStart));
+      Break;
+    end;
     if raw.Kind = fptkDirective then
     begin
-      dname := DirectiveName(FTok.TokenText());
+      dtext := FTok.TokenText();
+      dname := DirectiveName(dtext);
       if IsConditionalOpen(dname) then
-        Inc(depth)
+      begin
+        Inc(depth);
+        if FToolingMode then
+        begin
+          if not HasInactive then
+          begin
+            HasInactive := True;
+            InactStart  := raw.ByteStart;
+            InactLine   := raw.Line;
+            InactCol    := raw.Column;
+          end;
+          InactEnd := raw.ByteEnd;
+        end;
+      end
       else if IsConditionalClose(dname) then
       begin
-        Dec(depth);
+        if depth = 1 then
+        begin
+          if FToolingMode then
+          begin
+            if HasInactive then
+              Self.RecordTrivia(ltkInactiveSource, InactStart, InactEnd,
+                InactLine, InactCol, Copy(FTok.Source, InactStart, InactEnd - InactStart));
+            Self.CheckUnterminatedComment(dtext, raw.ByteStart, raw.ByteEnd, raw.Line, raw.Column);
+            Self.RecordTrivia(ltkDirective, raw.ByteStart, raw.ByteEnd, raw.Line, raw.Column, dtext);
+          end;
+          Dec(depth);
+        end
+        else
+        begin
+          Dec(depth);
+          if FToolingMode then
+          begin
+            if not HasInactive then
+            begin
+              HasInactive := True;
+              InactStart  := raw.ByteStart;
+              InactLine   := raw.Line;
+              InactCol    := raw.Column;
+            end;
+            InactEnd := raw.ByteEnd;
+          end;
+        end;
       end
       else if (dname = 'ELSE') and (depth = 1) then
+      begin
+        if FToolingMode then
+        begin
+          if HasInactive then
+            Self.RecordTrivia(ltkInactiveSource, InactStart, InactEnd,
+              InactLine, InactCol, Copy(FTok.Source, InactStart, InactEnd - InactStart));
+          Self.CheckUnterminatedComment(dtext, raw.ByteStart, raw.ByteEnd, raw.Line, raw.Column);
+          Self.RecordTrivia(ltkDirective, raw.ByteStart, raw.ByteEnd, raw.Line, raw.Column, dtext);
+        end;
         Break;  // consumed the ELSE — caller continues in the true branch
+      end
+      else if FToolingMode then
+      begin
+        if not HasInactive then
+        begin
+          HasInactive := True;
+          InactStart  := raw.ByteStart;
+          InactLine   := raw.Line;
+          InactCol    := raw.Column;
+        end;
+        InactEnd := raw.ByteEnd;
+      end;
+    end
+    else if FToolingMode then
+    begin
+      if not HasInactive then
+      begin
+        HasInactive := True;
+        InactStart  := raw.ByteStart;
+        InactLine   := raw.Line;
+        InactCol    := raw.Column;
+      end;
+      InactEnd := raw.ByteEnd;
     end;
   end;
 end;
@@ -897,22 +1242,103 @@ end;
 // the matching ENDIF at depth 1. Consumes the ENDIF.
 procedure TLexer.SkipToEndif;
 var
-  raw:   TFpgPasToken;
-  depth: Int;
-  dname: string;
+  raw:         TFpgPasToken;
+  depth:       Int;
+  dname:       string;
+  dtext:       string;
+  HasInactive: Boolean;
+  InactStart:  Int;
+  InactEnd:    Int;
+  InactLine:   Int;
+  InactCol:    Int;
 begin
   depth := 1;
+  HasInactive := False;
+  InactStart := 0;
+  InactEnd := 0;
+  InactLine := 0;
+  InactCol := 0;
   while depth > 0 do
   begin
     raw := FTok.NextToken();
-    if raw.Kind = fptkEOF then Break;
+    if raw.Kind = fptkEOF then
+    begin
+      if FToolingMode and HasInactive then
+        Self.RecordTrivia(ltkInactiveSource, InactStart, InactEnd,
+          InactLine, InactCol, Copy(FTok.Source, InactStart, InactEnd - InactStart));
+      Break;
+    end;
     if raw.Kind = fptkDirective then
     begin
-      dname := DirectiveName(FTok.TokenText());
+      dtext := FTok.TokenText();
+      dname := DirectiveName(dtext);
       if IsConditionalOpen(dname) then
-        Inc(depth)
+      begin
+        Inc(depth);
+        if FToolingMode then
+        begin
+          if not HasInactive then
+          begin
+            HasInactive := True;
+            InactStart  := raw.ByteStart;
+            InactLine   := raw.Line;
+            InactCol    := raw.Column;
+          end;
+          InactEnd := raw.ByteEnd;
+        end;
+      end
       else if IsConditionalClose(dname) then
-        Dec(depth);
+      begin
+        if depth = 1 then
+        begin
+          if FToolingMode then
+          begin
+            if HasInactive then
+              Self.RecordTrivia(ltkInactiveSource, InactStart, InactEnd,
+                InactLine, InactCol, Copy(FTok.Source, InactStart, InactEnd - InactStart));
+            Self.CheckUnterminatedComment(dtext, raw.ByteStart, raw.ByteEnd, raw.Line, raw.Column);
+            Self.RecordTrivia(ltkDirective, raw.ByteStart, raw.ByteEnd, raw.Line, raw.Column, dtext);
+          end;
+          Dec(depth);
+        end
+        else
+        begin
+          Dec(depth);
+          if FToolingMode then
+          begin
+            if not HasInactive then
+            begin
+              HasInactive := True;
+              InactStart  := raw.ByteStart;
+              InactLine   := raw.Line;
+              InactCol    := raw.Column;
+            end;
+            InactEnd := raw.ByteEnd;
+          end;
+        end;
+      end
+      else if FToolingMode then
+      begin
+        if not HasInactive then
+        begin
+          HasInactive := True;
+          InactStart  := raw.ByteStart;
+          InactLine   := raw.Line;
+          InactCol    := raw.Column;
+        end;
+        InactEnd := raw.ByteEnd;
+      end;
+    end
+    else if FToolingMode then
+    begin
+      if not HasInactive then
+      begin
+        HasInactive := True;
+        InactStart  := raw.ByteStart;
+        InactLine   := raw.Line;
+        InactCol    := raw.Column;
+      end;
+      InactEnd := raw.ByteEnd;
     end;
   end;
 end;
@@ -960,7 +1386,7 @@ end;
   "FPC and Delphi Constructs Blaise Omits").  In a skipped branch none of these
   is read, so code kept for another compiler still builds. }
 procedure TLexer.RejectUnsupportedDirective(const AName: string;
-  ALine, ACol: Int);
+  ALine, ACol, AByteStart, AByteEnd: Int);
 var
   Advice: string;
 begin
@@ -978,6 +1404,14 @@ begin
       'name the unit in the uses clause'
   else
     Exit;
+  if FToolingMode then
+  begin
+    Self.RecordDiagnostic('LEX006',
+      Format('''{$%s}'' is not supported in Blaise: %s at line %d col %d in %s',
+        [AName, Advice, ALine, ACol, FFilename]),
+      AByteStart, AByteEnd, ALine, ACol);
+    Exit;
+  end;
   raise Exception.Create(Format(
     '''{$%s}'' is not supported in Blaise: %s at line %d col %d in %s',
     [AName, Advice, ALine, ACol, FFilename]));
@@ -985,36 +1419,76 @@ end;
 
 function TLexer.Next: TToken;
 var
-  raw:  TFpgPasToken;
-  text: string;
-  dname: string;
-  PT:   TPendingToken;
+  raw:       TFpgPasToken;
+  text:      string;
+  dname:     string;
+  PT:        TPendingToken;
+  SkipToken: Boolean;
 begin
-  { Drain any tokens queued by an EMBED/EMBEDSTR expansion first.  The queue
-    is emptied and reset once exhausted so a later directive starts clean. }
-  if FPendingIdx < FPending.Count then
-  begin
-    PT := TPendingToken(FPending.Items[FPendingIdx]);
-    FPendingIdx := FPendingIdx + 1;
-    Result.Kind  := PT.Kind;
-    Result.Value := PT.Value;
-    Result.Line  := PT.Line;
-    Result.Col   := PT.Col;
-    if FPendingIdx >= FPending.Count then
-    begin
-      FPending.Clear();
-      FPendingIdx := 0;
-    end;
-    Exit;
-  end;
   while True do
   begin
+    { Drain any tokens queued by an EMBED/EMBEDSTR expansion first.  The queue
+      is emptied and reset once exhausted so a later directive starts clean. }
+    if FPendingIdx < FPending.Count then
+    begin
+      PT := TPendingToken(FPending.Items[FPendingIdx]);
+      FPendingIdx := FPendingIdx + 1;
+      Result.Kind      := PT.Kind;
+      Result.Value     := PT.Value;
+      Result.Line      := PT.Line;
+      Result.Col       := PT.Col;
+      Result.ByteStart := PT.ByteStart;
+      Result.ByteEnd   := PT.ByteEnd;
+      if FToolingMode then
+        Result.RawText := PT.Value
+      else
+        Result.RawText := '';
+      if FPendingIdx >= FPending.Count then
+      begin
+        FPending.Clear();
+        FPendingIdx := 0;
+      end;
+      FEmittedTokenCount := FEmittedTokenCount + 1;
+      Exit;
+    end;
+
     raw := FTok.NextToken();
-    if raw.Kind in [fptkWhitespace, fptkLineEnding, fptkComment] then
+    if raw.Kind = fptkWhitespace then
+    begin
+      if FToolingMode then
+        Self.RecordTrivia(ltkWhitespace, raw.ByteStart, raw.ByteEnd,
+                          raw.Line, raw.Column, FTok.TokenText());
       Continue;
+    end;
+    if raw.Kind = fptkLineEnding then
+    begin
+      if FToolingMode then
+        Self.RecordTrivia(ltkLineEnding, raw.ByteStart, raw.ByteEnd,
+                          raw.Line, raw.Column, FTok.TokenText());
+      Continue;
+    end;
+    if raw.Kind = fptkComment then
+    begin
+      if FToolingMode then
+      begin
+        text := FTok.TokenText();
+        Self.CheckUnterminatedComment(text, raw.ByteStart, raw.ByteEnd,
+                                      raw.Line, raw.Column);
+        Self.RecordTrivia(ltkComment, raw.ByteStart, raw.ByteEnd,
+                          raw.Line, raw.Column, text);
+      end;
+      Continue;
+    end;
     if raw.Kind = fptkDirective then
     begin
       text  := FTok.TokenText();
+      if FToolingMode then
+      begin
+        Self.CheckUnterminatedComment(text, raw.ByteStart, raw.ByteEnd,
+                                      raw.Line, raw.Column);
+        Self.RecordTrivia(ltkDirective, raw.ByteStart, raw.ByteEnd,
+                          raw.Line, raw.Column, text);
+      end;
       dname := DirectiveName(text);
       if ((dname = 'EMBED') or (dname = 'EMBEDSTR')) and FDiscoverEmbedsOnly then
       begin
@@ -1026,14 +1500,13 @@ begin
       if (dname = 'EMBED') or (dname = 'EMBEDSTR') then
       begin
         { These directives PRODUCE tokens rather than gating them, so they
-          cannot be silently consumed like the rest.  Expand, then re-enter
-          Next() to serve the first queued token. }
+          cannot be silently consumed like the rest.  Expand, then continue
+          the loop to serve the first queued token from FPending. }
         if dname = 'EMBED' then
-          Self.ExpandEmbed(text, raw.Line, raw.Column)
+          Self.ExpandEmbed(text, raw.Line, raw.Column, raw.ByteStart, raw.ByteEnd)
         else
-          Self.ExpandEmbedStr(text, raw.Line, raw.Column);
-        Result := Self.Next();
-        Exit;
+          Self.ExpandEmbedStr(text, raw.Line, raw.Column, raw.ByteStart, raw.ByteEnd);
+        Continue;
       end
       else if dname = 'DEFINE' then
         Self.DefineSymbol(DirectiveArg(text))
@@ -1058,123 +1531,161 @@ begin
           skip the else body to the matching ENDIF. }
         SkipToEndif()
       else
-        Self.RejectUnsupportedDirective(dname, raw.Line, raw.Column);
+        Self.RejectUnsupportedDirective(dname, raw.Line, raw.Column,
+                                        raw.ByteStart, raw.ByteEnd);
       { ENDIF and all other directives (e.g. H+, mode ...): silently
         consumed. }
       Continue;
     end;
-    Break;
-  end;
 
-  Result.Line := raw.Line;
-  Result.Col  := raw.Column;
+    Result.Line      := raw.Line;
+    Result.Col       := raw.Column;
+    Result.ByteStart := raw.ByteStart;
+    Result.ByteEnd   := raw.ByteEnd;
+    if FToolingMode then
+      Result.RawText := FTok.TokenText()
+    else
+      Result.RawText := '';
+    SkipToken := False;
 
-  case raw.Kind of
-    fptkEOF:
-      begin
-        Result.Kind  := tkEOF;
-        Result.Value := '';
-      end;
+    case raw.Kind of
+      fptkEOF:
+        begin
+          Result.Kind  := tkEOF;
+          Result.Value := '';
+        end;
 
-    fptkKeyword:
-      begin
-        text := FTok.TokenTextUpper();
-        Result.Kind  := MapKeyword(text);
-        if Result.Kind = tkAsmBlock then
-          { Capture the whole 'asm' ... 'end' block as verbatim text — its
-            content is GNU/AT&T assembly, not Pascal, so it must not be
-            tokenised.  ReadAsmBody drives the tokeniser to the matching
-            'end' and slices the raw source. }
-          Result.Value := Self.ReadAsmBody()
-        else
+      fptkKeyword:
+        begin
+          text := FTok.TokenTextUpper();
+          Result.Kind  := MapKeyword(text);
+          if Result.Kind = tkAsmBlock then
+          begin
+            { Capture the whole 'asm' ... 'end' block as verbatim text — its
+              content is GNU/AT&T assembly, not Pascal, so it must not be
+              tokenised.  ReadAsmBody drives the tokeniser to the matching
+              'end' and slices the raw source. }
+            Result.Value   := Self.ReadAsmBody();
+            Result.ByteEnd := FTok.Token.ByteEnd;
+            if FToolingMode then
+              Result.RawText := Copy(FTok.Source, Result.ByteStart,
+                                     Result.ByteEnd - Result.ByteStart);
+          end
+          else
+            Result.Value := FTok.TokenText();
+        end;
+
+      fptkIdentifier:
+        begin
+          text := FTok.TokenTextUpper();
+          if      text = 'VIRTUAL'  then Result.Kind := tkVirtual
+          else if text = 'OVERRIDE' then Result.Kind := tkOverride
+          else if text = 'EXTERNAL' then Result.Kind := tkExternal
+          else if text = 'EXIT'           then Result.Kind := tkExit
+          else if text = 'BREAK'          then Result.Kind := tkBreak
+          else if text = 'CONTINUE'       then Result.Kind := tkContinue
+          else if text = 'INITIALIZATION' then Result.Kind := tkInitialization
+          else if text = 'FINALIZATION'   then Result.Kind := tkFinalization
+          else if text = 'CASE'     then Result.Kind := tkCase
+          else if text = 'OF'       then Result.Kind := tkOf
+          else if text = 'CONST'    then Result.Kind := tkConst
+          else if text = 'OUT'      then Result.Kind := tkOut
+          else                           Result.Kind := tkIdent;
           Result.Value := FTok.TokenText();
-      end;
+        end;
 
-    fptkIdentifier:
+      fptkNumber:
+        begin
+          { Float only if it is a plain decimal literal (no $ % & prefix) and
+            contains a decimal point or exponent marker.  Hex digits A-F and
+            underscore groups like $FF_EC must not be misclassified as floats. }
+          if (StrAt(FTok.TokenText(), 0) <> Ord('$')) and
+             (StrAt(FTok.TokenText(), 0) <> Ord('%')) and
+             (StrAt(FTok.TokenText(), 0) <> Ord('&')) and
+             ((StrPos('.', FTok.TokenText()) >= 0) or
+              (StrPos('e', FTok.TokenText()) >= 0) or
+              (StrPos('E', FTok.TokenText()) >= 0)) then
+            Result.Kind := tkFloatLit
+          else
+            Result.Kind := tkIntLit;
+          Result.Value := FTok.TokenText();
+        end;
+
+      fptkString:
+        begin
+          Result.Kind  := tkStringLit;
+          Result.Value := UnescapeString(FTok.TokenText(), raw.ByteStart,
+                                         raw.ByteEnd, raw.Line, raw.Column);
+        end;
+
+      fptkTextBlock:
+        begin
+          Result.Kind  := tkStringLit;
+          Result.Value := ProcessTextBlock(FTok.TokenText(), raw.ByteStart,
+                                           raw.ByteEnd, raw.Line, raw.Column);
+        end;
+
+      fptkSymbol:
+        begin
+          text := FTok.TokenText();
+          if      text = ':=' then Result.Kind := tkAssign
+          else if text = '='  then Result.Kind := tkEquals
+          else if text = '<>' then Result.Kind := tkNotEquals
+          else if text = '<=' then Result.Kind := tkLessEqual
+          else if text = '>=' then Result.Kind := tkGreaterEqual
+          else if text = '<'  then Result.Kind := tkLessThan
+          else if text = '>'  then Result.Kind := tkGreaterThan
+          else if text = ':'  then Result.Kind := tkColon
+          else if text = '('  then Result.Kind := tkLParen
+          else if text = ')'  then Result.Kind := tkRParen
+          else if text = '['  then Result.Kind := tkLBracket
+          else if text = ']'  then Result.Kind := tkRBracket
+          else if text = ','  then Result.Kind := tkComma
+          else if text = ';'  then Result.Kind := tkSemicolon
+          else if text = '..' then Result.Kind := tkDotDot
+          else if text = '.'  then Result.Kind := tkDot
+          else if text = '+'  then Result.Kind := tkPlus
+          else if text = '->' then Result.Kind := tkArrow
+          else if text = '-'  then Result.Kind := tkMinus
+          else if text = '*'  then Result.Kind := tkStar
+          else if text = '/'  then Result.Kind := tkSlash
+          else if text = '^'  then Result.Kind := tkCaret
+          else if text = '@'  then Result.Kind := tkAt
+          else if FToolingMode then
+          begin
+            Self.RecordDiagnostic('LEX005',
+              Format('Unexpected symbol ''%s'' at line %d col %d',
+                [text, raw.Line, raw.Column]),
+              raw.ByteStart, raw.ByteEnd, raw.Line, raw.Column);
+            SkipToken := True;
+          end
+          else
+            raise Exception.Create(Format(
+              'Unexpected symbol ''%s'' at line %d col %d',
+              [text, raw.Line, raw.Column]));
+          Result.Value := text;
+        end;
+
+    else
+      if FToolingMode then
       begin
-        text := FTok.TokenTextUpper();
-        if      text = 'VIRTUAL'  then Result.Kind := tkVirtual
-        else if text = 'OVERRIDE' then Result.Kind := tkOverride
-        else if text = 'EXTERNAL' then Result.Kind := tkExternal
-        else if text = 'EXIT'           then Result.Kind := tkExit
-        else if text = 'BREAK'          then Result.Kind := tkBreak
-        else if text = 'CONTINUE'       then Result.Kind := tkContinue
-        else if text = 'INITIALIZATION' then Result.Kind := tkInitialization
-        else if text = 'FINALIZATION'   then Result.Kind := tkFinalization
-        else if text = 'CASE'     then Result.Kind := tkCase
-        else if text = 'OF'       then Result.Kind := tkOf
-        else if text = 'CONST'    then Result.Kind := tkConst
-        else if text = 'OUT'      then Result.Kind := tkOut
-        else                           Result.Kind := tkIdent;
-        Result.Value := FTok.TokenText();
-      end;
+        Self.RecordDiagnostic('LEX005',
+          Format('Unexpected token kind %d at line %d col %d',
+            [Ord(raw.Kind), raw.Line, raw.Column]),
+          raw.ByteStart, raw.ByteEnd, raw.Line, raw.Column);
+        SkipToken := True;
+      end
+      else
+        raise Exception.Create(Format(
+          'Unexpected token kind %d at line %d col %d',
+          [Ord(raw.Kind), raw.Line, raw.Column]));
+    end;
 
-    fptkNumber:
-      begin
-        { Float only if it is a plain decimal literal (no $ % & prefix) and
-          contains a decimal point or exponent marker.  Hex digits A-F and
-          underscore groups like $FF_EC must not be misclassified as floats. }
-        if (StrAt(FTok.TokenText(), 0) <> Ord('$')) and
-           (StrAt(FTok.TokenText(), 0) <> Ord('%')) and
-           (StrAt(FTok.TokenText(), 0) <> Ord('&')) and
-           ((StrPos('.', FTok.TokenText()) >= 0) or
-            (StrPos('e', FTok.TokenText()) >= 0) or
-            (StrPos('E', FTok.TokenText()) >= 0)) then
-          Result.Kind := tkFloatLit
-        else
-          Result.Kind := tkIntLit;
-        Result.Value := FTok.TokenText();
-      end;
-
-    fptkString:
-      begin
-        Result.Kind  := tkStringLit;
-        Result.Value := UnescapeString(FTok.TokenText());
-      end;
-
-    fptkTextBlock:
-      begin
-        Result.Kind  := tkStringLit;
-        Result.Value := ProcessTextBlock(FTok.TokenText());
-      end;
-
-    fptkSymbol:
-      begin
-        text := FTok.TokenText();
-        if      text = ':=' then Result.Kind := tkAssign
-        else if text = '='  then Result.Kind := tkEquals
-        else if text = '<>' then Result.Kind := tkNotEquals
-        else if text = '<=' then Result.Kind := tkLessEqual
-        else if text = '>=' then Result.Kind := tkGreaterEqual
-        else if text = '<'  then Result.Kind := tkLessThan
-        else if text = '>'  then Result.Kind := tkGreaterThan
-        else if text = ':'  then Result.Kind := tkColon
-        else if text = '('  then Result.Kind := tkLParen
-        else if text = ')'  then Result.Kind := tkRParen
-        else if text = '['  then Result.Kind := tkLBracket
-        else if text = ']'  then Result.Kind := tkRBracket
-        else if text = ','  then Result.Kind := tkComma
-        else if text = ';'  then Result.Kind := tkSemicolon
-        else if text = '..' then Result.Kind := tkDotDot
-        else if text = '.'  then Result.Kind := tkDot
-        else if text = '+'  then Result.Kind := tkPlus
-        else if text = '->' then Result.Kind := tkArrow
-        else if text = '-'  then Result.Kind := tkMinus
-        else if text = '*'  then Result.Kind := tkStar
-        else if text = '/'  then Result.Kind := tkSlash
-        else if text = '^'  then Result.Kind := tkCaret
-        else if text = '@'  then Result.Kind := tkAt
-        else
-          raise Exception.Create(Format(
-            'Unexpected symbol ''%s'' at line %d col %d',
-            [text, raw.Line, raw.Column]));
-        Result.Value := text;
-      end;
-
-  else
-    raise Exception.Create(Format(
-      'Unexpected token kind %d at line %d col %d',
-      [Ord(raw.Kind), raw.Line, raw.Column]));
+    if SkipToken then
+      Continue;
+    if Result.Kind <> tkEOF then
+      FEmittedTokenCount := FEmittedTokenCount + 1;
+    Exit;
   end;
 end;
 

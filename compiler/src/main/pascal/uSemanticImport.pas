@@ -18,18 +18,26 @@
   Both end with the same TSymbolTable state for downstream consumers
   (semantic of the main unit, then codegen).
 
-  Scope of this commit (6c-A):
+  Scope (current) — mirrors the interface-section side-effects above,
+  plus the warm-cache parity carriage (none of these is Defined into
+  any scope, so impl entries never leak into foreign units' scopes):
     * Constants — IntVal/StrVal already evaluated, just register.
     * Variables — interface-section global vars (IsGlobal=True).
     * Enumeration types — and their members as skConstant.
     * Set types over enum bases.
     * Type aliases (simple name → existing type).
     * Free routines — skFunction/skProcedure with resolved params/return.
+    * Generic routines — templates registered for instantiation.
+    * Impl routines — synthesised via SynthesiseMethodDecl, flagged
+      IsImplOnly with OwningUnit, into FProcIndex.
+    * Impl vars — into the analyser's FImplVarIndex (nil ResolvedType
+      simply misses at lookup).
+    * Impl consts — detached copies into FImplConstIndex (array/set
+      consts still skipped at lookup, as on the source path).
 
-  Out of scope (deferred to 6c-B/C):
+  Out of scope:
     * Class & record types — vtable, parent, fields, interface impls.
     * Procedural types.
-    * Generics.
     * Inline-body wiring (codegen still walks bodies). }
 
 unit uSemanticImport;
@@ -68,6 +76,12 @@ var
     Import runs single-threaded, one entry at a time, and every setter
     restores the previous value in a finally. }
   GNestedTypeOwner: string;
+  { True while an implementation-section signature is being rebuilt: a generic
+    instance there may name a type private to the defining unit's
+    implementation, which the importer cannot see.  Such a type resolves to
+    nil (as a plain private type name already does) instead of instantiating
+    the generic and raising a hard semantic error. }
+  GTolerantGenericArgs: Boolean;
 
 { ----- Type-ref resolution -------------------------------------- }
 
@@ -207,6 +221,32 @@ begin
   end;
 end;
 
+{ The top-level type arguments of a generic instance name
+  ('TDictionary<Int64,Unit.TFoo>' -> 'Int64', 'Unit.TFoo'), appended to AArgs.
+  Nothing is appended for a name that is not a generic instance. }
+procedure SplitGenericArgs(const ATypeName: string; AArgs: TStringList);
+var
+  Lt, Gt, I, Depth, Start: Int;
+begin
+  Lt := StrPos('<', ATypeName);
+  if Lt < 0 then Exit;
+  Gt := Length(ATypeName) - 1;
+  while (Gt > Lt) and (ATypeName[Gt] <> '>') do Dec(Gt);
+  if Gt <= Lt then Exit;
+  Depth := 0;
+  Start := Lt + 1;
+  for I := Lt + 1 to Gt do
+  begin
+    if (I = Gt) or ((Depth = 0) and (ATypeName[I] = ',')) then
+    begin
+      if I > Start then AArgs.Add(Copy(ATypeName, Start, I - Start));
+      Start := I + 1;
+    end
+    else if ATypeName[I] = '<' then Inc(Depth)
+    else if ATypeName[I] = '>' then Dec(Depth);
+  end;
+end;
+
 { Resolve a type-name string from a cached iface entry to a TTypeDesc,
   trying every avenue the source-compile path has: a registered symbol,
   an inline type pattern ('^T', 'array of T', etc.), and finally the
@@ -220,6 +260,8 @@ function ResolveImportTypeName(const ATypeName: string;
                                ASemantic: TSemanticAnalyser): TTypeDesc;
 var
   Sym: TSymbol;
+  Args: TStringList;
+  K: Int;
 begin
   Result := nil;
   if ATypeName = '' then Exit;
@@ -249,6 +291,18 @@ begin
   end;
   Result := ResolveInlineTypeName(ATypeName, ATable);
   if Result <> nil then Exit;
+  if GTolerantGenericArgs and (StrPos('<', ATypeName) >= 0) then
+  begin
+    Args := TStringList.Create();
+    try
+      SplitGenericArgs(ATypeName, Args);
+      for K := 0 to Args.Count - 1 do
+        if ResolveImportTypeName(Args.Strings[K], ATable, ASemantic) = nil then
+          Exit;
+    finally
+      Args.Free();
+    end;
+  end;
   if ASemantic <> nil then
     Result := ASemantic.ResolveImportedTypeName(ATypeName);
 end;
@@ -787,7 +841,7 @@ begin
           IntfDesc.Parent.MethodName(I),
           IntfDesc.Parent.MethodReturnTypeName(I),
           IntfDesc.Parent.MethodParamVarFlagsStr(I),
-          IntfDesc.Parent.CloneMethodParams(I));
+          IntfDesc.Parent.CloneMethodParams(I), IntfDesc.Parent.MethodResultType(I));
     end;
   end;
 
@@ -795,7 +849,7 @@ begin
   begin
     M := TMethodDecl(IntfDef.Methods.Items[I]);
     IntfDesc.AddMethod(M.Name, M.ReturnTypeName, ParamVarFlags(M),
-      ImportIntfParamInfos(M, ATable));
+      ImportIntfParamInfos(M, ATable), ResolveTypeName(M.ReturnTypeName, ATable));
   end;
 
   { Register interface properties.  Accessors are always interface methods
@@ -1067,6 +1121,8 @@ begin
         how a free routine looks, and arm64's statement-call path dropped
         Self for an inherited method imported from a cached .bif. }
       MDecl.OwnerTypeName := AEntry.Name;
+      if not MDecl.IsStatic then
+        RT.AddMethodSym(InterfaceImplSignature(MDecl), MDecl.ResolvedEmitName);
       ATable.OwnImportedDecl(MDecl);
       ASemantic.RegisterImportedMethod(AEntry.Name, MDecl);
     end;
@@ -1511,6 +1567,7 @@ begin
     Sym.IsGlobal    := True;
     Sym.IsThreadVar := Entry.IsThreadVar;
     Sym.IsTypedConst := Entry.IsTypedConst;
+    Sym.IsNativeTLS := Entry.IsNativeTLS;
     Sym.OwningUnit  := AIface.Name;
     if not ATable.Define(Sym) then
     begin
@@ -1717,6 +1774,104 @@ begin
   end;
 end;
 
+{ ----- Implementation-section registration (B1) -------------------
+
+  A cached unit's impl-section entries are synthesised back into the same
+  per-unit index shapes the source path fills, so the F1/F1b/F1c generic-view
+  lookups (LookupDefiningUnitImplRoutine/Var/Const) find cache-loaded entries
+  exactly as source-loaded ones.  Critically, NONE of these Define into the
+  global (or any unit) scope: RegisterRoutines / RegisterVars /
+  RegisterConsts above walk only AIface.Routines / Vars / Consts, and the
+  lists below are separate fields, so impl entries never leak into foreign
+  units' scopes — encapsulation holds on the warm path exactly as on the
+  cold one. }
+
+procedure RegisterImplRoutines(AIface: TUnitInterface; ATable: TSymbolTable;
+                               ASemantic: TSemanticAnalyser);
+var
+  I: Int;
+  Sig: TRoutineSig;
+  MDecl: TMethodDecl;
+begin
+  if ASemantic = nil then Exit;
+  for I := 0 to AIface.ImplRoutines.Count - 1 do
+  begin
+    Sig := TRoutineSig(AIface.ImplRoutines.Items[I]);
+    { Reuse the interface path's synthesis: ResolvedEmitName round-trips the
+      link name (or falls back to Unit_Name), overload/external/varargs
+      flags carry.  IsImplOnly + OwningUnit admit exactly the defining
+      unit's generic views (and exclude every other caller via the
+      overload filter), mirroring the source path. }
+    GTolerantGenericArgs := True;
+    try
+      MDecl := SynthesiseMethodDecl(Sig, AIface.Name, ATable, ASemantic);
+    finally
+      GTolerantGenericArgs := False;
+    end;
+    MDecl.IsImplOnly := True;
+    ATable.OwnImportedDecl(MDecl);
+    ASemantic.RegisterImportedRoutine(Sig.Name, MDecl);
+  end;
+end;
+
+procedure RegisterImplVars(AIface: TUnitInterface; ATable: TSymbolTable;
+                           ASemantic: TSemanticAnalyser);
+var
+  I: Int;
+  Entry: TVarEntry;
+  VDecl: TVarDecl;
+begin
+  if ASemantic = nil then Exit;
+  for I := 0 to AIface.ImplVars.Count - 1 do
+  begin
+    Entry := TVarEntry(AIface.ImplVars.Items[I]);
+    VDecl := TVarDecl.Create();
+    VDecl.Names.Add(Entry.Name);
+    VDecl.TypeName := Entry.TypeRef.TypeName;
+    { Nil-tolerant, unlike RegisterVars: an impl var whose type the
+      importer cannot resolve (e.g. a type private to the defining
+      unit's implementation section) simply misses in
+      LookupDefiningUnitImplVar, which skips nil ResolvedType entries. }
+    { A generic instance (TDictionary<K, TPrivate>) is NOT resolved here:
+      resolving it instantiates the generic in this consumer, and when a type
+      argument is private to the defining unit's implementation section that
+      instantiation raises a hard semantic error for a variable the consumer
+      never names.  LookupDefiningUnitImplVar resolves it on first use. }
+    if StrPos('<', Entry.TypeRef.TypeName) >= 0 then
+      VDecl.ResolvedType := nil
+    else
+      VDecl.ResolvedType := ResolveImportTypeName(Entry.TypeRef.TypeName,
+        ATable, ASemantic);
+    VDecl.IsGlobal    := True;
+    VDecl.IsThreadVar := Entry.IsThreadVar;
+    VDecl.IsTypedConst := Entry.IsTypedConst;
+    VDecl.IsNativeTLS := Entry.IsNativeTLS;
+    ATable.OwnImportedDecl(VDecl);
+    ASemantic.RegisterImportedImplVar(AIface.Name, Entry.Name, VDecl);
+  end;
+end;
+
+procedure RegisterImplConsts(AIface: TUnitInterface; ATable: TSymbolTable;
+                             ASemantic: TSemanticAnalyser);
+var
+  I: Int;
+  Entry: TConstEntry;
+  CD: TConstDecl;
+begin
+  if ASemantic = nil then Exit;
+  for I := 0 to AIface.ImplConsts.Count - 1 do
+  begin
+    Entry := TConstEntry(AIface.ImplConsts.Items[I]);
+    { A full detached copy: the lookup reads Name/TypeName/IntVal/StrVal
+      and the literal-kind flags, and must see the same IsArrayConst /
+      IsSet skip behaviour as the source path.  Owned by the table (the
+      iface's own entry stays owned by the loader cache). }
+    CD := CloneConstDecl(Entry.Decl);
+    ATable.OwnImportedDecl(CD);
+    ASemantic.RegisterImportedImplConst(AIface.Name, CD.Name, CD);
+  end;
+end;
+
 { ----- Top-level ------------------------------------------------ }
 
 { The visibility a cached unit recorded for generic method AMethod of type
@@ -1793,6 +1948,9 @@ begin
     RegisterConsts (AIface, ATable, ASemantic);
     RegisterVars   (AIface, ATable, ASemantic);
     RegisterRoutines(AIface, ATable, ASemantic);
+    RegisterImplRoutines(AIface, ATable, ASemantic);
+    RegisterImplVars    (AIface, ATable, ASemantic);
+    RegisterImplConsts  (AIface, ATable, ASemantic);
     RegisterGenericRoutines(AIface, ATable, ASemantic);
   finally
     ATable.DefineOwningUnit := Saved;

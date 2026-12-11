@@ -51,6 +51,19 @@ type
     procedure TestRun_CapturedLocalRecord_SharedWithDeclaringRoutine;
     procedure TestRun_ClosureResult_FieldStoreAndImmediateCall;
     procedure TestRun_NestedSelfCapture_AndGenericClosurePerInstance;
+    { F2: a closure inside a generic free routine captured the T-typed
+      parameter.  The x86-64 backend referenced _FieldCleanup_<env> but never
+      emitted it for generic-function instances (undefined symbol at link). }
+    procedure TestRun_ClosureInGenericFreeRoutine_CapturesTParam;
+    { F2: the same shape with a managed capture and two instantiations in one
+      program: each instantiation gets its own env and its own cleanup. }
+    procedure TestRun_ClosureInGenericFreeRoutine_ManagedDoubleInstantiation;
+    { F2: a closure inside a method-level generic instance (a method with its
+      own <T>) had the same missing-cleanup gap as a generic free routine. }
+    procedure TestRun_ClosureInGenericMethodInstance;
+    { F2: the generic free routine lives in a unit, instantiated from the
+      program: the cleanup must be emitted in the instantiating unit. }
+    procedure TestRun_ClosureInGenericFreeRoutine_CrossUnit;
     { moved from cp.test.anonmethods, where they ran through a private
       GenIR -> qbe -> link pipeline (QBE only) }
     procedure TestRun_CaptureFreeLiteral_AssignAndCall;
@@ -155,6 +168,12 @@ type
     procedure TestRun_GenericRefAlias_ClosureAtInteger;
     procedure TestRun_GenericRefAlias_ClosureAtString;
     procedure TestRun_GenericBody_CapturesTTypedLocal;
+    { F4: a closure created in a generic METHOD of a non-generic class,
+      capturing a managed local (plus Self).  The x86_64 backend never
+      emits the env cleanup for generic-method instances (undefined
+      _FieldCleanup___env_N at link); the same defect family as F2, whose
+      per-instantiation emission fix covers it.  arm64 passes throughout. }
+    procedure TestRun_GenericMethodClosure_CapturesManagedLocal;
     { arm64 leg 38a: a capture-free closure literal passed by value to a
       function that invokes it — the minimal closure param/arg/call shape. }
     procedure TestRun_CaptureFreeClosure_PassedAndCalled;
@@ -352,6 +371,7 @@ type
       garbage Self and a segfault outside it
       (BUG-20261106-captured-property-getter). }
     procedure TestRun_PropertyOnCapturedLocal;
+    procedure TestRun_CapturedObjectInterfaceFieldArgument;
     { A literal in a STATIC method calls the type's static methods and reads
       its static vars bare, as the method itself may -- directly, from a
       literal nested in it, and from a nested routine's literal
@@ -1933,6 +1953,44 @@ begin
     typed T and monomorphised per instantiation (value at Integer, managed
     at string). }
   AssertRunsOnAll(Src, '7' + LineEnding + 'seven' + LineEnding, 0)
+end;
+
+procedure TE2EAnonMethodTests.TestRun_GenericMethodClosure_CapturesManagedLocal;
+const Src =
+  '''
+  program P;
+  type
+    TProc = reference to procedure;
+    TBox = class
+      FCount: Int;
+      procedure Fill<T>(Value: T);
+    end;
+  procedure TBox.Fill<T>(Value: T);
+  var
+    S: string;
+    V: TProc;
+  begin
+    S := 'gen';
+    V := procedure
+      begin
+        WriteLn(FCount);
+        WriteLn(S)
+      end;
+    V()
+  end;
+  var B: TBox;
+  begin
+    B := TBox.Create();
+    B.FCount := 5;
+    B.Fill<Int>(42);
+    B.Free()
+  end.
+  ''';
+begin
+  { F4 trigger, fixed by F2: the managed local S lives in the generic
+    method's instantiation env.  Links and runs on arm64; on x86_64 the
+    link leaves _FieldCleanup___env_N undefined until F2's fix lands. }
+  AssertRunsOnAll(Src, '5' + LineEnding + 'gen' + LineEnding, 0)
 end;
 
 
@@ -4628,6 +4686,31 @@ begin
     '8 7' + LineEnding + '6 8 6' + LineEnding + '14' + LineEnding);
 end;
 
+procedure TE2EAnonMethodTests.TestRun_CapturedObjectInterfaceFieldArgument;
+const
+  Src = '''
+    program CapturedInterface;
+    type
+      IValue = interface function Value: Int; end;
+      TValue = class(IValue) function Value: Int; end;
+      THolder = class Field: IValue; end;
+      TProc = reference to procedure;
+    function TValue.Value: Int; begin Result := 42 end;
+    procedure Use(const V: IValue); begin WriteLn(V.Value()) end;
+    procedure Test;
+    var H: THolder; P: TProc;
+    begin
+      H := THolder.Create(); H.Field := TValue.Create();
+      P := procedure begin Use(H.Field) end;
+      Use(H.Field); P()
+    end;
+    begin Test() end.
+    ''';
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertLeakFreeOnAll(Src, '42' + LineEnding + '42' + LineEnding)
+end;
+
 procedure TE2EAnonMethodTests.TestRun_PropertyOnCapturedLocal;
 const
   Src = '''
@@ -4916,6 +4999,116 @@ begin
   if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
   AssertRunsOnAll(Src, 'closure tag' + LineEnding + 'inner 1' + LineEnding +
     '22' + LineEnding + 'nested 8' + LineEnding + '3' + LineEnding, 0);
+end;
+
+procedure TE2EAnonMethodTests.TestRun_ClosureInGenericFreeRoutine_CapturesTParam;
+const
+  Src =
+    '''
+    program P;
+    type
+      TFuncOfT<T> = reference to function(): T;
+    function Apply<T>(X: T): T;
+    var F: TFuncOfT<T>;
+    begin
+      F := function(): T begin Result := X end;
+      Result := F()
+    end;
+    begin
+      WriteLn(Apply<Int>(41 + 1))
+    end.
+    ''';
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertRunsOnAll(Src, '42' + LineEnding, 0);
+end;
+
+procedure TE2EAnonMethodTests.TestRun_ClosureInGenericFreeRoutine_ManagedDoubleInstantiation;
+const
+  Src =
+    '''
+    program P;
+    type
+      TFuncOfT<T> = reference to function(): T;
+    function Apply<T>(X: T): T;
+    var
+      S: string;
+      F: TFuncOfT<T>;
+    begin
+      S := 'seen';
+      F := function(): T begin WriteLn(S, '=', X); Result := X end;
+      Result := F()
+    end;
+    begin
+      WriteLn(Apply<Int>(1));
+      WriteLn(Apply<string>('two'))
+    end.
+    ''';
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertRunsOnAll(Src, 'seen=1' + LineEnding + '1' + LineEnding +
+    'seen=two' + LineEnding + 'two' + LineEnding, 0);
+end;
+
+procedure TE2EAnonMethodTests.TestRun_ClosureInGenericMethodInstance;
+const
+  Src =
+    '''
+    program P;
+    type
+      TFuncOfT<T> = reference to function(): T;
+      THelper = class
+        function Apply<T>(X: T): T;
+      end;
+    function THelper.Apply<T>(X: T): T;
+    var F: TFuncOfT<T>;
+    begin
+      F := function(): T begin Result := X end;
+      Result := F()
+    end;
+    var H: THelper;
+    begin
+      H := THelper.Create();
+      WriteLn(H.Apply<Int>(9));
+      H.Free()
+    end.
+    ''';
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertRunsOnAll(Src, '9' + LineEnding, 0);
+end;
+
+procedure TE2EAnonMethodTests.TestRun_ClosureInGenericFreeRoutine_CrossUnit;
+var
+  UnitSrc, ProgSrc, Output: string;
+  RCode: Int;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  UnitSrc := '''
+    unit genwrap;
+    interface
+    type
+      TFuncOfT<T> = reference to function(): T;
+    function Apply<T>(X: T): T;
+    implementation
+    function Apply<T>(X: T): T;
+    var F: TFuncOfT<T>;
+    begin
+      F := function(): T begin Result := X end;
+      Result := F()
+    end;
+    end.
+    ''';
+  ProgSrc := '''
+    program M;
+    uses genwrap;
+    begin
+      WriteLn(Apply<Int>(41 + 1))
+    end.
+    ''';
+  AssertTrue('compile+run', CompileAndRunWithUnitNative('genwrap', UnitSrc, ProgSrc, Output, RCode));
+  AssertEquals('exit code 0', 0, RCode);
+  AssertEquals('42' + LineEnding, Output);
 end;
 
 initialization

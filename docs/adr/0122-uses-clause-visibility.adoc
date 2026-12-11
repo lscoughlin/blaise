@@ -39,6 +39,52 @@ therefore does not need the generic's dependencies in its own `uses` clause,
 and its own declarations cannot replace the ones the generic was written
 against.
 
+A generic body also sees the free routines its own unit declares in the
+`implementation` section. Such a routine stays unit-private — no other unit's
+code can name it — but the generic was written against it, so an
+instantiation from another unit resolves it in the declaring unit's scope,
+ahead of the declaring unit's `uses` chain, the same order the declaring
+unit's own bodies use. Overload resolution prefers the declaring unit's
+routine the same way: a same-named implementation routine of another unit is
+not a candidate and cannot make the call ambiguous. The unit's
+implementation-section variables resolve the same way, for reads and writes
+alike: the generic body sees the variable its own unit declares, linked
+under the variable's unit-prefixed name, while a same-named variable of
+another unit is never a candidate. The unit's implementation-section scalar
+constants resolve the same way: the generic body sees the constant its own
+unit declares — untyped and typed alike — substituted at the use site
+exactly as in the unit's own bodies, so no link name is needed and a
+same-named constant of another unit is never a candidate. Array and set
+constants are storage-backed (their data blob lives in the defining unit's
+object); rebuilding their type and label under a generic view is left out,
+so they still do not resolve there. A `private` (or `protected`) member of
+the generic class is reachable from the class's own methods however the
+class is instantiated — bare, `Self`-qualified, or through an instance —
+and from a generic free routine of the same unit, which is the same
+unit-privacy the non-generic rule gives. Direct access from another unit
+stays rejected: a bare or unit-qualified implementation name, and a private
+member through an instance, do not resolve abroad.
+
+The instantiated body is emitted into the instantiating program, while the
+implementation routine or variable itself is emitted once, in its own unit's
+object, under its unit-prefixed link name; the instantiator links that
+object as for any other cross-unit call. A consumer that loads the unit
+only from its cached interface (`.bif`, v42) resolves such a reference
+exactly as from source: the interface carries the implementation-section
+free routines (`IMPLROUT`), `var`s (`IMPLVAR`), and `const`s
+(`IMPLCONST`) a generic view may name, in the same lookup order the
+source path uses — declaring unit ahead of its `uses` chain, same-named
+declarations of other units never candidates. Warm-cache proof, one per
+statement: `TestGenericImplRoutine_RoundTrip_WithoutSource`,
+`TestGenericImplVar_RoundTrip_WithoutSource`, and
+`TestGenericImplConst_RoundTrip_WithoutSource` (all in
+`TSepCompileTests`, each asserting cold output byte-identical to warm
+output). Direct access from another unit stays rejected on the warm path
+too — bare and unit-qualified implementation names do not resolve abroad
+(`TestGenericImplForeignAccess_RejectedWarm`). Array and set constants
+remain the exception: they are storage-backed, so they still do not
+resolve under a generic view, from source or from cache alike.
+
 A type argument keeps the meaning it has where the instantiation is written.
 In `TBox<TRec>`, `TRec` is the instantiating program's type, even when the
 generic's declaring unit can also see a `TRec`. A type argument is subject to

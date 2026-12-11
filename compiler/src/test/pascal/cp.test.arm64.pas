@@ -2842,7 +2842,7 @@ begin
     '''
     program P;
     threadvar
-      Counter: Int64;
+      [NativeTLS] Counter: Int64;
     begin
       Counter := 5;
       WriteLn(Counter)
@@ -4838,7 +4838,7 @@ begin
     end.
     ''', TargetArm64);
   { result: callee writes the fat pointer through the parked x8 buffer }
-  AssertTrue('sret buffer store', Pos(#9'str x0, [x9, #8]', AsmT) >= 0);
+  AssertTrue('sret buffer stores object and interface table', Pos(#9'stp x0, x1, [x9]', AsmT) >= 0);
   { caller receives through the __iret scratch }
   AssertTrue('call with sret dest', Pos(#9'bl _MakeGreeter', AsmT) >= 0);
   { param: two-register fat pointer, by-value retain in the callee }

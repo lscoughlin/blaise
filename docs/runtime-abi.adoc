@@ -1,0 +1,1156 @@
+= Runtime ABI: fibre-local storage and the fibre table
+:toc: left
+:toclevels: 3
+:source-highlighter: rouge
+:icons: font
+:sectanchors:
+:sectnums:
+
+== Purpose and status
+
+This document is the contract between three parties:
+
+* the Blaise runtime, which writes a set of tables and context blocks into
+  process memory;
+* the compiler's native backends, which generate the access sequence for an
+  application `threadvar` and depend on the layout of the context and the slot
+  block;
+* pdr, the debugger, which reads the tables from outside the process with
+  ordinary memory reads.
+
+*Status.*  This document describes the implemented contract.  The runtime, the native backends for x86-64 (ELF and PE) and arm64 (Mach-O), and pdr's reader follow it.  Where the code differed from the first text, the text was changed to match the code: the Mach-O slot pointer (<<slotpointer>>), the arm64 table symbols and the table locator (<<locator>>).  A passage still marked *verify first* names a point that has not been confirmed on the platform it names; the other passages describe the code as it is.  Symbol and field names in the layouts are frozen by this document; a change to a name, an offset or a size bumps the version field of the structure it belongs to.
+
+*Naming.*  Existing source spells the word `Fiber` (`TFiber`, `TFiberContext`,
+`FiberSwapAsm`).  Prose here says "fibre".  `TFiberContext` already exists and
+means the saved stack pointer plus the exception snapshot of async.fibers.context;
+it is *not* the context of this document.  This document calls the new object
+the *slot context*, or "context" where that is unambiguous, and the
+implementation must give its Pascal type a different name from `TFiberContext`.
+
+*What this document does not cover.*  The OPDF record that carries the
+locator addresses and the fibre-local location kind are specified in the OPDF
+specification (the opdebugger repository, `docs/opdf-specification.adoc`).  This
+document says which four addresses the locator carries (<<locator>>).  The
+scheduler's API, cancellation semantics and `IThread` are specified elsewhere.
+
+[#model]
+== Model in one page
+
+* An application `threadvar` is *fibre-local* by default: there is one slot per
+  logical fibre, a fibre that has not yet run starts from the declaration's
+  initial value, and the slot's address is stable for the fibre's lifetime
+  across yield, migration to another OS thread, `Bind` and `Unbind`.
+* The slots of one fibre live in a *slot block*, owned by that fibre's *slot
+  context*.  Each OS thread has one *active context pointer* in native
+  thread-local storage.  The scheduler's context switch changes it.
+* A thread that runs Blaise code outside any scheduled fibre (the main thread,
+  a worker's scheduler loop, a foreign thread, a `TThread` thread) has a
+  *root context*, which is a context like any other, flagged as a root.
+* A `threadvar` that must stay per OS thread is declared native
+  (working attribute name `[NativeTLS]`) and keeps today's native-TLS access.
+  The runtime's own state is native (<<native-list>>).
+* The runtime keeps two process-wide tables in plain memory: the *fibre table*
+  (one entry per context) and the *per-thread table* (OS thread id to active
+  context).  pdr finds both, and the context-switch routine, through one OPDF
+  record (<<locator>>).  It reads them only while every OS thread of a live
+  process is stopped.
+
+[#existing-threadvars]
+== The threadvars that exist today
+
+All of these are native-TLS today.  The compiler work turns this into the list
+of declarations that carry the native attribute; the "Classification" column is
+that list's input.  Every declaration in the table was read when the document
+was written; the *scan* that found them is the caveat below the table.
+
+[cols="3,3,2,3",options="header"]
+|===
+|Declaration (unit)
+|Purpose
+|Classification
+|Reason
+
+|`FreeLists`, `ArenaHead`, `LargeFreeHead`, `LargeFreeCount`, `LargeFreeBytes`, `TidAnchor`, `FreeDrainCounter`, `DrainCursor`, `ExitHookArmed`, and under `BLAISE_MEMPOISON` `QRing`, `QIdx` (`runtime.mem`)
+|Per-thread allocator state.  `TidAnchor` exists only so that its address identifies the OS thread (`MyTid`).
+|native
+|The allocator runs before and during context creation and must never need a context; its arenas are per OS thread by design.
+
+|`g_exc_top`, `g_current_exception` (`runtime.exc`)
+|The exception frame chain head and the exception being handled.
+|native
+|Per OS thread.  `FiberSwitch` already snapshots and reinstates them per fibre through `_ExcGetTop`, `_ExcSetTop`, `_ExcGetCurrent`, `_ExcSetCurrent` and the `ExcTop`/`ExcCurrent` fields of `TFiberContext`.  That mechanism stays; it is not replaced by the slot block.
+
+|`g_unw_frames`, `g_unw_obj`, `g_unw_target` (`runtime.exc`, second `threadvar` block)
+|State of an unwind walk in progress.
+|native
+|The walk runs on one stack on one thread and cannot be interleaved with a switch.  (`g_unw_start` and `g_unw_stop` are plain `var`, not threadvars.)
+
+|`ThreadExitFn`, `ThreadExitArg`, `ThreadExitCount` (`runtime.thread.static.linux`, `runtime.thread.static.freebsd`); `GExitFns`, `GExitArgs`, `GExitCount` (`runtime.thread.windows`)
+|The calling OS thread's list of thread-exit handlers.
+|native
+|The list belongs to the OS thread that exits.  The context teardown itself runs from this list (<<root-teardown>>).
+
+|`GCurrentFiber` (`async.fibers.context`)
+|The `PFiber` running on this OS thread.
+|replaced
+|Superseded by the active context pointer (<<active-ctx>>).  The implementation may keep it as a native variable alongside, or derive it from the context.
+
+|`GStackPool`, `GStackPoolCount` (`async.fibers.context`)
+|Per-thread cache of retired fibre stacks.
+|native
+|A cache of mappings that belongs to the OS thread.
+
+|`GTLWorker`, `GTLSingleRunner` (`async.fibers`)
+|The worker whose scheduler loop runs on this OS thread.
+|native
+|Per OS thread by definition.
+
+|`CurrentThreadObj` (`classes`)
+|The `TThread` whose `Execute` this OS thread runs.
+|*verify first*
+|Read as a declaration only.  A `TThread` runs on its own OS thread for the whole of `Execute` and, as a facade, on a dedicated fibre, so the two readings coincide for it; whether it is native or fibre-local is decided when the `TThread` facade is built, and this row is updated then.  The default for an unclassified declaration is fibre-local.
+
+|`GRandom`, `GRandomSeeded` (`math`)
+|The default random generator and its seeded flag.
+|fibre-local (default)
+|Application-level state.  A new fibre starts unseeded and creates its own generator on first use; that generator is a managed value released at fibre exit (<<finalisers>>).
+|===
+
+*Scan.*  The rows come from a search of `compiler/src/main/pascal` and
+`stdlib/src/main/pascal` for a `threadvar` section at the start of a line.
+*Verify first:* repeat the search over the *whole* Blaise repository, not only
+the two directories above: `bindings/`, `tools/`, `plugins/`, the test
+directories, `docs` examples that are built, and any indented or
+`{$IFDEF}`-guarded declaration, before the native list is finalised.  The compiler's own symbol table marks a
+declaration with `IsThreadVar`, which is the authoritative way to enumerate
+them.
+
+[#active-ctx]
+== The active context pointer
+
+The pointer lives in the runtime library, in a new unit that is always linked
+when a program has an application `threadvar` or uses fibres (working name
+`runtime.context`; the implementer may choose another unit name but not another
+symbol name).  It must not live in `async.fibers`, because roots and
+application threadvars exist in programs that never use fibres.
+
+[source]
+----
+threadvar  [NativeTLS]  g_active_ctx: PSlotContext;   // nil = no context yet
+----
+
+* The symbol is `g_active_ctx`, spelled like `g_exc_top` in `runtime.exc`.  The
+  runtime units are unmangled, so the symbol is bare (see `name-mangling.adoc`,
+  "IsUnmangledUnit"); *verify first* that a `runtime.*` threadvar is emitted
+  under its bare name on every backend.
+* It is itself native-TLS.  The backends emit its access with the existing
+  native sequence (`%fs:...@tpoff` on ELF x86-64, the TEB array on PE x86-64,
+  the TLV descriptor call on Mach-O arm64).
+* The value is the context of the fibre (or root) that is executing on this OS
+  thread right now.  *Who writes it:* the context-switch completion step
+  (<<switch-protocol>>), the root attach routine, the root teardown and
+  `DetachCurrentThread`.  Nothing else.
+* The routines that run with no valid active context or that must not allocate
+  one -- the allocator, the exception machinery, the root attach routine, the
+  thread-exit hooks and the switch routine -- must not touch a fibre-local
+  threadvar.  This is why their threadvars are native.
+
+[#context-header]
+== The slot context and the slot block
+
+[#context-layout]
+=== Context header, version 1
+
+A slot context is a 64-byte header followed (in the same allocation or not; the
+header says where) by the slot block.  All fields are naturally aligned.
+Offsets are in bytes.
+
+[cols="1,2,2,5",options="header"]
+|===
+|Offset |Field |Type |Meaning
+
+|0
+|`SlotPointer`
+|pointer
+|The base the generated access sequence adds to.  It is at offset 0 so that the load needs no displacement.  The *aligned end* of the block (`SlotBlock + SlotSize`) on ELF; `SlotBlock` on PE; `SlotBlock` minus the template start on Mach-O.  Exact rules per object format: <<slotpointer>>.
+
+|8
+|`SlotBlock`
+|pointer
+|Lowest address of the slot block.  Never changes after creation.
+
+|16
+|`SlotSize`
+|int64
+|Size in bytes of the slot block, equal to the program's TLS image size rounded up to its alignment.  `0` if the program has no `threadvar`.
+
+|24
+|`Version`
+|uint32
+|Layout version of this header: `1`.
+
+|28
+|`Flags`
+|uint32
+|Bit 0 `Root`: this is a root context.  Bit 1 `ManagedArmed`: some managed slot may hold a value, so the finalisers must run (<<finalisers>>).  Bit 2 `Closing`: teardown has started; set before the first finaliser runs and never cleared.  Bit 3 `Foreign`: a root attached to a thread Blaise did not create.  Other bits are reserved and zero.
+
+|32
+|`Id`
+|uint64
+|The context's identity, equal to its fibre table entry's `Id`.  Never reused in a process.
+
+|40
+|`Entry`
+|pointer
+|The context's fibre table entry; nil only while the entry is being created or destroyed.
+
+|48
+|`Reserved`
+|2 x pointer
+|Zero.  Room for a finaliser list or an owner link without changing `HeaderSize`.
+|===
+
+The slot block is `SlotSize` bytes aligned to at least the program's TLS
+alignment and at least 16.  *Verify first:* the allocation alignment `GetMem`
+guarantees; if it is less than the TLS alignment the runtime over-allocates and
+rounds.
+
+[#creation-and-freeing]
+=== Creating and freeing
+
+* *Creation.*  The runtime allocates the header and the block, copies the TLS
+  initial image into the block (the `.tdata` bytes, or the whole image's
+  initialised part) and zero-fills the rest, fills the header, registers a
+  fibre table entry and only then makes the context visible (<<switch-protocol>>
+  or <<root-attach>>).  A fibre's context is created when the fibre is created
+  (the spawn path in `async.fibers.context`, `FiberSpawn`), not on first
+  access, so that a fibre that never touches a threadvar costs one allocation
+  and no check in the access sequence.
+* *Fresh values.*  Every context starts from the initial image, so a new fibre,
+  including one that reuses a recycled stack or a dedicated worker, sees each
+  `threadvar` at its declared initial value (`threadvar N: T = value`) or at
+  zero.  Contexts are never recycled.
+* *Template.*  The runtime obtains the image through one routine in the
+  platform layout seam (`rtl.platform.layout.<os>`, the seam
+  `_FiberStackBounds` already uses): it returns the image address, the number
+  of initialised bytes, the total size and the alignment.  Linux static builds
+  already capture exactly these four values at start-up
+  (`GTlsInitAddr`, `GTlsFileSz`, `GTlsMemSz`, `GTlsAlign` in
+  `runtime.start.static.linux`, from `PT_TLS`; FreeBSD static has the same
+  in `runtime.start.static.freebsd`).  *Verify first* for the others: Linux
+  and FreeBSD dynamic (libc) builds (`PT_TLS` through `AT_PHDR` or
+  `dl_iterate_phdr`); PE (the TLS directory's raw-data range and zero-fill
+  size); Mach-O (the `__thread_data` and `__thread_bss` sections).
+* *Freeing.*  After the finalisers ran (<<finalisers>>), the entry is released
+  (<<fibre-table>>) and then the header and block are freed.  Nothing may hold
+  a pointer into a slot block past that point.  A fibre's context is freed
+  with the fibre (`FiberFree`) after the fibre's stack is no longer in use; a
+  root context is freed by <<root-teardown>>.
+
+[#addressing]
+== Addressing a fibre-local threadvar
+
+=== Decision: the slot offset is the linker's existing TLS offset
+
+The slot block must have a layout that every separately compiled unit agrees on
+without a global compile-time pass: a unit is compiled to an object (and a
+cached `.bif` plus object) before the program that uses it is known, and a
+unit that is imported from a cached object only *references* a global the cached
+object defines.  Three options were evaluated.
+
+. *A link-time offset symbol per threadvar, plus a size symbol and an
+  initial-image section.*  Works, but it needs a symbol type that holds a
+  number, a relocation or linker feature to define it, a new section, and a
+  second copy of the work each linker already does.
+. *Use the linker's TLS layout as the slot layout.*  *Chosen.*
+. *A compile-time pass over all units to assign offsets.*  Rejected: it defeats
+  separate compilation and the object cache.
+
+Why option 2 holds, from the sources read:
+
+* The ELF linker (`blaise.linker.elf`) places `.tdata` then `.tbss` as one
+  region (`PlaceTlsSections`: `FTlsAddr`, `FTlsSize`) and resolves
+  `R_X86_64_TPOFF32` as `S - FTlsAddr + Addend - FTlsSize`, link-time, for
+  static and dynamic executables.  The offset of a variable from the *start* of
+  the TLS region is `S - FTlsAddr`, which equals `TPOFF + FTlsSize`.
+* The PE linker (`blaise.linker.pe`) resolves `TPOFF32` as `S - FTlsRva +
+  Addend`: a positive offset from the start of the block.
+* The Mach-O linker (`blaise.linker.macho`) fills the storage (offset) field of
+  each TLV descriptor with the variable's offset inside the contiguous TLV
+  content region (`__thread_data` then `__thread_bss`).
+* In all three the unit's own object is the same whether the variable is native
+  or fibre-local: the variable is an ordinary `.tdata` or `.tbss` symbol and the
+  object carries the same relocation.  Only the *base register* the backend
+  adds the offset to differs.  The cached objects and `.bif` files stay valid,
+  and a unit does not need to know how another unit declares its variables.
+
+*Cost.*  The slot block is a copy of the whole TLS image, so it also contains
+the bytes of the native declarations (<<native-list>>), unused.  By
+declaration that is the allocator's free lists and counters, the exception
+unwind state and the thread-exit list: a few hundred bytes, plus 2048 bytes
+for `QRing` in a `BLAISE_MEMPOISON` build.  A later change may move native
+declarations out of the shared region; the layout version covers it.
+
+[#slotpointer]
+=== What `SlotPointer` points at, per object format
+
+In every format the block is created from the program's *TLS template* (the
+linker's `.tdata` plus `.tbss` region): `memsz` is its total size, `filesz` the
+initialised prefix, `align` its alignment.  The runtime gets the four values
+(template address, `filesz`, `memsz`, `align`) from one routine in the platform
+layout seam (<<creation-and-freeing>>).  The block is allocated with its start
+aligned to `max(align, 16)`; `SlotSize = AlignUp(memsz, align)`; the first
+`filesz` bytes are copied from the template and the rest is zeroed.  A
+program with no `threadvar` has `memsz = 0`.
+
+[cols="2,3,3,4",options="header"]
+|===
+|Object format |What the linker computes for variable `V` |`SlotPointer` |Where `memsz`/`align` come from
+
+|ELF x86-64 (Linux, FreeBSD): TLS variant II
+|`V@tpoff = S - FTlsAddr + Addend - FTlsSize`, always zero or negative, where `FTlsSize` is the region size rounded up to `align` (read in `blaise.linker.elf`, `PlaceTlsSections` and the `R_X86_64_TPOFF32` case).
+|`SlotBlock + SlotSize`: the *aligned end* of the block, so that `SlotPointer + V@tpoff` lies inside the block.  `SlotSize` must equal the linker's `FTlsSize`, which it does because both round `memsz` up to `align`.
+|`PT_TLS` `p_filesz`, `p_memsz`, `p_align`.  Static builds already hold them (`GTlsFileSz`, `GTlsMemSz`, `GTlsAlign`, `GTlsInitAddr` in `runtime.start.static.linux` and `.freebsd`).  *Verify first* for dynamic (libc) builds: `PT_TLS` through `AT_PHDR` or `dl_iterate_phdr`.
+
+|PE x86-64 (Windows)
+|`V@tpoff = S - FTlsRva + Addend`, zero or positive (`blaise.linker.pe`).
+|`SlotBlock`.
+|The image's TLS directory (raw data start and end, `SizeOfZeroFill`, the alignment in `Characteristics`).  *Verify first.*
+
+|Mach-O arm64 (macOS)
+|No offset is read.  The generated code adds the run-time address of the variable's storage label `_ts_<sym>` (a symbol in `__thread_data` or `__thread_bss`).  The descriptor's offset word cannot be used: dyld repacks TLV descriptors on current macOS.
+|`SlotBlock` minus the run-time (dyld-slid) address of the start of the TLS template, so that `SlotPointer + &_ts_V` is the variable's slot.  The same idea as variant II, where `SlotPointer` is the block end.
+|The two sections' extent and the larger of their alignments, read by `_TlsTemplate` through `getsectiondata` on the main image; the template address it returns is the slid address of `__thread_data` (of `__thread_bss` when there is no initialised data).
+|===
+
+On variant II the pointer the sequence uses is therefore `SlotBlock + SlotSize`,
+and `SlotPointer - SlotSize` recovers `SlotBlock`; on PE the two are equal; on
+Mach-O `SlotBlock` is the field to use (`SlotPointer` is biased by the template
+address).
+
+=== How pdr resolves a fibre-local variable (OPDF location kind 6)
+
+pdr always works from the *block start* (`SlotBlock`), never from `SlotPointer`,
+so the formula is the same on every format:
+
+----
+address = SlotBlock(active context) + ( LocationData - TlsTemplateAddr )
+----
+
+where `LocationData` is the new global record's 8-byte field holding the
+*absolute link-time address of the variable's storage in the TLS template*, and
+`TlsTemplateAddr` is the link-time address of the first byte of the template
+(both carried in the OPDF; see the encoding below).  The difference is the
+variable's offset from the start of the TLS region.  It equals `V@tpoff +
+FTlsSize` on ELF, `V@tpoff` on PE and the address of `_ts_<sym>` minus the template start on Mach-O.
+Both addresses are link-time values and slide together under ASLR, so the
+difference is stable and no slide is needed.
+
+*Encoding (decided).*  The OPDF location for kind 6 is the 8-byte absolute
+address of the variable's template storage, resolved by the linker like every
+other address the emitter writes.  Evidence read in this session:
+
+* `uDebugOPDF.pas` writes a global's address as `.quad <symbol>` with the
+  comment "Address (linker-resolved)" (`EmitGlobalVar`), and the runtime-helper
+  and function records the same way (`.quad` of a symbol).
+* ELF: the linker handles `R_X86_64_64` against any defined symbol, including
+  one in the TLS sections, as `S + Addend` (`blaise.linker.elf`).  This is what
+  today's x86-64 `recGlobalVar` for a threadvar already relies on: its `_g_`
+  symbol is in `.tbss`, so the value is the template address
+  (hence "the TLS template, not any thread's slot").
+* PE: `R_X86_64_64` is `PeDefaultImageBase + SymbolRva + Addend` with a base
+  relocation (`blaise.linker.pe`); a TLS-section symbol's RVA is measured from
+  the same `FTlsRva` that `TPOFF32` uses.  *Verify first* whether the base
+  relocation is applied to the `.opdf` stream; the difference is stable
+  either way as long as both addresses are treated alike.
+* Mach-O: `ARM64_RELOC_UNSIGNED` in the `.opdf` stream is the link-time
+  address, with no rebase ("the debugger adds the ASLR slide",
+  `blaise.linker.macho`).  The symbol to reference is the *storage* label
+  `_ts_<sym>` the arm64 backend defines in `__thread_data` or `__thread_bss`
+  (`EmitTlvSections`), not the TLV descriptor.  The OPDF emitter
+  (`EmitGlobalVarsFromList`) writes the kind-6 record against `_ts_<sym>` for a
+  fibre-local threadvar and still skips a `[NativeTLS]` one, which has no
+  `_g_` symbol to point at.
+
+So the *variable* address needs no new relocation form on any of the three
+formats.  The *template start* needed one new thing: a linker-defined symbol at
+the first byte of the TLS region, `__tls_template_start` (Mach-O:
+`___tls_template_start`), which the OPDF locator references.  All three linkers
+define it:
+
+* ELF: a synthesised symbol (`DefineSynthSymbols`, beside `__bss_start`), the
+  start of the placed TLS block (`.tdata`, else `.tbss`), `0` when the program
+  has no threadvar.
+* PE: a synthesised symbol (`SynthRva`) at `FTlsRva`, the origin `V@tpoff` is
+  measured from, relocated like every other `R_X86_64_64` address in the
+  `.opdf` stream (the same base relocation as the variables' own addresses, so
+  the difference is stable); `0` when there is no TLS directory.  This follows
+  directly from the `V@tpoff` scheme; the emitted bytes were checked by
+  cross-linking a PE image and dumping it, not by running one on Windows.
+* Mach-O: the `.opdf` relocation of the name is resolved by the linker to the
+  address of `__thread_data` (of `__thread_bss` when no threadvar has an
+  initialiser), `0` when the image has no threadvar.  It is not an ordinary
+  symbol: only the OPDF stream refers to it.
+
+The record that carries `TlsTemplateAddr` is the table locator (<<locator>>), so pdr resolves kind 6
+without trusting memory the runtime wrote.
+
+The runtime copy of `TlsTemplateAddr` in the fibre table header (<<fibre-table-header>>)
+is the *run-time* address of the same byte.  pdr may use it as a cross-check
+(`header - locator` is the ASLR slide); it is not needed for the formula.
+
+*Width.*  Because the primary encoding is an address, `LocationData` of the
+new global record is an *8-byte* field for every location kind, not 4 bytes.
+The OPDF specification fixes the record layout accordingly.
+
+=== Modules other than the main executable
+
+*What was read.*  The native driver reports shared-object support through
+`SupportsLibrary`: ELF targets only ("the internal linker writes ET_DYN with
+`.init_array` load constructors and `.dynsym` exports"); a Mach-O target is
+refused ("not written yet") and `TargetImageIsElf` excludes PE, so no `.dll` or
+`.dylib` is produced.  `docs/internal-linker-design.adoc` still lists shared
+library output as a non-goal, which this contradicts; *verify first* which is
+current, and how library mode places TLS (the linker's TLS handling was read
+only for executables).
+
+*Rule.*  The slot block is a copy of the *executable's* TLS template.  A copy
+of it does not cover another module's TLS block, and a `TPOFF` offset resolved
+in a shared object is relative to that module's own template.  Therefore, until
+per-module slot blocks exist, a `threadvar` in a module that is not the main
+executable stays *native* (or is rejected at compile time); it is never
+fibre-local and never has an OPDF kind 6 record.  The tables in this document
+describe the main executable only.  *Verify first:* where the compiler knows
+it is building a library, and whether to reject or silently mark native.
+
+
+=== Generated access sequence
+
+Let `V` be the threadvar symbol, `ctx` a scratch register.  The sequences below
+are the contract; the backends choose registers.  `r11` is the scratch register
+the x86-64 backend already reserves for this purpose on PE, and `x16` and `x17`
+are the AArch64 intra-procedure scratch registers.
+
+*x86-64, ELF (Linux, FreeBSD).*
+[source,asm]
+----
+    movq  %fs:g_active_ctx@tpoff, %r11   # active context pointer (native TLS)
+    testq %r11, %r11
+    jz    .Lattach                        # out of line, below
+.Lhave:
+    movq  (%r11), %r11                    # SlotPointer (offset 0)
+    leaq  V@tpoff(%r11), %reg             # address of the slot
+    ...
+.Lattach:                                 # cold path
+    call  _CtxAttachRoot                  # returns the context in %r11
+    jmp   .Lhave                          # (preserves every other register)
+----
+
+*x86-64, PE (Windows).*  The native sequence reaches the block through
+`%gs:88` and `_tls_index`; here the same two loads read `g_active_ctx` through
+that path, and the slot base is `SlotPointer` (the block start) with `V@tpoff`
+a positive offset, as in the existing model.
+
+*arm64, Mach-O.*  Native TLS is a TLV descriptor call.  Read `g_active_ctx`
+through it, test it for zero, branch to the attach stub if zero, then:
+[source,asm]
+----
+    // x0 := address of g_active_ctx, returned by its TLV descriptor call
+    ldr   x0, [x0]                        // x0 := the active context (or 0)
+    cbz   x0, Lattach                     // out of line: attach stub, result in x0
+Lhave:
+    ldr   x17, [x0]                       // x17 := SlotPointer (offset 0)
+    adrp  x16, _ts_V@PAGE                 // the variable's storage label
+    add   x16, x16, _ts_V@PAGEOFF         // its run-time address
+    add   x0, x17, x16                    // x0 := address of the slot
+----
+`SlotPointer` is the block start minus the template start, so the sum is the
+slot.  *Why the descriptor is not read.*  An earlier revision of this section
+read the offset word of the variable's TLV descriptor (descriptor + 16).  On
+current macOS (observed on macOS 27.2) dyld repacks every `__thread_vars`
+descriptor when it loads the image: the key word's high half receives the
+offset, and the third word receives other data (the template size and a running
+count).  The same repacking appears in a program linked by Apple's `ld`.  The
+offset word therefore cannot be relied on, and no relocation addend or
+linker-defined symbol is needed by the sequence above: `_ts_V` is an ordinary
+label with plain `@PAGE` / `@PAGEOFF` relocations.  pdr's kind-6 formula is
+unchanged: it uses the `SlotBlock` field and `LocationData - TlsTemplateAddr`
+and never reads `SlotPointer`.  The call through the descriptor for
+`g_active_ctx` is a function call per fibre-local access on this target; an
+optimisation (reading the thread pointer register directly) is allowed but not
+required by this document.
+
+=== The nil rule
+
+The active context pointer is nil when a thread has never run fibre-local code.
+The generated sequence handles this inline by calling the *attach stub*
+(`_CtxAttachRoot`) on the cold path.  The stub:
+
+* attaches a root context to this OS thread (<<root-attach>>) and returns it in
+  the sequence's scratch register;
+* preserves every other register the sequence's caller may hold (all general
+  and vector registers except the scratch register and the flags), because the
+  sequence is spliced into arbitrary instruction streams;
+* is callable from any point of an instruction stream: it does not depend on the
+  caller's stack alignment (it realigns internally) and the backends never keep
+  live data in the System V red zone of a routine that contains the sequence,
+  because the `call` writes below the stack pointer.  *Verify first* that the
+  x86-64 backend satisfies both; if it does not, the sequence is emitted only
+  where they hold;
+* cannot fail: if it cannot allocate, it ends the process with a runtime error,
+  because a variable access has no way to report failure.
+
+A foreign thread that never enters Blaise code pays nothing: no code of the
+runtime runs on it, so nothing is attached.  See <<root-attach>>.
+
+[#root-attach]
+== Root contexts
+
+*Decision: lazy attach, with fixed eager points.*  A root context is attached
+
+* on the first fibre-local access on a thread (the nil rule above);
+* on the first call of the runtime's context-aware entry points on a thread
+  (`CurrentThread()` and the waits that need the caller's identity);
+* when the runtime itself starts a thread that will run fibres: a pool worker
+  (the context of its scheduler loop, which `FiberCreateMain` creates as the
+  pseudo-fibre `SchedFib`) and a `TThread` thread.  These threads would attach
+  at first use anyway; doing it at a known point lets the fibre table show the
+  root before the first fibre runs.
+
+Reasons.  The runtime is not told when a foreign thread starts, so an eager
+attach at thread start is impossible for it; a lazy rule must exist anyway.  An
+eager attach for threads Blaise creates would allocate a header and a block for
+threads that never use a threadvar.  Lazy attach keeps a foreign thread that
+never enters Blaise code at zero cost, which is a stated requirement.  The
+price is one test of a thread-local pointer per fibre-local access, which the
+sequence already needs for the fibre case.
+
+The root context of the main thread follows the same rule.  Its slots are
+released by the program's `_main`, which already calls `_ThreadVarsRelease`
+before unit finalisation; the root teardown (<<root-teardown>>) runs there.
+
+[#root-teardown]
+=== Root teardown and the foreign-thread exit hook
+
+A root context is torn down by the first of:
+
+* the thread-exit hook registered when the root is attached;
+* `DetachCurrentThread()`, which does the same work earlier and leaves
+  `g_active_ctx` nil.
+
+The hook is the runtime's existing per-thread exit mechanism,
+`_BlaiseThreadAtExit` (Linux: glibc's `__cxa_thread_atexit_impl` under libc,
+the static build's own list in `runtime.thread.static.linux`; FreeBSD likewise;
+the Windows list in `runtime.thread.windows`).  Those hooks run while the
+thread's native threadvars are still readable.  `runtime.mem` registers
+`ThreadExitHook`, which runs `_ThreadVarsRelease` and then
+`SweepThisThread`.  The context teardown runs *before* `SweepThisThread`: the
+finalisers it calls may free memory that the sweep must see.
+
+For a *foreign* thread two cases need care.  *Verify first:*
+
+* On POSIX, whether `__cxa_thread_atexit_impl` (libc builds) or a pthread key
+  destructor (the notes' wording) is the hook used; both run at thread exit,
+  but only the first runs while the thread's native TLS is intact on glibc.
+* On Windows, `runtime.thread.windows`'s list runs when a *Blaise-created*
+  thread's start routine returns; a foreign thread never returns through it.
+  A Fiber Local Storage callback (`FlsAlloc` with a destructor), installed at
+  attach, is the hook for foreign threads.  Whether it fires for a statically
+  linked executable must be checked when it is built.
+
+[#finalisers]
+=== Managed slots and their finalisers
+
+A managed slot (string, dynamic array, class, interface, closure, or an
+aggregate holding one) must be released when its context ends, on fibre exit,
+failure and cancellation, and at root teardown.  Today the x86-64 backend emits,
+per managed threadvar, a node `_tvn_<Name>` (`Next`, `Fini`, `Registered`:
+`TThreadVarNode` in `runtime.mem`) and a parameterless finaliser
+`_tvf_<Name>` that releases the *calling thread's* copy and leaves it nil; every
+routine that touches the variable calls `_ThreadVarArm(@node)` on entry.
+
+The contract for fibre-local slots:
+
+. A context's finalisers run *with that context active* (`g_active_ctx` equal
+  to it), so the existing parameterless finalisers address the right slot with
+  the ordinary access sequence and need no new parameter.
+. For a fibre they run on the fibre's own stack, after its entry procedure has
+  returned or its unwinding (including the unwinding of `EFiberCancelled`) has
+  reached the fibre's root frame, and before the fibre's state becomes
+  `Done`, `Failed` or `Cancelled` in the table and before the stack is
+  released.  For a root they run on the exiting thread from the exit hook or
+  from `DetachCurrentThread`.
+. They run exactly once per context.  `Closing` is set first; a fibre-local
+  access made by a finaliser (a destructor reading another threadvar) still
+  works because the block is intact until all finalisers returned.
+. They run only if `ManagedArmed` is set.  `_ThreadVarArm` sets it on the active
+  context, in place of (or in addition to) registering the thread-exit hook for
+  the thread.
+. A cancelled fibre's finalisers run as the last act of its unwinding, so a
+  finaliser that must run on a particular OS thread (a bound fibre) does.
+
+*Verify first:* the placement in the fibre root frame (`async.fibers`, where a
+spawned fibre's body is wrapped and `fsFailed` or `fsCancelled` is set), and
+that the arm64 backend has the equivalent of `_tvn_`/`_tvf_` (the x86-64
+backend's `EmitThreadVarFini` was read; the arm64 equivalent was not).
+
+[#fibre-table]
+== The fibre table and the per-thread table
+
+Both tables are plain process memory, owned by the runtime, written by the
+runtime and read by pdr.  Fields are 64-bit aligned unless a narrower type is
+given.  All integers are little-endian (both supported CPUs are).  The
+structures are laid out as if by a `packed` record with the explicit offsets
+below; no field is optional.
+
+*Reader rules* (apply to both tables).
+
+* The tables describe a *live, stopped* process.  pdr reads them only while
+  every OS thread is stopped.  They are not designed to be read from a core
+  file; the version fields leave room for a core-readable layout later.
+* A reader checks `Magic` and `Version` first and treats an unknown version as
+  "no fibre information".  It never reads past `HeaderSize`, `EntrySize` or
+  `EntryCapacity` as published.
+* A reader rereads the table after every resume of the process (the header's
+  `Generation` tells it whether a cached copy is stale).
+* A reader treats any pointer it follows as possibly invalid and bounds it
+  (a bad read is "unknown", not an error).
+
+[#fibre-table-header]
+=== Fibre table header, version 1 (64 bytes)
+
+[cols="1,2,2,5",options="header"]
+|===
+|Offset |Field |Type |Meaning
+
+|0
+|`Magic`
+|8 bytes
+|The ASCII bytes `BLFIBTBL`.
+
+|8
+|`Version`
+|uint32
+|`1`.
+
+|12
+|`HeaderSize`
+|uint32
+|`64`.
+
+|16
+|`EntrySize`
+|uint32
+|`128`.
+
+|20
+|`ContextVersion`
+|uint32
+|The `Version` of the context header (<<context-layout>>) the runtime creates: `1`.
+
+|24
+|`EntryCount`
+|int64
+|High-water mark: entries `0 .. EntryCount - 1` may be in use.  Only grows.
+
+|32
+|`EntryCapacity`
+|int64
+|Number of entries the array at `Entries` can hold.
+
+|40
+|`Entries`
+|pointer
+|The array of entries.
+
+|48
+|`Generation`
+|uint64
+|Incremented after every addition or removal of an entry.
+
+|56
+|`TlsTemplateAddr`
+|pointer
+|The *run-time* address of the first byte of the program's TLS template in the executable image (the start of the `.tdata`/`.tbss` region); `0` if the program has no `threadvar`.  The OPDF locator carries the link-time value, which is what pdr's formula uses (<<slotpointer>>); this copy is a cross-check (it differs by the ASLR slide).
+|===
+
+=== Fibre table entry, version 1 (128 bytes)
+
+[cols="1,2,2,5",options="header"]
+|===
+|Offset |Field |Type |Meaning
+
+|0
+|`Gen`
+|uint64
+|Even normally.  Odd while the entry is in transition at a switch (<<switch-protocol>>); then the saved fields are not valid.
+
+|8
+|`Id`
+|uint64
+|The fibre's identity.  Allocated from a counter that only grows, so an id is never reused.  `0` means "no fibre": an unused entry.
+
+|16
+|`State`
+|uint32
+|See the state table below.  `0` (`Free`) means the entry is unused.
+
+|20
+|`Flags`
+|uint32
+|Bit 0 `Root`.  Bit 1 `Bound`: the fibre is bound to `BoundOsThread`.  Bit 2 `CancelPending`: cancellation was requested and has not yet been delivered.  Other bits are reserved and zero.
+
+|24
+|`SavedSP`
+|pointer
+|The fibre's saved stack pointer; see <<frame-shape>>.  Valid only when the state is parked and `Gen` is even.
+
+|32
+|`SavedPC`
+|pointer
+|The resume address (the return address in the frame at `SavedSP`).
+
+|40
+|`SavedFP`
+|pointer
+|The frame pointer value (`rbp` on x86-64, `x29` on arm64) at that point.
+
+|48
+|`CurOsThread`
+|uint64
+|The OS thread id the fibre is running on; `0` if it is not running.
+
+|56
+|`LastOsThread`
+|uint64
+|The OS thread the fibre last ran on; `0` if it never has.
+
+|64
+|`SwitchCount`
+|uint64
+|Number of times the fibre has been resumed.  Compared across two stops it shows a migration.
+
+|72
+|`SlotBlock`
+|pointer
+|The context's `SlotBlock`.  Never changes while the entry is in use.
+
+|80
+|`SlotSize`
+|int64
+|The context's `SlotSize`.
+
+|88
+|`BoundOsThread`
+|uint64
+|The OS thread a bound fibre must run on; `0` if not bound.
+
+|96
+|`StackBase`
+|pointer
+|Lowest address of the fibre's mapped stack, *including the guard page* (the `TFiber.StackBase` value).  `0` for a root context, whose stack is its thread's own.
+
+|104
+|`StackSize`
+|int64
+|Total mapped bytes including the guard page (`TFiber.StackTotal`).  `0` for a root.  The usable range is `StackBase + guard` up to `StackBase + StackSize`; the guard is one page (`FiberPageSize`: 4 KiB, or 16 KiB on arm64).
+
+|112
+|`Name`
+|pointer
+|A zero-terminated UTF-8 name, or `0`.  It stays valid as long as the entry is in use.
+
+|120
+|`Context`
+|pointer
+|The slot context header.
+|===
+
+*States* (`State`).  They follow `TFiberState` in `async.fibers` (`fsReady`,
+`fsRunning`, `fsSleeping`, `fsDone`, `fsFailed`, `fsCancelled`, `fsBlocked`)
+with a free value and one value for a context that is suspended inside a
+switch:
+
+[cols="1,2,5",options="header"]
+|===
+|Value |Name |Meaning
+
+|0 |`Free` |The entry is unused.
+|1 |`Ready` |Parked, runnable.
+|2 |`Running` |Executing on `CurOsThread`.
+|3 |`Sleeping` |Parked in a timer heap.
+|4 |`Blocked` |Parked in a wait.
+|5 |`Done` |The entry procedure returned.
+|6 |`Failed` |Left through an unhandled exception.
+|7 |`Cancelled` |Unwound through an unhandled `EFiberCancelled`.
+|8 |`Switched` |Parked inside a switch to another context on its thread (a scheduler loop or root while a fibre it started runs).
+|===
+
+The saved fields are valid exactly when `State` is `Ready`, `Sleeping`,
+`Blocked` or `Switched` and `Gen` is even.  For `Done`, `Failed` and
+`Cancelled` they are undefined.  A root context has `Root` set; its state moves
+between `Running` and `Switched` (and `Blocked` when a root context waits on an
+OS primitive).
+
+[#thread-table]
+=== Per-thread table, version 1
+
+Header (64 bytes): same shape as the fibre table header with `Magic` the ASCII
+bytes `BLTHRTBL`, `Version` `1`, `HeaderSize` `64`, `EntrySize` `32`,
+`EntryCount`, `EntryCapacity`, `Entries`, `Generation` at the same offsets, and
+the remaining bytes (`ContextVersion`, `TlsTemplateAddr`) zero.
+
+Entry (32 bytes):
+
+[cols="1,2,2,5",options="header"]
+|===
+|Offset |Field |Type |Meaning
+
+|0
+|`OsThreadId`
+|uint64
+|The OS thread id, in the numbering pdr's adapter reports for that thread.  `0` means the entry is unused.  *Verify first* which identifier each pdr adapter uses (Linux `gettid`, FreeBSD LWP id, macOS thread port or `pthread_threadid_np` value, Windows `GetCurrentThreadId`) and publish that one; the field is 64-bit so any fits.
+
+|8
+|`ActiveCtx`
+|pointer
+|The slot context active on that thread; mirrors `g_active_ctx`.  `0` if none.
+
+|16
+|`RootCtx`
+|pointer
+|The thread's root context; `0` if none.
+
+|24
+|`Flags`
+|uint32
+|Bit 0 `PoolWorker`: the thread is a shared-pool worker.  Others reserved and zero.
+
+|28
+|(reserved)
+|uint32
+|Zero.
+|===
+
+An entry is claimed when a thread first gets an active context and released by
+its exit hook after the root teardown.  A stale entry (a thread that died
+without running its hook) is possible; pdr cross-checks the ids against the
+adapter's live thread list and ignores ids that are not live.
+
+=== Writers
+
+Writers serialise among themselves with a runtime lock (the implementation
+chooses it; `runtime.mem`'s registry lock is the model).  Readers take none.
+Both tables grow by allocating a new array, copying, and publishing; the old
+array is freed after the new one is published (<<writer-order>>).  The tables
+live in memory the runtime allocates for itself and that is never relocated
+while in use.
+
+[#switch-protocol]
+== The switch protocol and what a stopped reader sees
+
+*Stop points.*  pdr stops every OS thread, and a thread can stop at any
+instruction, not only at a switch.  So the protocol must keep every state a
+stopped reader can see either valid or marked invalid.
+
+Let `A` be the context a thread leaves, `B` the one it enters, `T` the OS
+thread.  The writer is the code on `T`.
+
+. *Mark.*  Make `A.Gen` and `B.Gen` odd.
+. *Outgoing fields.*  In `A`: `State` to its parked value, `LastOsThread := T`,
+  `CurOsThread := 0`.  In `B`: `State := Running`, `CurOsThread := T`,
+  `LastOsThread := T`, `SwitchCount := SwitchCount + 1`.
+. *Swap.*  Run the switch routine (`FiberSwapAsm` or its successor).  It stores
+  the outgoing stack pointer into `A`'s saved context and loads `B`'s.
+. *Completion* (the first runtime code on `B`'s stack after the swap, in the
+  continuation of `FiberSwitch` and at the start of `FiberTrampoline` for a
+  fibre that has never run).  Set `ThreadTable[T].ActiveCtx := B`, then
+  `g_active_ctx := B`.  Fill `A.SavedSP` from `A`'s saved context, `A.SavedPC`
+  and `A.SavedFP` from the frame at that stack pointer (<<frame-shape>>).  Make
+  `A.Gen` and `B.Gen` even again.
+
+*Cross-thread rule.*  The completion step writes `A`'s entry from `T` after the
+swap.  Those writes must finish before `A` can be resumed on any other OS
+thread, or the two writers race on `A.Gen` and the saved fields and a reader
+sees a garbage frame.  The scheduler therefore publishes `A` as resumable
+(the park handshake in `async.fibers`: the `ParkState` transition to parked,
+and the hook the owning worker runs immediately after a fibre's switch) only
+after the completion step.  *Verify first:* that the existing handshake already
+orders it that way (the comment at the post-switch hook in `async.fibers`
+describes publishing after `FiberSwitch` has finished saving the context); if
+not, the scheduler is changed, not the protocol.
+
+The completion step is deliberately after the swap: `g_active_ctx` and the
+thread table always describe the stack the thread is physically on, except for
+the few instructions inside the switch routine.
+
+*What a reader does.*
+
+* An entry with `Gen` odd is "switching": its saved fields are not used.  The
+  thread that is mid-switch is stopped inside `FiberSwitch`, the switch routine
+  or the completion code.
+* The call stack of a thread that is stopped is always taken from that
+  thread's registers by the frame-pointer walk, never from the table.  The
+  walk from registers is valid at every instruction of the switch routine
+  because that routine changes the frame-pointer register only to restore the
+  incoming context's value (<<frame-shape>>), so the chain it follows is always
+  one fibre's valid chain (it may omit the `FiberSwitch` frame).
+* The call stack of a *parked* fibre is taken from its entry's saved fields
+  (<<frame-shape>>), only when the state is parked and `Gen` is even.
+
+[#writer-order]
+=== Order of stores
+
+All publishing stores are single aligned 8-byte (or 4-byte) stores, atomic on
+x86-64 and arm64.  Because pdr reads only while the threads are stopped, no
+memory barrier is required for pdr's sake: a stopped thread's completed stores
+are visible.  What is required is *program order*, so that a stop between two
+stores shows a valid state.  *Verify first:* that the backends emit stores to
+these fields in source order (there is no store-reordering optimisation); if
+not, the runtime writes them through the atomic store helpers in
+`runtime.atomic`.
+
+. *Adding an entry.*  Fill every field of the (unused) entry with `State =
+  Free`; store `Id`; store the other fields; store `Context.Entry`;
+  *last*, store `State`.  Then raise `EntryCount` if the index is at or past it,
+  then `Generation`.  A reader sees either a free entry or a complete one.
+. *Removing an entry.*  Store `State := Free` first; then clear the other
+  fields; then `Generation`.  Never clear `Id` while `State` is not `Free`.
+. *Growing the array.*  Allocate the new array; copy the old entries; store
+  `Entries`; store `EntryCapacity`; free the old array last.  A stop between
+  the two stores shows the new array with the old (smaller) capacity, which is
+  a valid prefix.
+. *Claiming a thread-table entry.*  Store `ActiveCtx` and `RootCtx` first;
+  `OsThreadId` last.  Release: `OsThreadId := 0` first.
+. *Context teardown.*  `Closing` first, then the finalisers, then the entry's
+  removal, then free the context, then (for a root) the thread-table release
+  and `g_active_ctx := nil`.
+. *Cancellation.*  `CancelPending` is set when cancellation is requested and
+  cleared when the cancellation exception is raised in the fibre.  It is a
+  plain flag store; pdr shows it and does not interpret it further.
+
+[#frame-shape]
+== The context-switch frame shape
+
+Rule: *a parked fibre always has a standard saved frame, with its saved frame
+pointer and its resume address at fixed offsets from its saved stack
+pointer, on both x86-64 and arm64.*  pdr starts the frame-pointer walk of a
+parked fibre from `SavedSP`, `SavedPC` and `SavedFP` and never from inside the
+switch routine.
+
+This is what `FiberSwapAsm` in `async.fibers.context` produces today (read in
+full for this document); the layout is part of the ABI and must not change
+without a new table version.
+
+*x86-64 (System V and Windows internal convention).*  The routine pushes `rbp`,
+`rbx`, `r12`, `r13`, `r14`, `r15` over the return address, stores `rsp` into
+the outgoing context's `SP`, loads the incoming `SP`, pops in reverse and
+returns.  At the saved stack pointer `S`:
+
+[cols="1,3",options="header"]
+|===
+|Address |Content
+
+|`S + 0`  |`r15`
+|`S + 8`  |`r14`
+|`S + 16` |`r13`
+|`S + 24` |`r12`
+|`S + 32` |`rbx`
+|`S + 40` |`rbp` (the saved frame pointer: `SavedFP`)
+|`S + 48` |return address (the resume address: `SavedPC`)
+|`S + 56` |the caller's frame (the stack as the caller of the switch left it)
+|===
+
+*arm64 (AAPCS64).*  The routine allocates a 160-byte block, saves `x19`-`x28`,
+`x29`, `x30` and `d8`-`d15`, stores `sp` into the outgoing context, loads the
+incoming one, restores and `ret`s through `x30`.  At the saved stack pointer
+`S` (the block base): `S + 0 .. 72` is `x19`-`x28`, `S + 80` is `x29` (`SavedFP`),
+`S + 88` is `x30` (the resume address, `SavedPC`), `S + 96 .. 152` is
+`d8`-`d15`; the block is 160 bytes and `S + 160` is the caller's stack.
+
+*The walk.*  The first frame is `(SavedPC)`; its frame pointer is `SavedFP`.
+Follow the chain `[fp] = previous fp`, `[fp + 8] = return address` as pdr does
+today.  Stop when `fp` is zero, the return address is zero, or the next frame
+would leave the fibre's stack range (`StackBase` to `StackBase + StackSize`),
+or the frame's function is the fibre entry trampoline (`FiberTrampoline`).
+
+*A fibre that has never run.*  `FiberSpawn` builds a synthetic first frame so
+that the same rule applies: on x86-64 `Ctx.SP = Top - 64`, the six saved slots
+are zero (so `SavedFP` is 0), `[Top - 16]` is `@FiberTrampoline` (`SavedPC`)
+and `[Top - 8]` is zero; on arm64 the 160-byte block at `Top - 160` is zero
+except `x30 = @FiberTrampoline`, so `SavedFP` is 0.  The walk therefore shows
+one frame, the trampoline.  A running fibre's chain ends at the trampoline,
+whose saved frame pointer is the zero it was started with.
+
+*Requirements this puts on the code* (checked against what was read; no change
+to `FiberSwapAsm`'s frame is needed):
+
+. Every routine that can be on a fibre's stack follows the frame-pointer
+  convention (x86-64: `pushq %rbp; movq %rsp, %rbp`, as the x86-64 backend emits;
+  arm64: an `x29` frame record).  *Verify first* for the arm64 backend; pdr's
+  walk already depends on it.
+. The switch routine leaves the frame-pointer register alone until it restores
+  the incoming value: `pushq %rbp` does not change `rbp` and the restore is the
+  last `popq %rbp` (arm64: `x29` changes only in `ldp x29, x30`).
+. The saved frame pointer chain of a parked fibre is not modified by anything
+  but the fibre itself.
+
+*Windows.*  The x86-64 layout above is the same on Windows.  On Windows the
+thread's stack bounds are recorded in the TEB and `FiberSwitch` installs the
+incoming fibre's (`_FiberSetStackBounds`); a debugger that stops a thread sees
+the bounds of the running fibre, and the table's `StackBase`/`StackSize` give
+those of a parked one.
+
+[#locator]
+== Exported symbols and the locator
+
+pdr does not look symbols up by name.  It finds the tables and the switch
+routine through one OPDF record (the *table locator*, specified in the OPDF
+specification), whose addresses the linker resolves.  The names below exist so
+that the compiler and the linker have something to relocate against and so that
+a person with `nm` or a plain debugger can find them.
+
+[cols="2,2,2,2,3",options="header"]
+|===
+|Role |ELF (Linux, FreeBSD) |Mach-O (macOS) |PE (Windows x86-64) |Notes
+
+|fibre table header
+|`g_fibre_table`
+|`_g_g_fibre_table`
+|`g_fibre_table`
+|Data symbol, global binding.  Defined in the runtime unit that owns the tables.
+
+|per-thread table header
+|`g_thread_table`
+|`_g_g_thread_table`
+|`g_thread_table`
+|Same.
+
+|context-switch routine
+|`_FiberSwap`
+|`__FiberSwap`
+|`_FiberSwap`
+|The leaf itself, not a wrapper: a breakpoint on it fires when a switch happens.  `0` in the locator when the program links no fibre runtime.
+
+|active context pointer
+|`g_active_ctx`
+|`_tv_g_active_ctx` (the thread-local descriptor the arm64 backend emits)
+|`g_active_ctx`
+|A native thread-local symbol; not part of the locator.
+
+|attach stub
+|`_CtxAttachRoot`
+|`__CtxAttachRoot`
+|`_CtxAttachRoot`
+|Called by the generated sequence; not part of the locator.
+|===
+
+On Mach-O the headers are `_g_g_fibre_table` and `_g_g_thread_table`: the arm64 backend, the only
+Mach-O backend, names every global `_g_` plus its (unit-prefixed) name and never adds the platform
+underscore on top.  The OPDF locator names the labels the object defines.  On PE the linker applies no
+decoration to these names; the PE OPDF check on Windows Server 2022 resolved them.  For every target
+the symbols must be emitted with global binding and must not be removed by dead-code elimination or
+hidden by the unit-cache path.  `GlobalLinkWeak` makes a bare runtime symbol weak so that duplicates
+collapse; a weak definition is acceptable here but exactly one must be present.
+
+The switch routine is `FiberSwapAsm` in `async.fibers.context`, whose emitted name is the
+unit-prefixed form.  The label `_FiberSwap` (`__FiberSwap` on Mach-O) is a second global label on the
+leaf's first instruction, so the address in the locator is the leaf itself, not a wrapper.
+
+*What the locator carries.*  Exactly four addresses and a locator version
+byte, in this order:
+
+. the address of `g_fibre_table` (the fibre table header);
+. the address of `g_thread_table` (the per-thread table header);
+. the address of the context-switch routine (`_FiberSwap`), or `0`;
+. the address of the first byte of the TLS template (`__tls_template_start`,
+  <<slotpointer>>), or `0` when the program has no `threadvar`.
+
+The compiler writes the locator, from the program object only, when the program links
+`runtime.fibretable`, the unit that defines the tables.  The switch-routine address is `0` unless
+`async.fibers.context` is linked too.  A program that does not link `runtime.fibretable` has no locator,
+whether or not it has a fibre-local `threadvar`: its tables do not exist, so a debugger cannot find an
+active context, and pdr shows no fibre information and reports a fibre-local variable as unavailable.
+A program that declares `threadvar`s and uses no fibres therefore has kind-6 records and no tables and
+no locator.
+
+The tables are defined in `runtime.fibretable`, and only programs that use fibres link that unit:
+`async.fibers` and `async.fibers.context` use it.  `runtime.context` does not depend on it.  It offers
+call-outs instead, set with `CtxSetRootHooks`, that run when a root context is attached and when it is
+torn down.  The initialization section of `runtime.fibretable` installs them, so a root that a thread
+attaches lazily (a foreign thread, or a `TThread` thread) is published only in a program that links
+that unit.  The switch routine is defined in `async.fibers.context` and is present only when that unit
+is linked.
+
+[#native-list]
+== What stays in native TLS, and how the list changes
+
+Native (per OS thread, switched or not by the fibre switch as noted):
+
+* the exception chain and the current exception (`g_exc_top`,
+  `g_current_exception`), saved and reinstated per fibre by the switch through
+  the `_ExcGetTop` family and the `ExcTop`/`ExcCurrent` snapshot;
+* the allocator's per-thread state (`runtime.mem`);
+* the unwinder's walk state (`runtime.exc`);
+* the thread-exit handler lists (`runtime.thread.*`);
+* the fibre stack pool (`async.fibers.context`);
+* the scheduler's current worker and single-runner flag (`async.fibers`);
+* the active context pointer (`g_active_ctx`).
+
+*Rule for adding to the list.*  A declaration is native only if at least one of
+these is true, and the reason is written next to it in the source and in the
+table in <<existing-threadvars>> in the same commit:
+
+. it is read or written by code that runs when no valid active context exists
+  or that must not create one (the allocator, the exception machinery, the
+  attach routine, the thread-exit hooks, the switch routine and its
+  completion step);
+. it describes the OS thread rather than the logical fibre (a per-thread cache,
+  the thread's worker, the thread's exit list);
+. it must keep one value across a fibre's migration *and* be read by the
+  switch itself.
+
+Everything else, including every application declaration, is fibre-local.  A
+declaration marked native by mistake is a correctness bug for a program that
+migrates fibres (two fibres on one thread share it); a declaration left
+fibre-local by mistake is a cost, and a bug if the runtime reads it in one of
+the contexts listed above.  When in doubt, leave it fibre-local and add a test
+that runs two fibres on one thread.
+
+== Versioning and compatibility
+
+* The context header, each table header and each entry carry a version.  The
+  runtime owner changes a layout and bumps the version of the structure; pdr
+  checks the versions and treats a higher one it does not know as "no fibre
+  information".
+* The OPDF format version does not change for any of this (specified in the
+  OPDF specification).  An older pdr reads neither the new OPDF records nor the
+  tables, so it silently omits fibre-local variables and fibre information.
+* Adding a field to an entry is done by increasing `EntrySize` (readers use the
+  published size), keeping every existing offset, and bumping `Version` only if
+  an existing field's meaning changes.
+
+== Reading checklist for implementers
+
+Each part of this document that depends on source not read when it was written
+is marked *verify first*.  In one place:
+
+* the repository-wide `threadvar` scan and the classification of
+  `CurrentThreadObj` (<<existing-threadvars>>);
+* the bare-name emission of `g_active_ctx` and of the exported symbols, the PE
+  decoration, global binding, and a name for the switch leaf (<<active-ctx>>,
+  <<locator>>);
+* the allocation alignment of `GetMem` and the TLS-template routine for the
+  dynamic ELF, PE and Mach-O builds (<<context-layout>>);
+* the Mach-O descriptor access, the linker-defined template-start symbol on each
+  linker, whether PE applies a base relocation in `.opdf`, and the TLS template
+  routine's source on each format (<<slotpointer>>);
+* how library mode treats TLS and the native-or-reject rule for modules other
+  than the main executable (<<slotpointer>>);
+* the foreign-thread exit hook on each platform and `FlsAlloc` for a static
+  executable (<<root-teardown>>);
+* the arm64 equivalent of the managed-threadvar nodes, and the fibre root
+  frame for finaliser placement (<<finalisers>>);
+* the OS thread id each pdr adapter reports (<<thread-table>>);
+* store order in the backends (<<writer-order>>);
+* the arm64 backend's frame-record convention (<<frame-shape>>).

@@ -101,7 +101,7 @@ type
     { Codegen                                                              }
     { ------------------------------------------------------------------ }
     procedure TestCodegen_Unit_NoMainFunction;
-    procedure TestCodegen_Unit_ExportsInterfaceRoutinesOnly;
+    procedure TestCodegen_Unit_ImplRoutinesExported;
     { GH #269: an implementation spelt in a different case from its interface
       declaration is still the interface routine, so it is still exported }
     procedure TestCodegen_Unit_ImplCaseDiffers_StillExported;
@@ -537,14 +537,17 @@ begin
   AssertTrue('arm64: no main', Pos(#10 + '_main:', GenUnitAsm(SrcUnitFuncs, TargetArm64)) < 0);
 end;
 
-procedure TUnitTests.TestCodegen_Unit_ExportsInterfaceRoutinesOnly;
+procedure TUnitTests.TestCodegen_Unit_ImplRoutinesExported;
 var
   X86, A64: string;
 begin
   { Interface routines are defined under their unit-prefixed name and
-    exported for the objects that use the unit; an implementation-only
-    routine is defined but, on x86-64, stays private to the unit's object.  The symbol
-    binding is invisible within one program -- it decides what links. }
+    exported for the objects that use the unit.  An implementation-only
+    routine is likewise exported from its unit's object: a generic body
+    instantiated in another unit references it by its unit-prefixed link
+    name (F1), so a local definition would leave an undefined reference at
+    link time.  The symbol binding is invisible within one program -- it
+    decides what links. }
   X86 := GenUnitAsm(SrcUnitFuncs, TargetX86_64);
   A64 := GenUnitAsm(SrcUnitFuncs, TargetArm64);
   AssertTrue('x86-64: MathUtils_Add defined', Pos(#10 + 'MathUtils_Add:', X86) >= 0);
@@ -555,8 +558,8 @@ begin
   A64 := GenUnitAsm(SrcUnitImplOnly, TargetArm64);
   AssertTrue('x86-64: Internals_Pub exported', Pos('.globl Internals_Pub', X86) >= 0);
   AssertTrue('x86-64: Internals_Helper defined', Pos(#10 + 'Internals_Helper:', X86) >= 0);
-  AssertTrue('x86-64: Internals_Helper not exported',
-    Pos('.globl Internals_Helper', X86) < 0);
+  AssertTrue('x86-64: Internals_Helper exported',
+    Pos('.globl Internals_Helper', X86) >= 0);
   AssertTrue('arm64: Internals_Pub exported', Pos('.globl _Internals_Pub', A64) >= 0);
   { arm64 exports every routine; the unit-prefixed name cannot collide, so
     only its definition is pinned there }

@@ -18,6 +18,9 @@
 
 unit Reactor.Tests;
 
+{$IFDEF DARWIN}{$DEFINE TEST_KQUEUE}{$ENDIF}
+{$IFDEF FREEBSD}{$DEFINE TEST_KQUEUE}{$ENDIF}
+
 interface
 
 uses
@@ -43,7 +46,7 @@ uses
   {$ENDIF}
   {$ENDIF}
   {$ENDIF}
-  async.fibers;
+  async.fibers, runtime.atomic, runtime.thread;
 
 type
   {$IFDEF WINDOWS}
@@ -68,6 +71,13 @@ type
     procedure TestRemove_DropsInterest;
     procedure TestWake_InterruptsBlockedWait;
     procedure TestWake_DrainNoSpuriousDelivery;
+    procedure TestPrivateFactoryIndependenceAndReuse;
+    procedure TestPrivatePendingWakeAndDeadline;
+    procedure TestPrivateConcurrentWake;
+    procedure TestPrivateDescriptorCleanup;
+    {$IFDEF TEST_KQUEUE}
+    procedure TestFailedAddDisarmsPartialKqueueRegistration;
+    {$ENDIF}
   end;
 
   { Increment 2: scheduler <-> reactor integration.  A fiber registers read
@@ -78,6 +88,14 @@ type
   TReactorSchedulerTests = class(TTestCase)
   published
     procedure TestFiberParksOnFdThenResumes;
+    procedure TestSchedulerWithPrivateReactors;
+  end;
+
+  { First use of the global reactor from many OS threads at once creates exactly
+    one reactor, and every caller gets that one. }
+  TReactorInitRaceTests = class(TTestCase)
+  published
+    procedure TestConcurrentFirstUseCreatesOneReactor;
   end;
 
 implementation
@@ -93,6 +111,13 @@ function c_write_fd(AFd: Int32; ABuf: Pointer; ACount: Int64): Int64;
   external name 'write';
 function c_read_fd(AFd: Int32; ABuf: Pointer; ACount: Int64): Int64;
   external name 'read';
+{$IFDEF WINDOWS}
+function CurrentProcessHandle: Pointer; external 'kernel32' name 'GetCurrentProcess';
+function ProcessHandleCount(ProcessHandle: Pointer; var Count: UInt32): Int32;
+  external 'kernel32' name 'GetProcessHandleCount';
+{$ELSE}
+function c_fcntl_fd(AFd, ACmd: Int32): Int32; cdecl; varargs; external name 'fcntl';
+{$ENDIF}
 
 { Make a connected AF_UNIX stream socketpair; returns True on success. }
 function MakePair(out AFd0, AFd1: Int): Boolean;
@@ -259,6 +284,203 @@ begin
   c_close_fd(B);
 end;
 
+{ A private owner imports the target adapter and calls its existing factory.
+  The global reactor remains the scheduler's instance. }
+procedure TReactorTests.TestPrivateFactoryIndependenceAndReuse;
+var
+  R1, R2, Global: TReactor;
+  A, B, C, D, N: Int;
+  Ready: TReadyList;
+  Byte1: Byte;
+begin
+  A := -1; B := -1; C := -1; D := -1; R1 := nil; R2 := nil;
+  try
+    AssertTrue('first socketpair', MakePair(A, B));
+    AssertTrue('second socketpair', MakePair(C, D));
+    R1 := CreateOsReactor();
+    R2 := CreateOsReactor();
+    Global := GetReactor();
+    AssertTrue('three independent reactors', (R1 <> R2) and (R1 <> Global) and (R2 <> Global));
+    R1.Add(A, [], Pointer(UInt(11)));
+    R2.Add(C, [ioRead], Pointer(UInt(22)));
+    Byte1 := 1;
+    AssertEquals('first write', Int64(1), c_write_fd(B, @Byte1, 1));
+    AssertEquals('second write', Int64(1), c_write_fd(D, @Byte1, 1));
+    AssertEquals('empty interest delivers nothing', 0, R1.Wait(20, Ready));
+    N := R2.Wait(200, Ready);
+    AssertEquals('second registration ready', 1, N);
+    AssertTrue('second token', Ready[0].Token = Pointer(UInt(22)));
+    R1.Modify(A, [ioRead], Pointer(UInt(11)));
+    N := R1.Wait(200, Ready);
+    AssertEquals('rearmed first registration ready', 1, N);
+    AssertTrue('first token', Ready[0].Token = Pointer(UInt(11)));
+    R1.Remove(A);
+    R1.Add(A, [ioRead], Pointer(UInt(33)));
+    N := R1.Wait(200, Ready);
+    AssertEquals('reused registration ready', 1, N);
+    AssertTrue('new token on reuse', Ready[0].Token = Pointer(UInt(33)));
+    R1.Remove(A);
+    R2.Remove(C);
+    AssertTrue('scheduler reactor retained', GetReactor() = Global);
+  finally
+    if R1 <> nil then R1.Free();
+    if R2 <> nil then R2.Free();
+    if A >= 0 then c_close_fd(A); if B >= 0 then c_close_fd(B);
+    if C >= 0 then c_close_fd(C); if D >= 0 then c_close_fd(D);
+  end;
+end;
+
+procedure TReactorTests.TestPrivatePendingWakeAndDeadline;
+var
+  R: TReactor;
+  Ready: TReadyList;
+  Start, Elapsed: Int64;
+begin
+  R := CreateOsReactor();
+  try
+  R.Wake();
+  Start := MonotonicNowNs();
+  AssertEquals('pending wake returns no tokens', 0, R.Wait(2000, Ready));
+  Elapsed := MonotonicNowNs() - Start;
+  AssertTrue('pending wake returned promptly', Elapsed < Int64(1000000000));
+  Start := MonotonicNowNs();
+  AssertEquals('deadline without events', 0, R.Wait(30, Ready));
+  Elapsed := MonotonicNowNs() - Start;
+  AssertTrue('deadline did not return immediately', Elapsed >= Int64(10000000));
+  finally
+    R.Free();
+  end;
+end;
+
+var
+  GPrivateWakeReactor: TReactor;
+  GPrivateWakeStart: Int32;
+
+procedure PrivateWakeThread(Arg: Pointer);
+var I: Int;
+begin
+  while _AtomicAddInt32(@GPrivateWakeStart, 0) = 0 do ;
+  for I := 1 to 100 do GPrivateWakeReactor.Wake();
+end;
+
+procedure TReactorTests.TestPrivateConcurrentWake;
+var
+  R: TReactor;
+  Ready: TReadyList;
+  Threads: array[0..3] of Int64;
+  I, Started: Int;
+  Start, Elapsed: Int64;
+begin
+  R := CreateOsReactor();
+  Started := 0;
+  try
+    GPrivateWakeReactor := R;
+    GPrivateWakeStart := 0;
+    for I := 0 to 3 do
+    begin
+      AssertEquals('create wake thread', 0, pthread_create(@Threads[I], nil, Pointer(@PrivateWakeThread), nil));
+      Started := Started + 1;
+    end;
+    _AtomicAddInt32(@GPrivateWakeStart, 1);
+    Start := MonotonicNowNs();
+    AssertEquals('concurrent wake yields no tokens', 0, R.Wait(2000, Ready));
+    Elapsed := MonotonicNowNs() - Start;
+    AssertTrue('concurrent wake returned promptly', Elapsed < Int64(1000000000));
+  finally
+    if _AtomicAddInt32(@GPrivateWakeStart, 0) = 0 then
+      _AtomicAddInt32(@GPrivateWakeStart, 1);
+    for I := 0 to Started - 1 do pthread_join(Threads[I], nil);
+    GPrivateWakeReactor := nil;
+    R.Free();
+  end;
+end;
+
+function CountOpenDescriptors: Int;
+{$IFDEF WINDOWS}
+var Count: UInt32;
+begin
+  if ProcessHandleCount(CurrentProcessHandle(), Count) = 0 then
+    raise Exception.Create('GetProcessHandleCount failed');
+  Result := Count;
+end;
+{$ELSE}
+var I: Int;
+begin
+  Result := 0;
+  for I := 0 to 1023 do
+    if c_fcntl_fd(Int32(I), 1) >= 0 then Result := Result + 1; { F_GETFD }
+end;
+{$ENDIF}
+
+procedure TReactorTests.TestPrivateDescriptorCleanup;
+var
+  R: TReactor;
+  I: Int;
+  Before: Int;
+begin
+  R := CreateOsReactor();
+  R.Free();
+  Before := CountOpenDescriptors();
+  for I := 1 to 100 do
+  begin
+    R := CreateOsReactor();
+    R.Wake();
+    R.Free();
+  end;
+  AssertEquals('private reactors close their descriptors', Before, CountOpenDescriptors());
+end;
+
+{$IFDEF TEST_KQUEUE}
+function TestKqueue: Int32; external name 'kqueue';
+function TestKevent(Kq: Int32; Changes: Pointer; NChanges: Int32;
+  Events: Pointer; NEvents: Int32; Timeout: Pointer): Int32; external name 'kevent';
+
+procedure TReactorTests.TestFailedAddDisarmsPartialKqueueRegistration;
+type
+  TChange = record
+    Ident: UInt64;
+    Filter: Int16;
+    Flags: UInt16;
+    FilterFlags: UInt32;
+    Data: Int64;
+    UserData: Pointer;
+    { FreeBSD extends the Darwin layout by four words. Only one event is
+      submitted, so both kernels receive their complete native prefix. }
+    Ext: array[0..3] of UInt64;
+  end;
+var R: TReactor; Inner, A, B: Int; Rejected: Boolean;
+    Ready: TReadyList; Change: TChange; Value: Byte;
+begin
+  Inner := TestKqueue();
+  AssertTrue('inner kqueue created', Inner >= 0);
+  R := CreateOsReactor();
+  try
+    AssertTrue('socket pair', MakePair(A, B));
+    try
+      { A kqueue supports its read filter but rejects its write filter. }
+      Rejected := False;
+      try R.Add(Inner, [ioRead, ioWrite], Pointer(UInt(17)))
+      except on E: Exception do Rejected := True end;
+      AssertTrue('second filter rejected', Rejected);
+      AssertEquals('failed fd is uncounted', 0, R.FdCount());
+      FillByte(Change, SizeOf(Change), 0);
+      Change.Ident := UInt64(A);
+      Change.Filter := -1; { EVFILT_READ }
+      Change.Flags := 1;   { EV_ADD }
+      AssertEquals('watch socket in nested queue', 0,
+        TestKevent(Inner, @Change, 1, nil, 0, nil));
+      Value := 1;
+      AssertEquals('wake nested queue', Int64(1), c_write_fd(B, @Value, 1));
+      AssertEquals('no stale token from failed Add', 0, R.Wait(25, Ready));
+    finally
+      c_close_fd(A); c_close_fd(B);
+    end;
+  finally
+    R.Free(); c_close_fd(Inner);
+  end;
+end;
+{$ENDIF}
+
 { --- Increment 2: scheduler <-> reactor integration -------------------------- }
 
 var
@@ -316,7 +538,129 @@ begin
   c_close_fd(GRxB);
 end;
 
+procedure TReactorSchedulerTests.TestSchedulerWithPrivateReactors;
+var
+  R1, R2: TReactor;
+  A, B, C, D: Int;
+  Byte1: Byte;
+  Ready: TReadyList;
+  TR, TW: TFiberTask;
+begin
+  A := -1; B := -1; C := -1; D := -1; GRxA := -1; GRxB := -1;
+  R1 := nil; R2 := nil;
+  try
+    AssertTrue('scheduler socketpair', MakePair(GRxA, GRxB));
+    AssertTrue('first private socketpair', MakePair(A, B));
+    AssertTrue('second private socketpair', MakePair(C, D));
+    R1 := CreateOsReactor();
+    R2 := CreateOsReactor();
+    R1.Add(A, [ioRead], Pointer(UInt(41)));
+    R2.Add(C, [ioRead], Pointer(UInt(42)));
+    Byte1 := 1;
+    c_write_fd(B, @Byte1, 1);
+    c_write_fd(D, @Byte1, 1);
+    GIntLog := '';
+    TR := SpawnFiber(@ReaderFiber, nil);
+    TW := SpawnFiber(@WriterFiber, nil);
+    RunScheduler();
+    AssertTrue('scheduler reader completed', TR.State = fsDone);
+    AssertTrue('scheduler writer completed', TW.State = fsDone);
+    AssertEquals('first private reactor ready', 1, R1.Wait(200, Ready));
+    AssertTrue('first private token', Ready[0].Token = Pointer(UInt(41)));
+    AssertEquals('second private reactor ready', 1, R2.Wait(200, Ready));
+    AssertTrue('second private token', Ready[0].Token = Pointer(UInt(42)));
+    R1.Remove(A); R2.Remove(C);
+  finally
+    ResetScheduler();
+    if R1 <> nil then R1.Free(); if R2 <> nil then R2.Free();
+    if A >= 0 then c_close_fd(A); if B >= 0 then c_close_fd(B);
+    if C >= 0 then c_close_fd(C); if D >= 0 then c_close_fd(D);
+    if GRxA >= 0 then c_close_fd(GRxA); if GRxB >= 0 then c_close_fd(GRxB);
+  end;
+end;
+
+{ --- first-use race ---------------------------------------------------------- }
+
+const
+  RACE_THREADS = 8;
+  RACE_ROUNDS = 40;
+
+var
+  GRaceOrigFactory: TReactorFactory;
+  GRaceCreated: Int32;          { atomic: factory calls }
+  GRaceArrived: Int32;          { atomic: threads at the start gate }
+  GRaceGo: Int32;               { atomic: gate open }
+  GRaceSeen: array[0..RACE_THREADS - 1] of Pointer;
+
+{ Wraps the real factory and widens the window between "nobody has a reactor"
+  and "the reactor is published". }
+function RaceCountingFactory: TReactor;
+begin
+  _AtomicAddInt32(@GRaceCreated, 1);
+  { A short busy window; no OS call needed. }
+  Result := GRaceOrigFactory();
+end;
+
+procedure RaceThread(Arg: Pointer);
+var
+  I, Spin: Int;
+begin
+  I := Int(Arg);
+  _AtomicAddInt32(@GRaceArrived, 1);
+  Spin := 0;
+  while (_AtomicAddInt32(@GRaceGo, 0) = 0) and (Spin < 200000000) do
+    Spin := Spin + 1;
+  GRaceSeen[I] := Pointer(GetReactor());
+end;
+
+procedure TReactorInitRaceTests.TestConcurrentFirstUseCreatesOneReactor;
+var
+  Round, I: Int;
+  Th: array[0..RACE_THREADS - 1] of Int64;
+  Distinct: Boolean;
+  Resettable: Boolean;
+begin
+  GRaceOrigFactory := GReactorFactory;
+  AssertTrue('a reactor adapter is registered', GRaceOrigFactory <> nil);
+  Resettable := True;
+  for Round := 1 to RACE_ROUNDS do
+  begin
+    if not ReactorResetForTest() then
+    begin
+      Resettable := False;
+      Break;
+    end;
+    GRaceCreated := 0;
+    GRaceArrived := 0;
+    GRaceGo := 0;
+    GReactorFactory := @RaceCountingFactory;
+    for I := 0 to RACE_THREADS - 1 do
+    begin
+      GRaceSeen[I] := nil;
+      Th[I] := 0;
+      pthread_create(@Th[I], nil, Pointer(@RaceThread), Pointer(I));
+    end;
+    while _AtomicAddInt32(@GRaceArrived, 0) < RACE_THREADS do
+      ;
+    _AtomicAddInt32(@GRaceGo, 1);
+    for I := 0 to RACE_THREADS - 1 do
+      pthread_join(Th[I], nil);
+    GReactorFactory := GRaceOrigFactory;
+    AssertEquals('exactly one reactor created in round ' + IntToStr(Round),
+      1, _AtomicAddInt32(@GRaceCreated, 0));
+    Distinct := False;
+    for I := 0 to RACE_THREADS - 1 do
+      if (GRaceSeen[I] = nil) or (GRaceSeen[I] <> GRaceSeen[0]) then
+        Distinct := True;
+    AssertFalse('every thread got the same reactor in round ' + IntToStr(Round),
+      Distinct);
+  end;
+  GReactorFactory := GRaceOrigFactory;
+  AssertTrue('the reactor was resettable (no stray fds registered)', Resettable);
+end;
+
 initialization
+  RegisterTest(TReactorInitRaceTests);
   RegisterTest(TReactorTests);
   RegisterTest(TReactorSchedulerTests);
 

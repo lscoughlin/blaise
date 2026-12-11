@@ -3015,10 +3015,14 @@ begin
   Iface := TUnitInterface.Create('U');
   try
     Buf := WriteUnitInterface(Iface);
-    { Blaise Pos is 0-based; match-at-start returns 0.  Version is 41 since
-      an enum entry carries its members' display names (ADR-0143).  It was
-      40 since a VAR entry carries IsTypedConst, so a record constant stays
-      read-only in an importing unit.  It was 35 since
+    { Blaise Pos is 0-based; match-at-start returns 0.  Version is 43 since
+      an enum entry carries its members' display names (ADR-0143).  It was 42
+      since the cached interface carries IMPLROUT/IMPLVAR/IMPLCONST sections,
+      so a generic instantiated while the defining unit loads from cache
+      resolves implementation-section routines, vars and consts; 41 since
+      a VAR entry carries IsNativeTLS; 40 since
+      a VAR entry carries IsTypedConst, so a record constant stays read-only
+      in an importing unit.  It was 35 since
       GENROUT carries the generic methods of non-generic types; 34 since
       a field carries its [Unretained] flag; 33 since
       the META block carries the prebuilt-dependency hashes; 32 since
@@ -3052,7 +3056,7 @@ begin
       integer subranges, v7's LinkLibs, v6's `overload` directive, v5's member
       Visibility, v4's TRoutineSig.IsStatic, and v3's static-member facts). }
     AssertTrue('starts with magic',
-      Pos('BLAISE-IFACE 41', Buf) = 0);
+      Pos('BLAISE-IFACE 43', Buf) = 0);
   finally
     Iface.Free();
   end;

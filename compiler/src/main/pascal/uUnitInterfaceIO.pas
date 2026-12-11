@@ -13,16 +13,16 @@
   needs a stable, parser-free way to materialise a TUnitInterface
   from a byte sequence.  This unit owns that mapping.
 
-  Format (v1):
+  Format (v43 — see IFACE_VERSION below for the per-version changelog):
     Magic + version on a single line, then length-prefixed string
     records.  Lengths are decimal ASCII followed by ':' and the
     raw bytes (no escaping needed since lengths drive consumption).
 
-    BLAISE-IFACE 1\n
+    BLAISE-IFACE 43\n
     <unit-name lpstr>
-    CONST <count>\n
-      <name lpstr><typeref lpstr><int64><strval lpstr><flags byte>
-    END\n
+    META / TYPE / CONST / VAR / ROUT /
+    IMPLROUT / IMPLVAR / IMPLCONST /
+    GENROUT / INLINE, each closed by END\n
 
   Where:
     <lpstr>     = "<decimal-len>:" followed by <len> raw bytes
@@ -33,11 +33,13 @@
   TypeRef is rendered as "UnitName.TypeName" — '$builtin.Integer',
   '<thisunit>.TFoo', or '.<empty>' for untyped consts.
 
-  Scope of this commit: unit name + const records only.  Vars,
-  types, routines, and class/generic bodies land in follow-up
-  commits.  The plumbing — magic header, length-prefixed strings,
-  cursor-based reader — is the load-bearing part; extending it to
-  more record types is mechanical.
+  IMPLROUT / IMPLVAR / IMPLCONST carry the implementation-section
+  free routines, vars and consts a generic body instantiated in
+  another unit may name (same per-entry payloads as ROUT / VAR /
+  CONST under their own tags; impl-only generic free routines travel
+  as GENROUT templates instead).  Membership in those lists IS the
+  impl marker — the interface Define paths never see them.  Full
+  contract: docs/bif-format.adoc.
 
   Why text and not binary: easier to diff and inspect during
   development, no endianness concerns, no bit-twiddling.  Once the
@@ -54,8 +56,18 @@ uses
 
 const
   IFACE_MAGIC   = 'BLAISE-IFACE';
-  IFACE_VERSION = 41; { v41: an 'enum' TYPE entry carries its members'
+  IFACE_VERSION = 43; { v43: an 'enum' TYPE entry carries its members'
                           display names after the members (ADR-0143).
+                          (Numbered v41 upstream; renumbered on merging with
+                          the local v41/v42 changes below.)
+                        v42: new IMPLROUT / IMPLVAR / IMPLCONST sections carry
+                          a unit's implementation-section free routines, vars
+                          and consts, so a generic body instantiated from a
+                          cached interface resolves them exactly as from
+                          source (F1/F1b/F1c warm-cache parity).
+                        v41: a VAR entry carries IsNativeTLS after
+                          IsTypedConst, so a [NativeTLS] threadvar keeps the
+                          flag through a cached interface.
                         v40: a VAR entry carries IsTypedConst after IsThreadVar,
                           so an importer keeps a record constant read-only.
                         v39: a generic class or record template carries its
@@ -476,7 +488,8 @@ begin
         EncodeLpstr(V.Name) +
         EncodeQualRefParts(V.TypeRef.UnitName, V.TypeRef.TypeName) +
         EncodeBool(V.IsThreadVar) +
-        EncodeBool(V.IsTypedConst));
+        EncodeBool(V.IsTypedConst) +
+        EncodeBool(V.IsNativeTLS));
     end;
     SB.AppendLine('END');
     Result := SB.ToString();
@@ -1226,6 +1239,105 @@ begin
   end;
 end;
 
+{ Implementation-section entries: same per-entry payloads as the
+  ROUT / VAR / CONST blocks, under their own tags.  Separate sections
+  (rather than an IsImplOnly flag on the existing entries) keep the
+  import separation total: the interface Define paths walk only the
+  ROUT / VAR / CONST lists and can never pick up an impl entry. }
+function WriteImplRoutines(AIface: TUnitInterface): string;
+var
+  I, J:   Int;
+  R:      TRoutineSig;
+  P:      TMethodParam;
+  SB:     TStringBuilder;
+  Line:   string;
+begin
+  SB := TStringBuilder.Create();
+  try
+    SB.AppendLine('IMPLROUT ' + IntToStr(AIface.ImplRoutines.Count));
+    for I := 0 to AIface.ImplRoutines.Count - 1 do
+    begin
+      R := TRoutineSig(AIface.ImplRoutines.Items[I]);
+      Line :=
+        EncodeLpstr(R.Name) +
+        EncodeLpstr(IntToStr(Ord(R.IsFunction))) +
+        EncodeQualRefParts(R.ReturnType.UnitName, R.ReturnType.TypeName) +
+        EncodeLpstr(IntToStr(R.Params.Count));
+      for J := 0 to R.Params.Count - 1 do
+      begin
+        P    := TMethodParam(R.Params.Items[J]);
+        Line := Line +
+                EncodeLpstr(P.ParamName) +
+                EncodeLpstr(P.TypeName) +
+                EncodeParamFlags(P) +
+                EncodeExpr(P.DefaultValue);
+      end;
+      Line := Line + EncodeLpstr(R.CallingConv);
+      Line := Line + EncodeLpstr(R.ResolvedEmitName);
+      Line := Line + EncodeBool(R.IsExternal) + EncodeLpstr(R.ExternalName);
+      Line := Line + EncodeBool(R.IsVarArgs);
+      SB.AppendLine(Line);
+    end;
+    SB.AppendLine('END');
+    Result := SB.ToString();
+  finally
+    SB.Free();
+  end;
+end;
+
+function WriteImplVars(AIface: TUnitInterface): string;
+var
+  I:  Int;
+  V:  TVarEntry;
+  SB: TStringBuilder;
+begin
+  SB := TStringBuilder.Create();
+  try
+    SB.AppendLine('IMPLVAR ' + IntToStr(AIface.ImplVars.Count));
+    for I := 0 to AIface.ImplVars.Count - 1 do
+    begin
+      V := TVarEntry(AIface.ImplVars.Items[I]);
+      SB.AppendLine(
+        EncodeLpstr(V.Name) +
+        EncodeQualRefParts(V.TypeRef.UnitName, V.TypeRef.TypeName) +
+        EncodeBool(V.IsThreadVar) +
+        EncodeBool(V.IsTypedConst) +
+        EncodeBool(V.IsNativeTLS));
+    end;
+    SB.AppendLine('END');
+    Result := SB.ToString();
+  finally
+    SB.Free();
+  end;
+end;
+
+function WriteImplConsts(AIface: TUnitInterface): string;
+var
+  I:  Int;
+  C:  TConstEntry;
+  SB: TStringBuilder;
+begin
+  SB := TStringBuilder.Create();
+  try
+    SB.AppendLine('IMPLCONST ' + IntToStr(AIface.ImplConsts.Count));
+    for I := 0 to AIface.ImplConsts.Count - 1 do
+    begin
+      C := TConstEntry(AIface.ImplConsts.Items[I]);
+      SB.AppendLine(
+        EncodeLpstr(C.Decl.Name) +
+        EncodeQualRefParts(C.TypeRef.UnitName, C.TypeRef.TypeName) +
+        EncodeInt64(C.Decl.IntVal) +
+        EncodeLpstr(C.Decl.StrVal) +
+        EncodeFlags(C.Decl.IsString, C.Decl.IsFloat) +
+        EncodeArrayConstTail(C.Decl));
+    end;
+    SB.AppendLine('END');
+    Result := SB.ToString();
+  finally
+    SB.Free();
+  end;
+end;
+
 function WriteMeta(AIface: TUnitInterface): string;
 var
   SB: TStringBuilder;
@@ -1674,6 +1786,9 @@ begin
     WriteConsts         (AIface) +
     WriteVars           (AIface) +
     WriteRoutines       (AIface) +
+    WriteImplRoutines   (AIface) +
+    WriteImplVars       (AIface) +
+    WriteImplConsts     (AIface) +
     WriteGenericRoutines(AIface) +
     WriteInlineBodies   (AIface);
 end;
@@ -1923,6 +2038,7 @@ begin
     Entry.TypeRef    := MakeQualRef(RefUnit, RefType);
     Entry.IsThreadVar := DecodeBool(AText, APos);
     Entry.IsTypedConst := DecodeBool(AText, APos);
+    Entry.IsNativeTLS := DecodeBool(AText, APos);
     AIface.AddVar(Entry);
   end;
   if ReadTag(AText, APos) <> 'END' then
@@ -3308,6 +3424,126 @@ begin
     raise EIfaceFormatError.Create('ROUT block: missing END marker');
 end;
 
+procedure ReadImplRoutines(const AText: string; var APos: Int;
+                           AIface: TUnitInterface);
+var
+  Count:    Int;
+  I, J:     Int;
+  PCount:   Int;
+  R:        TRoutineSig;
+  RefStr:   string;
+  RefUnit:  string;
+  RefType:  string;
+  IsFnStr:  string;
+  Param:    TMethodParam;
+  FlagsStr: string;
+begin
+  Count := ReadDecimalAt(AText, APos);
+  for I := 1 to Count do
+  begin
+    R := TRoutineSig.Create();
+    R.Name        := ReadLpstrAt(AText, APos);
+    IsFnStr       := ReadLpstrAt(AText, APos);
+    R.IsFunction  := IsFnStr <> '0';
+    RefStr        := ReadLpstrAt(AText, APos);
+    DecodeQualRef(RefStr, RefUnit, RefType);
+    R.ReturnType  := MakeQualRef(RefUnit, RefType);
+    PCount := StrToInt(ReadLpstrAt(AText, APos));
+    for J := 1 to PCount do
+    begin
+      Param := TMethodParam.Create();
+      Param.ParamName := ReadLpstrAt(AText, APos);
+      Param.TypeName  := ReadLpstrAt(AText, APos);
+      FlagsStr := ReadLpstrAt(AText, APos);
+      DecodeParamFlags(StrToInt(FlagsStr), Param);
+      Param.DefaultValue := ReadExpr(AText, APos);
+      R.Params.Add(Param);
+    end;
+    R.CallingConv := ReadLpstrAt(AText, APos);
+    R.ResolvedEmitName := ReadLpstrAt(AText, APos);
+    R.IsExternal := DecodeBool(AText, APos);
+    R.ExternalName := ReadLpstrAt(AText, APos);
+    R.IsVarArgs := DecodeBool(AText, APos);
+    AIface.AddImplRoutine(R);
+  end;
+  if ReadTag(AText, APos) <> 'END' then
+    raise EIfaceFormatError.Create('IMPLROUT block: missing END marker');
+end;
+
+procedure ReadImplVars(const AText: string; var APos: Int;
+                       AIface: TUnitInterface);
+var
+  Count:   Int;
+  I:       Int;
+  Entry:   TVarEntry;
+  RefStr:  string;
+  RefUnit: string;
+  RefType: string;
+begin
+  Count := ReadDecimalAt(AText, APos);
+  for I := 1 to Count do
+  begin
+    Entry := TVarEntry.Create();
+    Entry.Name := ReadLpstrAt(AText, APos);
+    RefStr     := ReadLpstrAt(AText, APos);
+    DecodeQualRef(RefStr, RefUnit, RefType);
+    Entry.TypeRef     := MakeQualRef(RefUnit, RefType);
+    Entry.IsThreadVar := DecodeBool(AText, APos);
+    Entry.IsTypedConst := DecodeBool(AText, APos);
+    Entry.IsNativeTLS := DecodeBool(AText, APos);
+    AIface.AddImplVar(Entry);
+  end;
+  if ReadTag(AText, APos) <> 'END' then
+    raise EIfaceFormatError.Create('IMPLVAR block: missing END marker');
+end;
+
+procedure ReadImplConsts(const AText: string; var APos: Int;
+                         AIface: TUnitInterface);
+var
+  Count:    Int;
+  I:        Int;
+  Entry:    TConstEntry;
+  Name:     string;
+  RefStr:   string;
+  IntVal:   Int64;
+  StrVal:   string;
+  IsString: Boolean;
+  IsFloat:  Boolean;
+  RefUnit:  string;
+  RefType:  string;
+begin
+  Count := ReadDecimalAt(AText, APos);
+  for I := 1 to Count do
+  begin
+    Name     := ReadLpstrAt(AText, APos);
+    RefStr   := ReadLpstrAt(AText, APos);
+    IntVal   := ReadInt64At(AText, APos);
+    StrVal   := ReadLpstrAt(AText, APos);
+    ReadFlagsAt(AText, APos, IsString, IsFloat);
+    DecodeQualRef(RefStr, RefUnit, RefType);
+
+    Entry := TConstEntry.Create();
+    Entry.Decl := TConstDecl.Create();
+    Entry.Decl.Name     := Name;
+    Entry.Decl.IntVal   := IntVal;
+    Entry.Decl.StrVal   := StrVal;
+    Entry.Decl.IsString := IsString;
+    Entry.Decl.IsFloat  := IsFloat;
+    if DecodeBool(AText, APos) then
+    begin
+      Entry.Decl.IsArrayConst      := True;
+      Entry.Decl.ResolvedArrayType := ReadLpstrAt(AText, APos);
+      Entry.Decl.ResolvedEmitName  := ReadLpstrAt(AText, APos);
+      Entry.Decl.ArrayElements     := TStringList.Create();
+      ReadStringListBlock(AText, APos, Entry.Decl.ArrayElements);
+    end;
+    Entry.TypeRef := MakeQualRef(RefUnit, RefType);
+    AIface.AddImplConst(Entry);
+  end;
+  if ReadTag(AText, APos) <> 'END' then
+    raise EIfaceFormatError.Create('IMPLCONST block: missing END marker');
+end;
+
 function ReadUnitInterface(const AText: string): TUnitInterface;
 var
   Cur:    Int;
@@ -3328,6 +3564,9 @@ begin
       else if Tag = 'VAR'     then ReadVars           (AText, Cur, Result)
       else if Tag = 'TYPE'    then ReadTypes          (AText, Cur, Result)
       else if Tag = 'ROUT'    then ReadRoutines       (AText, Cur, Result)
+      else if Tag = 'IMPLROUT'  then ReadImplRoutines (AText, Cur, Result)
+      else if Tag = 'IMPLVAR'   then ReadImplVars     (AText, Cur, Result)
+      else if Tag = 'IMPLCONST' then ReadImplConsts   (AText, Cur, Result)
       else if Tag = 'META'    then ReadMeta           (AText, Cur, Result)
       else if Tag = 'GENROUT' then ReadGenericRoutines(AText, Cur, Result)
       else if Tag = 'INLINE'  then ReadInlineBodies   (AText, Cur, Result)

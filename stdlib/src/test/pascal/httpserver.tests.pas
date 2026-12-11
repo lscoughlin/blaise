@@ -10,13 +10,14 @@
   request/response round-trip (incl. a WebSocket upgrade + broadcast).
   Self-registers via the initialization section. }
 
+{ Every server binds an ephemeral loopback port (PickPort, from Test.Ports), never a fixed one, because several gates run on one host at once. }
 unit HttpServer.Tests;
 
 interface
 
 uses
   blaise.testing, Classes, SysUtils, Net.Http.Server, Net.Sockets, Net.WebSockets,
-  StrUtils;
+  StrUtils, Test.Ports;
 
 type
   THttpServerTests = class(TTestCase)
@@ -193,16 +194,23 @@ begin
 end;
 
 procedure THttpServerTests.TestRoundTrip;
-const
-  PORT = 28991;
 var
+  PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
   Srv: THttpServer;
   H: IRequestHandler;
   Cli: Int;
   Resp: string;
 begin
-  Srv := THttpServer.Create(PORT);
-  AssertTrue('start', Srv.Start());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    Srv := THttpServer.Create(PORT);
+    Started := Srv.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('start', Started);
   H := TEchoHandler.Create();
 
   Cli := TcpConnectLocal(PORT);
@@ -227,16 +235,23 @@ end;
   correctly.  It does NOT prove external reachability — the suite has no second
   host — and no assertion here should be read as claiming otherwise. }
 procedure THttpServerTests.TestStartAnyRoundTrip;
-const
-  PORT = 28993;
 var
+  PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
   Srv: THttpServer;
   H: IRequestHandler;
   Cli: Int;
   Resp: string;
 begin
-  Srv := THttpServer.Create(PORT);
-  AssertTrue('start any', Srv.StartAny());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    Srv := THttpServer.Create(PORT);
+    Started := Srv.StartAny();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('start any', Started);
   H := TEchoHandler.Create();
 
   Cli := TcpConnectLocal(PORT);
@@ -253,17 +268,24 @@ begin
 end;
 
 procedure THttpServerTests.TestWebSocketUpgradeAndBroadcast;
-const
-  PORT = 28992;
 var
+  PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
   Srv: THttpServer;
   H: IRequestHandler;
   Cli: Int;
   Resp: string;
   D: TWsFrame;
 begin
-  Srv := THttpServer.Create(PORT);
-  AssertTrue('start', Srv.Start());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    Srv := THttpServer.Create(PORT);
+    Started := Srv.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('start', Started);
   H := TEchoHandler.Create();
 
   Cli := TcpConnectLocal(PORT);
@@ -295,9 +317,11 @@ end;
   the connection closed with the body cut short (Luhmann's cytoscape.min.js). }
 procedure THttpServerTests.TestLargeBody_NonBlockingListener;
 const
-  PORT = 28994;
   SIZE = 1024 * 1024 + 4321;
 var
+  PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
   Srv: THttpServer;
   H: IRequestHandler;
   Body, Resp: string;
@@ -305,8 +329,14 @@ var
   T: TPollServeThread;
 begin
   Body := PatternBody(SIZE);
-  Srv := THttpServer.Create(PORT);
-  AssertTrue('start', Srv.Start());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    Srv := THttpServer.Create(PORT);
+    Started := Srv.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('start', Started);
   Srv.SetNonBlocking();
   H := TBodyHandler.Create(Body);
   T := TPollServeThread.Create(Srv, H);
@@ -334,17 +364,24 @@ end;
   client, or a large request still in flight).  An accepted connection that
   inherited O_NONBLOCK read nothing, so the server parsed an empty request. }
 procedure THttpServerTests.TestSlowClient_NonBlockingListener;
-const
-  PORT = 28995;
 var
+  PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
   Srv: THttpServer;
   H: IRequestHandler;
   Resp: string;
   Cli: Int;
   T: TPollServeThread;
 begin
-  Srv := THttpServer.Create(PORT);
-  AssertTrue('start', Srv.Start());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    Srv := THttpServer.Create(PORT);
+    Started := Srv.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('start', Started);
   Srv.SetNonBlocking();
   H := TEchoHandler.Create();
   T := TPollServeThread.Create(Srv, H);
@@ -365,16 +402,23 @@ begin
 end;
 
 procedure THttpServerTests.TestAddHeader_SentWithResponse;
-const
-  PORT = 28995;
 var
+  PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
   Srv: THttpServer;
   H: IRequestHandler;
   Cli: Int;
   Resp: string;
 begin
-  Srv := THttpServer.Create(PORT);
-  AssertTrue('start', Srv.Start());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    Srv := THttpServer.Create(PORT);
+    Started := Srv.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('start', Started);
   H := THeaderHandler.Create();
 
   Cli := TcpConnectLocal(PORT);

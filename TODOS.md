@@ -25,3 +25,27 @@ Deferred work captured during reviews. Each item states what, why, and where to 
 - **Depends on:** anonymous-methods primitive (closures) + E1 type vocabulary; an
   iterator/enumerator protocol (`for..in` over a user enumerator) which may itself
   need a small language/RTL design of its own.
+
+## LSP: willRenameFiles refused after didRenameFiles (move-back rejected)
+
+- **What:** After a unit move (`willRenameFiles` forward with edits, `didRenameFiles`
+  notification), a second `willRenameFiles` for the moved file — back to the old
+  unit name or on to a third name — answers null instead of edits. Forward move
+  works (heading + `uses` rewrite + dependent refresh); the refusal only affects
+  moves of an already-moved file.
+- **Why:** Post-`didRename` the moved file has current syntax and semantics
+  (outline shows the new unit; hover/references resolve), yet the move target
+  check fails — most likely a stale unit-name registration (`meConflict`) or
+  stale semantic link (`meSameName`) surviving the didRename close/open refresh
+  in `Lsp.Ide.Moves` / the analysis host. G5 (2026-12-11) evidenced it and closed
+  on the forward flow; this remainder needs the verdict pinned down.
+- **Reproducer:** two-unit fixture (`unit Greeter;` + caller), capable client caps
+  (`workspace.fileOperations.willRename`, `resourceOperations rename`):
+  `willRenameFiles Greeter.pas -> Saluter.pas` (edits OK), apply as `didChange`,
+  `didRenameFiles`, then `willRenameFiles Saluter.pas -> Greeter.pas` (null) and
+  `willRenameFiles Saluter.pas -> Helper.pas` (null).
+- **Where to start:** `TryResolveMoveTarget` / `HasMoveConflict` /
+  `ApplyDidRenameFiles` in `blaise-lsp/src/main/pascal/Lsp.Ide.Moves.pas`;
+  check whether the didRename close drops the old unit-name registration and
+  whether the carried file's semantic decl is current when the second move runs.
+  Server rev at filing: `lsp/integration` past `d056148`.

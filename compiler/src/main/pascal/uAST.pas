@@ -19,6 +19,12 @@ type
   public
     Line: Int;
     Col:  Int;
+    StartOffset: Int;
+    EndOffset: Int;
+    NameStart: Int;
+    NameEnd: Int;
+    IsRecovered: Boolean;
+    constructor Create;
   end;
 
   { ------------------------------------------------------------------ }
@@ -309,6 +315,21 @@ type
   { ------------------------------------------------------------------ }
 
   TASTStmt = class(TASTNode);
+
+  TErrorExpr = class(TASTExpr)
+  public
+    ErrorMessage: string;
+    ReceiverExpr: TASTExpr; { owned }
+    IsIncompleteMember: Boolean;
+    destructor Destroy; override;
+  end;
+
+  TErrorStmt = class(TASTStmt)
+  public
+    ErrorMessage: string;
+    PartialExpr: TASTExpr; { owned }
+    destructor Destroy; override;
+  end;
 
   TAssignment = class(TASTStmt)
   public
@@ -978,6 +999,10 @@ type
                                   registry.  See TFieldInfo.IsUnretained. }
     IsGlobal:     Boolean;      { set by uSemantic when this is a program-level global variable }
     IsThreadVar:  Boolean;      { set by parser when declared in a threadvar section }
+    IsNativeTLS:  Boolean;      { set by uSemantic when [NativeTLS] is resolved;
+                                  only valid with IsThreadVar.  Marks a
+                                  threadvar that must stay per-OS-thread.
+                                  No code generation reads it yet. }
     { set by the parser for a record constant, const C: TRec = (F: v; ...),
       which is lowered to this read-only, initialised variable: it has the
       storage of a variable and the write rules of a constant }
@@ -1742,6 +1767,7 @@ procedure DecodeRecordImageEntry(const AEntry: string; out AOffset: Int;
   out AKind: Int; out ASize: Int; out AValue: string);
 function CloneConstDecl(ASrc: TConstDecl): TConstDecl;
 function CloneMethodDecl(ASrc: TMethodDecl): TMethodDecl;
+function InterfaceImplSignature(AMethod: TMethodDecl): string;
 function CloneMethodParam(ASrc: TMethodParam): TMethodParam;
 function CloneTypeDef(ASrc: TASTTypeDef): TASTTypeDef;
 function CloneClassTypeDef(ASrc: TClassTypeDef): TClassTypeDef;
@@ -1872,6 +1898,34 @@ begin
   else
     Result := okNone;
   end;
+end;
+
+{ TASTNode }
+
+constructor TASTNode.Create;
+begin
+  inherited Create();
+  StartOffset := -1;
+  EndOffset   := -1;
+  NameStart   := -1;
+  NameEnd     := -1;
+  IsRecovered := False;
+end;
+
+{ TErrorExpr }
+
+destructor TErrorExpr.Destroy;
+begin
+  ReceiverExpr.Free();
+  inherited Destroy();
+end;
+
+{ TErrorStmt }
+
+destructor TErrorStmt.Destroy;
+begin
+  PartialExpr.Free();
+  inherited Destroy();
 end;
 
 { TIfStmt }
@@ -3198,6 +3252,7 @@ begin
   for I := 0 to ASrc.Attributes.Count - 1 do
     Result.Attributes.Add(ASrc.Attributes.Strings[I]);
   Result.IsTypedConst := ASrc.IsTypedConst;
+  Result.IsNativeTLS  := ASrc.IsNativeTLS;
   if ASrc.InitConst <> nil then
     Result.InitConst := CloneConstDecl(ASrc.InitConst);
 end;
@@ -3356,6 +3411,24 @@ begin
   end;
   Result.ResolvedSetEmitName := ASrc.ResolvedSetEmitName;
   Result.IsExportedConst := ASrc.IsExportedConst;
+end;
+
+function InterfaceImplSignature(AMethod: TMethodDecl): string;
+var
+  I: Int;
+  P: TMethodParam;
+begin
+  Result := AMethod.Name + ':';
+  if (AMethod.ReturnTypeName <> '') and (AMethod.ResolvedReturnType <> nil) then
+    Result := Result + TypeKeyName(AMethod.ResolvedReturnType)
+  else
+    Result := Result + AMethod.ReturnTypeName;
+  for I := 0 to AMethod.Params.Count - 1 do
+  begin
+    P := TMethodParam(AMethod.Params.Items[I]);
+    Result := Result + InterfaceParamKey(P.TypeName, P.ResolvedType,
+      P.IsVarParam, P.IsConstParam, P.IsOpenArray);
+  end;
 end;
 
 function CloneMethodParam(ASrc: TMethodParam): TMethodParam;

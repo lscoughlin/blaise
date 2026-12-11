@@ -131,8 +131,9 @@ such as user input, and needs nothing from `SysUtils`.
   Members with explicit ordinals use the `+(A = 10, ...)+` form and are named
   by their identifiers.
 * Case is ignored for ASCII letters only; other letters must match exactly.
-* The unit interface format is version 41: an `enum` entry carries its
-  members' display names.
+* The unit interface format is version 43: an `enum` entry carries its
+  members' display names (added as version 41; renumbered when merged
+  with the local format changes).
 * The generated routines carry no line information, so a debugger steps
   over a call such as `TStatus.NameOf(S)` rather than into lines of the
   generated text, and the OPDF enumeration record is unchanged: a debugger

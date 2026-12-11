@@ -927,6 +927,19 @@ ThreadVarSection
     = THREADVAR VarDecl { VarDecl }
     ;
 
+(* A variable declaration may be preceded by attributes, written
+ * [Name] or [Name(args)].  The compiler recognises Weak and Unretained
+ * (class and interface variables) and NativeTLS.  [NativeTLS] is valid only
+ * on a VarDecl in a ThreadVarSection, at program or unit scope (interface or
+ * implementation section); on a plain variable, a local variable or a class
+ * field it is a semantic error.  It marks a threadvar that must stay
+ * per-OS-thread, and is carried through the unit interface.  It changes no
+ * generated code.  Other attribute names are accepted and ignored. *)
+AttributeList
+    = LBRACKET IDENT [ LPAREN [ Expr { COMMA Expr } ] RPAREN ] RBRACKET
+      { LBRACKET IDENT [ LPAREN [ Expr { COMMA Expr } ] RPAREN ] RBRACKET }
+    ;
+
 (* ThreadVarSection declares thread-local storage variables.  Only allowed
  * at program/unit scope (not inside procedures).  Each thread gets its own
  * copy of the variable, created from the declared initialiser when the
@@ -941,7 +954,7 @@ ThreadVarSection
  * a pointer, PChar, class, interface, metaclass, procedural or dynamic-array
  * variable; it is checked and emits nothing, as every variable starts zeroed. *)
 VarDecl
-    = IdentList COLON TypeName [ EQUALS ( ConstValue | RecordValue | NIL ) ]
+    = [ AttributeList ] IdentList COLON TypeName [ EQUALS ( ConstValue | RecordValue | NIL ) ]
       SEMICOLON
     ;
 

@@ -28,7 +28,7 @@ unit async.reactor;
 interface
 
 uses
-  SysUtils;
+  SysUtils, runtime.atomic, runtime.thread;
 
 type
   { What a fiber is waiting for on an fd. }
@@ -72,8 +72,16 @@ type
   end;
 
 { The process-wide reactor, lazily created on first use (GetReactor).  Selected
-  at scheduler startup, like GRtlPlatform. }
+  at scheduler startup, like GRtlPlatform.  Thread-safe: creation runs under an
+  init lock, so concurrent first calls from several worker threads all get the
+  ONE reactor (a second reactor would never be polled, stranding the fds
+  registered with it).  The reactor is never destroyed once created. }
 function GetReactor: TReactor;
+
+{ TEST HOOK: forget the global reactor so the next GetReactor runs the first-use
+  path again.  Only valid while no scheduler pool is running and no fd is
+  registered; returns False (and does nothing) when the reactor holds fds. }
+function ReactorResetForTest: Boolean;
 
 { Number of fds currently registered with the global reactor.  0 when the
   reactor was never created, so a purely CPU-bound workload never pays for it. }
@@ -91,16 +99,48 @@ var
 
 implementation
 
+var
+  GReactorMtx: array[0..7] of Int64;   { init lock for the lazy creation }
+  GReactorReady: Int32;                { 1 once GReactor is published }
+
 function GetReactor: TReactor;
 begin
-  if GReactor = nil then
+  { Fast path: the atomic read is a full barrier, so a reader that sees 1 also
+    sees the fully constructed GReactor stored before the flag was set. }
+  if _AtomicAddInt32(@GReactorReady, 0) = 0 then
   begin
-    if GReactorFactory = nil then
-      raise Exception.Create(
-        'no reactor adapter registered (missing async.reactor.<os> unit)');
-    GReactor := GReactorFactory();
+    pthread_mutex_lock(@GReactorMtx[0]);
+    try
+      if GReactor = nil then
+      begin
+        if GReactorFactory = nil then
+          raise Exception.Create(
+            'no reactor adapter registered (missing async.reactor.<os> unit)');
+        GReactor := GReactorFactory();
+      end;
+      _AtomicAddInt32(@GReactorReady, 1);
+    finally
+      pthread_mutex_unlock(@GReactorMtx[0]);
+    end;
   end;
   Result := GReactor;
+end;
+
+function ReactorResetForTest: Boolean;
+begin
+  Result := True;
+  pthread_mutex_lock(@GReactorMtx[0]);
+  try
+    if (GReactor <> nil) and (GReactor.FdCount() <> 0) then
+      Result := False
+    else
+    begin
+      GReactorReady := 0;
+      GReactor := nil;
+    end;
+  finally
+    pthread_mutex_unlock(@GReactorMtx[0]);
+  end;
 end;
 
 function ReactorFdCount: Int;
@@ -109,5 +149,8 @@ begin
     Exit(0);
   Result := GReactor.FdCount();
 end;
+
+initialization
+  pthread_mutex_init(@GReactorMtx[0], nil);
 
 end.

@@ -787,7 +787,22 @@ begin
                 adds the ASLR slide, exactly as it does for an ELF PIE.  A
                 symbol no object defines leaves the field zero (the debugger
                 treats it as unknown) rather than failing the build. }
-              if IsImport then
+              if IsImport and (Sym.Name = '___tls_template_start') then
+              begin
+                { linker-defined (the OPDF table locator's TlsTemplateAddr):
+                  the first byte of the TLS template -- __thread_data, or
+                  __thread_bss when no threadvar has an initialiser -- 0
+                  when the image has no threadvar.  It is the address the
+                  runtime's _TlsTemplate reports before the dyld slide, and
+                  pdr subtracts it from a fibre-local variable's address. }
+                if Length(FTdata) > 0 then
+                  PatchStream(Strm, SiteOff, 8, FLayout.TdataVm)
+                else if FTbssSize > 0 then
+                  PatchStream(Strm, SiteOff, 8, FLayout.TbssVm)
+                else
+                  PatchStream(Strm, SiteOff, 8, 0);
+              end
+              else if IsImport then
               begin
                 PatchStream(Strm, SiteOff, 8, 0);
                 WriteLn(StdErr, 'macho linker: note: OPDF debug info ',

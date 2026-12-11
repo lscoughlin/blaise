@@ -106,9 +106,8 @@ offer.
   inline-assembly leaf — no parser, semantic, or codegen change. (Contrast:
   async/await is a multi-week compiler feature.) *Caveat:* the runtime needs
   three *core-RTL* changes that are not in `Async.Fibers` itself — see
-  <<rtl-prerequisites>> — and the *ergonomic* public API (anonymous-procedure
-  `Spawn`) depends on the separately-tracked anonymous-methods feature
-  (`docs/anonymous-methods-design.adoc`). The available-today API uses a plain
+  <<rtl-prerequisites>> — and the closure form of `Spawn` uses the anonymous-methods feature
+  (`docs/anonymous-methods-design.adoc`). The plain-procedure form takes a
   `procedure(Arg: Pointer)` + argument; both forms are shown in <<components>>.
 . *Synchronous-looking, opt-in at the application level.* `uses Async.Fibers`
   switches the I/O primitives to their fiber-aware implementations; a program
@@ -490,7 +489,109 @@ no per-platform code at all.
 
 The loop: take next ready fiber (LIFO slot → local deque → steal from a random
 peer → global queue → poll the reactor); `FiberSwitch` into it; when it parks,
-yields, or exits, repeat.
+yields, or exits, repeat.  So that the injector cannot starve behind a worker
+whose own queues never empty, every 16th pick of a worker tries the injector
+first.  The process-wide reactor is created lazily under an init lock, so
+concurrent first use from several workers yields one reactor.
+
+[#scheduler-pools]
+=== Pools: the scheduler is instance state
+
+The scheduler's state is not process-wide.  It belongs to a pool object
+(`TSchedPool` in `async.fibers`), and several pools coexist in one process.
+Each pool owns its workers, its global injector queue, its stop and shutdown
+flags, its task registry and live count, its cancel generation and its
+multicore flag.  A worker points back to its pool and a task to the pool that
+owns it.
+
+* A *default pool* (`DefaultPool`) always exists.  The legacy API
+  (`RunScheduler`, `RunSchedulerMC`, `FiberPoolStart`, `FiberPoolRun`,
+  `FiberPoolShutdown`, `FiberPoolIsActive`, `SchedulerLiveCount`,
+  `SchedulerIsMulticore`, `ResetScheduler`) drives the default pool and keeps
+  its rules: the calling thread is worker 0 of a multicore run, and a second
+  `FiberPoolStart` while the default pool is active raises.  Each call is a
+  thin wrapper over the `DefaultPool` object, so there is one scheduler:
+  `FiberPoolStart(n)` is `DefaultPool.Start(n, False)`, `FiberPoolRun` is
+  `Run`, `FiberPoolShutdown` is `Shutdown`, and `RunSchedulerMC(n)` is the three
+  in sequence.  `n` keeps its meaning (the caller is one of the `n` workers; 0
+  means the CPU count).  While `FiberPoolRun` drives the caller as worker 0, the
+  caller is a marked shared worker, so a blocking OS-thread wait on it raises a
+  clear error; the mark is restored when `Run` returns.
+* An application can create further pools with `TSchedPool.Create` and start
+  them with `Start(N, True)`.  Such an *own-threads* pool runs all N workers on
+  threads of its own and keeps running fibers as they are spawned until
+  `Shutdown`; no caller drives it.  The default pool's batch model (`Run`
+  returns when the batch is finished) is unchanged.
+* A third form, `StartExternal(N)`, creates no threads: the caller supplies one
+  thread per worker and runs `RunWorker(I)` on each.  The loop marks the thread
+  a shared worker until `Shutdown`, which waits for every `RunWorker` to return
+  and leaves the threads the caller's again.  `TFiberPool` uses it to run its
+  workers on the threads of the `TThreadPool` it owns: it submits one
+  worker-loop task per thread, so the thread pool is fully occupied by the
+  fibre pool until both are shut down.
+* `FiberResume` and `FiberCancel` route to the pool that owns the task, so a
+  resume from a fiber of one pool wakes a fiber parked in another on the other
+  pool's workers.  `SpawnFiber` spawns on the pool of the worker the caller
+  runs on, and on the default pool from a thread that is not a worker;
+  `TSchedPool.Spawn` targets a pool explicitly.  Work stealing stays inside a
+  pool.
+* Process-wide and not per pool: the per-thread current worker and
+  single-runner flag (native thread-local, they describe the OS thread), the
+  reactor and its single-poller flag (the poller resumes each ready fiber
+  through its own pool), and the suspension of the leak tracker, which stays
+  suspended while any pool is active.
+
+A pool must not be freed while a handle of one of its tasks is still resumed or
+cancelled.  `TFiberPool` (in `async.executors`) is built on this object; a literal
+default `TFiberPool` is not possible because `async.executors` uses
+`async.fibers`, so the default pool stays a `TSchedPool` and the legacy API
+wraps that.
+
+[#fibre-table-published]
+=== The published fibre table and per-thread table
+
+The runtime publishes two process-wide tables that a debugger reads from outside
+the process while every OS thread is stopped: the *fibre table* (one entry per
+context: every spawned fibre and every root context that has entered the fibre
+runtime) and the *per-thread table* (OS thread id to the context active on it).
+There is one of each for all pools.  The layouts, the switch protocol and the
+order of stores are specified in `docs/runtime-abi.adoc`; this section says only
+what is implemented.
+
+* The tables and their writers are in the unit `runtime.fibretable`
+  (`stdlib/src/main/pascal`).  The `runtime.` prefix is deliberate: it makes the
+  backends emit the headers under their bare names `g_fibre_table` and
+  `g_thread_table`.  Only `async.fibers.context` uses the unit, so a program
+  that links no fibre runtime links no table.
+* `FiberSpawn` registers the new fibre (Ready, parked on its synthetic first
+  frame, saved FP 0, saved PC the trampoline) and `FiberFree` releases the entry
+  after the context's finalisers ran.  `FiberCreateMain` registers the calling
+  thread's root context and claims the thread's entry in the per-thread table.
+* `FiberSwitch` follows the switch protocol: both entries' `Gen` odd, the
+  outgoing and incoming fields written, the register swap, then on the incoming
+  stack (the continuation of `FiberSwitch`, or the start of `FiberTrampoline`)
+  the thread table's active context, `g_active_ctx`, the outgoing entry's saved
+  stack pointer, resume address and frame pointer, and both `Gen` even again.
+  The scheduler already publishes a parked fibre as resumable only after that
+  step (the park handshake and the owning worker's re-enqueue run after
+  `FiberSwitch` returned), so two threads never write one entry.
+* The parked state the scheduler wants shown (Sleeping, Blocked, Done, Failed,
+  Cancelled; Ready is the default, Switched for a root) travels in
+  `TFiber.ParkAs` and is published by the switch itself, never before it.
+* `TFiberTask.Cancelled` is mirrored into the entry's cancel-pending flag by
+  `FiberCancel`; the flag is cleared when `CancelDelivered` is set (a property
+  now, so the wait queue's delivery clears it too).
+* The context-switch leaf `FiberSwapAsm` is also exported as `_FiberSwap`
+  (`__FiberSwap` on macOS), a second global label on its first instruction; its
+  saved frame is the one the ABI document fixes.
+* Bound fibres publish the `Bound` flag and `BoundOsThread`, written by `FiberBind` and `FiberUnbind`.  A root context that a thread attaches lazily, a foreign thread or a `TThread` thread included, is published too: `runtime.fibretable` installs the root call-outs of `runtime.context`.  The `Name` field stays 0.
+* The fibre table has a fixed capacity (reserved address space, 1,048,576
+  entries, fewer if the mapping fails); a fibre that finds it full runs
+  unpublished.
+
+This is the runtime side of the OPDF fibre-aware debugging follow-on.  What the
+debugger does with the tables (locating them, walking a parked fibre) is its own
+work and is not described or claimed here.
 
 === Parking and wake-up
 
@@ -513,6 +614,16 @@ A per-worker 4-ary min-heap keyed by absolute deadline (`clock_gettime`,
 concurrency scope timeouts. The nearest deadline bounds the reactor wait so
 timers fire promptly without a dedicated timer thread.
 
+A timed park (`FiberParkCurrentTimed`, used by every timed wait on a wait queue
+and by the timed mutex `Lock`) puts the task in the same heap as well as in the
+wake structure of the primitive it waits on, and is published as Blocked in the
+fibre table.  A `FiberResume` and the deadline claim the park with one
+compare-and-swap on the task's park word, so the fibre is resumed exactly once.
+The heap belongs to its worker, so a resume from another thread only records its
+claim and wakes the pool; the owning worker takes the task out of its heap and
+enqueues it.  Because the scheduler sees the wait, the single-worker
+`RunScheduler` sleeps to the deadline instead of reporting a stall.
+
 [#scheduler-cancellation]
 === Cancellation and structured concurrency
 
@@ -528,11 +639,23 @@ servers (drop a request that blew its deadline).
   sound once per-fiber exception state lands* (<<rtl-prerequisites>> P1) — the
   `try/finally` that releases ARC refs runs on the parking fiber's stack, and the
   exception chain must travel with it across the swap.
+* Cancellation is *delivered once*, not sticky.  `FiberCancel` (for a fibre, also `IThread.Terminate`) sets `Cancelled`; the first wait that observes it raises
+  `EFiberCancelled` and records the delivery.  Later waits during unwinding
+  (a `finally` block that waits on an event, joins a child or calls `Get`) block
+  normally, and `Cancelled` stays true for polling.  A child that swallows the
+  exception and waits again is therefore no longer stopped by a second look at
+  the flag; `FiberCancelAgain` delivers a second cancellation, and `TTaskGroup` uses it each time its timeout expires with children still running.
+* `NonCancellable(proc)` (unit `async.fibers`) defers delivery.  While a fiber is
+  inside the block a cancellation stays pending: `FiberCancel` does not wake a
+  fiber parked inside it, and the first wait after the outermost block raises
+  `EFiberCancelled`.  Nested blocks count as one.  An I/O deadline is
+  unaffected: it resumes the waiting fiber and is reported as a timeout, it
+  never cancels the fiber.
 * A `TTaskGroup` (nursery) owns child fibers, propagates cancellation to all
   children when the scope exits or any child fails, and *joins* on scope exit so
   no fiber leaks. This is the recommended public API for spawning concurrency.
 
-*Available-today form* — `Spawn` takes a plain procedure + an untyped argument,
+*Plain-procedure form* — `Spawn` takes a plain procedure + an untyped argument,
 exactly as `SpawnFiber` does (no language change):
 
 [source,pascal]
@@ -552,9 +675,7 @@ finally
 end;
 ----
 
-*Ergonomic form (future)* — the closure version below depends on the
-anonymous-methods language feature (`docs/anonymous-methods-design.adoc`),
-which is *not* implemented. It is the target API, not today's:
+*Closure form* — `TTaskGroup.Spawn` also takes a closure (`TSpawnProc`).  It needs the anonymous-methods language feature (`docs/anonymous-methods-design.adoc`).  The example below uses it:
 
 [source,pascal]
 ----
@@ -604,7 +725,7 @@ mutex; the rule is *never hold an OS-level lock across a fiber suspension*.
 
 A program that already runs an event loop of its own (a GUI toolkit's, such
 as BlaiseUI's) cannot hand its thread to `RunScheduler`, which returns only
-once every fiber has finished.  It drives the single worker from its loop
+once every fiber has finished.  It drives the default pool's single worker from its loop
 instead, so fibers run on the loop's thread between its events and may touch
 what only that thread may:
 
@@ -625,6 +746,13 @@ what only that thread may:
   without taking it.  A helper thread waits there and asks the loop for a
   run; the run takes the readiness on the loop's thread, so the worker stays
   single-threaded.
+
+`FiberRunReady` does nothing when called from inside a fiber of any pool
+or while `RunScheduler` runs.  Like `RunScheduler` it marks the thread a
+shared-pool worker for the run, and it polls the reactor only when no other
+pool's worker is polling it (that worker hands ready fibers over through the
+injector).  `FiberReadyCount` only reads: it counts the run queue, plus one
+when other threads have made fibers ready that the next run will adopt.
 
 Fibers are still resumed on the loop's thread only, as under
 `RunScheduler`; a thread wakes one through the reactor (a pipe), as
@@ -713,6 +841,31 @@ var
   out now so the `TReactor` surface stays proactor-compatible; the memory-BIO
   TLS design (L4) is chosen partly for the same reason.
 |===
+
+=== Private reactors
+
+The target adapter unit (`async.reactor.epoll`, `async.reactor.kqueue`, or
+`async.reactor.poll`) exports `CreateOsReactor: TReactor`. Import the adapter
+selected for the target and call this factory for each independent I/O owner.
+The returned object is caller-owned; it is separate from the scheduler's lazy
+`GetReactor` singleton. Stop and join every waiter and wake producer, remove
+registrations, then free the private reactor. The owner closes its sockets; the
+reactor closes only its own wake and readiness descriptors.
+
+Use a non-nil token for caller registrations; nil is reserved for internal
+wake events. An empty interest set suspends readiness for that registration.
+One owner drives `Wait` on each private instance, and other threads may call
+`Wake`. Publish a command before waking, and inspect the command queue again
+after each return before waiting. Wakes may coalesce, including a wake racing
+with a return from `Wait`, and are not a count of commands. A wake posted before
+waiting makes the next wait return promptly unless consumed by an in-progress
+wait. A timeout or interruption returns zero ready entries; recompute the
+remaining time against the caller's monotonic deadline.
+
+Remove a registration before closing or reusing its descriptor. An entry
+already returned in a ready list remains caller-owned and is not revoked by
+Remove; the transport must invalidate tokens with a generation or equivalent
+lifetime check before dispatching that list. Reuse must supply a fresh token.
 
 === Listener scaling: `SO_REUSEPORT`
 
@@ -1010,9 +1163,9 @@ per connection/request — with no I/O-multiplexing logic of their own.
 
 === Example: a high-concurrency server
 
-The two examples below use the *ergonomic (future)* closure form for brevity;
-they require the anonymous-methods feature (see the dual-form note under
-<<scheduler-cancellation>>). The available-today form passes a named procedure
+The two examples below use the closure form for brevity; they require the
+anonymous-methods feature (see the dual-form note under
+<<scheduler-cancellation>>).  The plain-procedure form passes a named procedure
 + argument.
 
 [source,pascal]
@@ -1346,7 +1499,9 @@ and remains outstanding under this bullet.
 * *Debugging stackful coroutines.* Swapped stacks confuse a debugger that assumes
   one stack per OS thread. Mitigation: the OPDF debugger should learn to walk a
   fiber's saved `SP`; until then, document the limitation. (This is a genuine
-  follow-on for the first-class-debugger goal.)
+  follow-on for the first-class-debugger goal.)  The runtime now publishes the fibre table and the per-thread table
+  (<<fibre-table-published>>); the debugger side is not part of this document's
+  claims.
 * *SIGPIPE / thundering herd / fd limits.* Keep `IgnoreSigPipe`; `SO_REUSEPORT`
   for accept; raise `RLIMIT_NOFILE` and document the tuning for C100k.
 
@@ -1478,7 +1633,9 @@ importance. Tackle them one at a time and tick each box when landed and verified
   non-networking use cases. (<<relationship-to-future-improvements>>.)
 * [ ] *OPDF fiber-aware debugging* — teach the debugger to walk a fiber's saved
   `SP` so swapped stacks are inspectable (a genuine follow-on for the
-  first-class-debugger goal).
+  first-class-debugger goal).  The runtime side (the published tables) is in place, see
+  <<fibre-table-published>>; the debugger side is recorded in the opdebugger
+  repository, and this list does not mark it done.
 
 === F. Housekeeping (this cycle)
 

@@ -712,7 +712,7 @@ end;
 
   Three sets feed in, and they must be MERGED rather than concatenated:
 
-    * Loader.LinkOnlyInitUnits — impl-only deps.  Nothing imports these, so no
+    * Loader.LinkOnlyIfaces — impl-only deps.  Nothing imports these, so no
       other path registers them; without this their <Unit>_init ships in the
       linked object and is never called.
     * Loader.PrebuiltIfaces    — cached (.bif/.o) deps.
@@ -774,13 +774,14 @@ begin
   HasFini := TStringList.Create();
   Emitted := TStringList.Create();
   try
-    { Impl-only deps: the loader knows only the name + flags, not the uses
-      lists (their ifaces are not retained), so they carry no dependencies
-      here.  They are appended in loader order, which the collector already
-      made dependency-ordered (it recurses before recording). }
-    for I := 0 to ALoader.LinkOnlyInitUnits.Count - 1 do
-      AddEntry(ALoader.LinkOnlyInitUnits.Strings[I], True,
-               ALoader.LinkOnlyInitUnits.Objects[I] <> nil, nil, nil);
+    { A link-only unit can depend on a normally imported unit. Keep its uses
+      edges, including edges through units without initialization sections. }
+    for I := 0 to ALoader.LinkOnlyIfaces.Count - 1 do
+    begin
+      Iface := TUnitInterface(ALoader.LinkOnlyIfaces.Items[I]);
+      AddEntry(Iface.Name, Iface.HasInitialization, Iface.HasFinalization,
+               Iface.UsedUnits, Iface.ImplUsedUnits);
+    end;
 
     for I := 0 to ALoader.PrebuiltIfaces.Count - 1 do
     begin
@@ -1892,6 +1893,15 @@ begin
           if Opts.Target.CPU = cpuArm64 then
             OE.TargetArch := 4;         { opdf_types archAArch64 }
           OE.DarwinSymbols := Opts.Target.OS = osMacOS;
+          { The table locator (program object only) names symbols of the
+            fibre table unit: tell the emitter which units are linked. }
+          if Units <> nil then
+            for I := 0 to Units.Count - 1 do
+              OE.NoteLinkedUnit(TUnit(Units.Items[I]).Name);
+          if Loader <> nil then
+            for I := 0 to Loader.PrebuiltIfaces.Count - 1 do
+              OE.NoteLinkedUnit(
+                TUnitInterface(Loader.PrebuiltIfaces.Items[I]).Name);
           { Native backend: codegen collected exact debug facts (frame
             offsets, per-statement labels, function end labels).  Append the
             OPDF section to the SAME assembly text — local labels resolve in

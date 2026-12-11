@@ -34,6 +34,16 @@ interfaces see inherited properties.  Read-only (`read` only) and
 write-only (`write` only) properties are supported; accessing the missing
 direction is a compile-time error.
 
+Generic interfaces carry their properties onto every instantiation: the
+instantiation registers the template's properties with substituted types,
+so `P.Done` on an `IPromise<Int>` binds to the `GetDone` slot of the
+`IPromise<Int64>` method table exactly as a non-generic property does.
+Read, write, indexed and `default` properties all work through an
+instantiated generic interface, and the property type may name the type
+parameter (`property Value: T read GetValue write SetValue`).  A property
+inherited from a generic parent resolves through the parent chain like any
+inherited property.
+
 == Rationale
 
 Both FPC and Delphi support interface properties with identical syntax —
@@ -47,5 +57,6 @@ publishing the interface as the API surface.
 * Property access requires a plain interface-typed variable as the
   receiver; access through record/class fields holding interfaces or
   through chained expressions is not yet wired.
-* Indexed and default array properties in interfaces are not yet
-  supported.
+* Indexed and `default` array properties work through a plain
+  interface-typed variable, generic or not; the index travels as the
+  declared index parameter dictates.

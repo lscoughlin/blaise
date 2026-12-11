@@ -38,7 +38,7 @@ unit async.reactor.kqueue;
 interface
 
 uses
-  SysUtils, async.reactor;
+  SysUtils, async.reactor, runtime.atomic;
 
 type
   { FreeBSD / macOS kqueue adapter (EV_CLEAR edge semantics, EVFILT_USER
@@ -48,7 +48,7 @@ type
     FKq: Int32;          { the kqueue instance }
     FEventBuf: Pointer;    { array of struct kevent (KEVENT_SIZE bytes each) }
     FEventCap: Int32;    { capacity of FEventBuf in events }
-    FCount: Int32;       { fds registered by callers (excludes the wake event) }
+    FCount: Int32;       { fds registered by callers (excludes the wake event); atomic }
     procedure EnsureBuf(ACap: Int);
     function Change(AIdent: Int64; AFilter, AFlags: Int; AFflags: UInt32;
       AToken: Pointer): Int;
@@ -212,8 +212,19 @@ end;
 
 procedure TKqueueReactor.Add(AFd: Int; AInterest: TIoInterests; AToken: Pointer);
 begin
-  Self.ApplyInterest(AFd, AInterest, AToken);
-  Self.FCount := Self.FCount + 1;
+  try
+    Self.ApplyInterest(AFd, AInterest, AToken);
+  except
+    { Add owns a fresh descriptor. A successful read filter must be removed
+      if the same kernel object rejects the subsequent write filter. }
+    Self.Change(AFd, FILT_READ_U16, EV_DELETE, 0, nil);
+    Self.Change(AFd, FILT_WRITE_U16, EV_DELETE, 0, nil);
+    raise;
+  end;
+  { Atomic: fibres on different workers Add and Remove concurrently, and a
+    lost update left the count at 0 with an fd registered, so no worker polled
+    the reactor and the fibre slept to its deadline (card B5c). }
+  _AtomicAddInt32(@Self.FCount, 1);
 end;
 
 procedure TKqueueReactor.Modify(AFd: Int; AInterest: TIoInterests; AToken: Pointer);
@@ -227,8 +238,8 @@ begin
     harmless failure on the other. }
   Self.Change(AFd, FILT_READ_U16, EV_DELETE, 0, nil);
   Self.Change(AFd, FILT_WRITE_U16, EV_DELETE, 0, nil);
-  if Self.FCount > 0 then
-    Self.FCount := Self.FCount - 1;
+  if _AtomicSubInt32(@Self.FCount, 1) <= 0 then
+    _AtomicAddInt32(@Self.FCount, 1);
 end;
 
 procedure TKqueueReactor.Wake;
@@ -323,7 +334,7 @@ end;
 
 function TKqueueReactor.FdCount: Int;
 begin
-  Result := Self.FCount;
+  Result := _AtomicAddInt32(@Self.FCount, 0);
 end;
 
 function CreateOsReactor: TReactor;

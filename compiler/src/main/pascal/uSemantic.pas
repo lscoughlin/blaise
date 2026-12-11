@@ -22,7 +22,7 @@ interface
 
 uses
   SysUtils, Classes, contnrs, uAST, uSymbolTable, uStrCompat,
-  uUnitInterface, uLexer, uParser;
+  uUnitInterface, uLexer, uParser, uToolingFacts;
 
 type
   ESemanticError = class(Exception);
@@ -46,6 +46,9 @@ type
     constructor Create(AThunk: TMethodDecl);
   end;
 
+  { FImplVarIndex keys join unit and var name with #1 (which cannot
+    appear in an identifier): 'Unit'#1'Var'.  The same separator joins
+    the leaked-dependency pairs. }
   TSemanticAnalyser = class(TUsesChainProvider)
   private
     FTable:                TSymbolTable;
@@ -68,6 +71,24 @@ type
       AddGroupEntry is also added here, which retains it for the analyser's
       lifetime; the destructor frees this list, releasing the groups. }
     FGroupKeepAlive:       TObjectList;
+    { Implementation-section variables (F1b): 'Unit'#1'Var' → TVarDecl,
+      global across all compiled units like FProcIndex.  Impl vars live
+      in the defining unit's popped implementation scope, so the global
+      scope loses them once the unit's analysis ends; the index lets a
+      generic view of that unit resolve them anyway.  TVarDecls are not
+      owned here (the unit block owns them), exactly like FProcIndex's
+      TMethodDecls. }
+    FImplVarIndex:         TStringList;
+    { Implementation-section constants (F1c): 'Unit'#1'Const' → TConstDecl,
+      global across all compiled units like FImplVarIndex.  Impl consts
+      live in the defining unit's popped implementation scope, so the
+      global scope loses them once the unit's analysis ends; the index
+      lets a generic view of that unit resolve them anyway.  Scalar
+      consts substitute at the use site (no storage, no link name), so —
+      unlike vars — they need no owner-prefixed emit name.  TConstDecls
+      are not owned here (the unit block owns them), exactly like
+      FImplVarIndex's TVarDecls. }
+    FImplConstIndex:       TStringList;
     { Generic instances created while no program/unit is being analysed —
       i.e. when ImportUnitInterface triggers FindTypeOrInstantiate to resolve
       a cached iface's generic-instance field type (e.g. 'TList<TFoo>') before
@@ -97,6 +118,10 @@ type
     FModuleScopeDepth: Int;
     FPendingGenericRecordInstances: TObjectList; { TGenericRecordInstance — not owned }
     FPendingGenericIntfInstances:   TObjectList; { TGenericInterfaceInstance — not owned }
+    FToolingFacts:                  TToolingFacts;
+    FToolingMode:                   Boolean;
+    FToolingFileName:               string;
+    FSuppressToolingDiag:           Int;
     { One collector (a TGenericInstanceBase) per instantiation in progress,
       innermost last: the instances it finds or creates become its Deps. }
     FInstDeps: TObjectList;
@@ -412,6 +437,34 @@ type
     function  IsHiddenUnitQualifier(const AQualifier: string): Boolean;
     { The unit-chain walk LookupViaUsesChain does, over AChain. }
     function  LookupInChain(AChain: TStringList; const AName: string): TSymbol;
+    { An implementation-section free routine of the unit whose generic is
+      being viewed (F1): impl-only routines live in the defining unit's
+      popped implementation scope, so neither the global scope nor the
+      uses chain sees them once another unit instantiates the generic.
+      Found by scanning FProcIndex for the view's declaring unit; the
+      synthesised symbol is pinned to the innermost view frame (freed at
+      LeaveGenericView) so it never leaks into other units' lookups. }
+    function  LookupDefiningUnitImplRoutine(const AName: string): TSymbol;
+    { An implementation-section variable of the unit whose generic is
+      being viewed (F1b): impl vars live in the defining unit's popped
+      implementation scope, so neither the global scope nor the uses
+      chain sees them once another unit instantiates the generic.  Found
+      by scanning FImplVarIndex for the view's declaring unit; the
+      synthesised symbol is pinned to the innermost view frame (freed at
+      LeaveGenericView) so it never leaks into other units' lookups. }
+    function  LookupDefiningUnitImplVar(const AName: string): TSymbol;
+    { An implementation-section scalar constant of the unit whose generic
+      is being viewed (F1c): impl consts live in the defining unit's
+      popped implementation scope, so neither the global scope nor the
+      uses chain sees them once another unit instantiates the generic.
+      Found by scanning FImplConstIndex for the view's declaring unit;
+      the synthesised skConstant is pinned to the innermost view frame
+      (freed at LeaveGenericView) so it never leaks into other units'
+      lookups.  Only scalar consts answer here: they substitute at the
+      use site, exactly as in the unit's own bodies.  Array and set
+      consts need their data blob's label and canonical type rebuilt, and
+      are left out (the lookup misses, as before this change). }
+    function  LookupDefiningUnitImplConst(const AName: string): TSymbol;
     { Generic procedural-type instantiation: resolves 'TGetter<Integer>' on
       demand from a TGenericProcDef template.  Pure type metadata — defines a
       TProceduralTypeDesc symbol, emits nothing. }
@@ -995,8 +1048,10 @@ type
       is an error. }
     procedure AppendIntfDefaultArgs(AArgs, AParams: TObjectList;
       const AName: string; ALine, ACol: Int);
+    function SelectInterfaceOverload(AIntf: TInterfaceTypeDesc; const AName: string;
+      AArgs: TObjectList; ALine, ACol: Int): string;
     procedure ValidateIntfMethodVarArgs(AArgs: TObjectList;
-      AIntf: TInterfaceTypeDesc; const AName: string; ALine, ACol: Int);
+      AIntf: TInterfaceTypeDesc; var AName: string; ALine, ACol: Int);
     function IntfParamInfosFor(AMethod: TMethodDecl;
       AParamNames, AArgs: TStringList): TObjectList;
     function ResolveIntfParam(AInfo: TIntfParamInfo): TTypeDesc;
@@ -1252,6 +1307,10 @@ type
     function  AttrMatches(const AAttrName, ACanonical: string): Boolean;
     function  HasWeakAttribute(AAttrs: TStringList): Boolean;
     function  HasUnretainedAttribute(AAttrs: TStringList): Boolean;
+    function  HasNativeTLSAttribute(AAttrs: TStringList): Boolean;
+    { Resolve [NativeTLS] on a variable declaration: valid only on a
+      threadvar; sets ADecl.IsNativeTLS. }
+    procedure ResolveNativeTLS(ADecl: TVarDecl);
     function  IsCustomAttributeClass(const ATypeName: string): Boolean;
     procedure SynthesiseAttrThunk(AUse: TAttributeUse; const AThunkName: string);
     function  ResolveCustomAttrName(const ARawName: string): string;
@@ -1277,6 +1336,8 @@ type
     procedure AnalyseDefaultSetLiteral(APar: TMethodParam;
       AExpr: TArrayLiteralExpr; ALine, ACol: Int);
     function  IsDefaultSetConstNode(AExpr: TASTExpr): Boolean;
+    procedure AppendDefaultArg(AArgs: TObjectList; Par: TMethodParam;
+      const AContext: string; ALine, ACol: Int);
     procedure AppendDefaultArgs(AArgs: TObjectList; ADecl: TMethodDecl;
       const AContext: string; ALine, ACol: Int);
 
@@ -1368,6 +1429,11 @@ type
     procedure NoteMemberXref(ALine, ACol: Int; const AName: string; AOwner: TTypeDesc;
       AField: TFieldInfo; AMethod: TObject);
     property XrefSource: string read FXrefSource write FXrefSource;
+    property ToolingFacts: TToolingFacts read FToolingFacts write FToolingFacts;
+    property ToolingMode: Boolean read FToolingMode write FToolingMode;
+    property ToolingFileName: string read FToolingFileName write FToolingFileName;
+    procedure CollectToolingFacts(AUnit: TUnit; AProg: TProgram);
+    procedure AnalyseTooling(AProg: TProgram; AUnit: TUnit);
     procedure NoteUnitScope;
     { Record that two units in scope export module var AName (the cached-
       interface import path's last-wins collision). }
@@ -1422,6 +1488,18 @@ type
                                       ADecl: TMethodDecl);
     procedure RegisterImportedMethod(const ATypeName: string;
                                      ADecl: TMethodDecl);
+    { Push a cache-loaded implementation-section variable / constant into
+      FImplVarIndex / FImplConstIndex — the warm-path twin of the
+      source-path registration in AnalyseUnitImplPart.  AVarName /
+      AConstName is the bare entry name; the key is 'Unit'#1'Name' like
+      the source path builds.  ADecl is owned by the caller
+      (uSemanticImport via OwnImportedDecl); the index keeps a raw
+      pointer, like FProcIndex.  Never Define'd: impl entries must not
+      leak into foreign units' scopes (B1). }
+    procedure RegisterImportedImplVar(const AUnitName, AVarName: string;
+                                      ADecl: TVarDecl);
+    procedure RegisterImportedImplConst(const AUnitName, AConstName: string;
+                                        ADecl: TConstDecl);
 
     { Public entry to the on-demand type resolver used by the source
       compile path.  uSemanticImport calls this to resolve a cached
@@ -2010,6 +2088,10 @@ begin
   FMethodIndex.CaseSensitive := False;
   FProcIndex            := TStringList.Create();
   FProcIndex.CaseSensitive := False;
+  FImplVarIndex         := TStringList.Create();
+  FImplVarIndex.CaseSensitive := False;
+  FImplConstIndex        := TStringList.Create();
+  FImplConstIndex.CaseSensitive := False;
   FProcGroups           := TStringList.Create();
   FProcGroups.CaseSensitive := False;
   FMethodGroups         := TStringList.Create();
@@ -2126,6 +2208,12 @@ begin
   FEnumMemberIndex.Free();
   FProcGroups.Free();
   FMethodGroups.Free();
+  { TVarDecls are owned by the unit blocks — the index holds raw
+    pointers, like FProcIndex. }
+  FImplVarIndex.Free();
+  { TConstDecls are owned by the unit blocks — the index holds raw
+    pointers, like FImplVarIndex. }
+  FImplConstIndex.Free();
   FProcIndex.Free();
   FMethodIndex.Free();
   FTable.Free();
@@ -2216,7 +2304,36 @@ procedure TSemanticAnalyser.SemanticErrorInView(const AMsg: string;
 var
   Msg: string;
   View: TGenericViewFrame;
+  D: TToolingDiagnostic;
 begin
+  if (FToolingFacts <> nil) and (FSuppressToolingDiag = 0) and (FArrowTrialDepth = 0) then
+  begin
+    ResetToolingDiagnostic(D);
+    D.Code := 'E_SEMANTIC';
+    D.Message := AMsg;
+    D.UnitName := FCurrentUnitName;
+    D.FileName := FToolingFileName;
+    D.Severity := tdsError;
+    D.Line := ALine;
+    D.Col := ACol;
+    if (FTable <> nil) and (FTable.LastHiddenName <> '') and
+       (Pos(LowerCase(FTable.LastHiddenName), LowerCase(AMsg)) >= 0) then
+    begin
+      D.MissingSymbolName := FTable.LastHiddenName;
+      D.MissingUnitHint := FTable.LastHiddenUnit;
+    end;
+    if (FGenericViews <> nil) and (AViewDepth > 0) and (AViewDepth <= FGenericViews.Count) then
+    begin
+      View := TGenericViewFrame(FGenericViews.Items[AViewDepth - 1]);
+      SetLength(D.Related, 1);
+      D.Related[0].UnitName := View.DeclUnit;
+      D.Related[0].FileName := '';
+      D.Related[0].Message := Format('instantiated as %s', [View.InstName]);
+      D.Related[0].Line := ALine;
+      D.Related[0].Col := ACol;
+    end;
+    FToolingFacts.AddDiagnostic(D);
+  end;
   Msg := AMsg;
   { A name that failed only because its unit is not in the uses clause (GH
     #248): say which unit declares it.  A classic name hidden in
@@ -2310,7 +2427,22 @@ end;
 procedure TSemanticAnalyser.SemanticWarning(const AMsg: string; ALine, ACol: Int);
 var
   Full: string;
+  D: TToolingDiagnostic;
 begin
+  if (FToolingFacts <> nil) and (FSuppressToolingDiag = 0) and (FArrowTrialDepth = 0) then
+  begin
+    ResetToolingDiagnostic(D);
+    D.Code := 'W_SEMANTIC';
+    D.Message := AMsg;
+    D.UnitName := FCurrentUnitName;
+    D.FileName := FToolingFileName;
+    D.Severity := tdsWarning;
+    D.Line := ALine;
+    D.Col := ACol;
+    FToolingFacts.AddDiagnostic(D);
+  end;
+  if FToolingMode then
+    Exit;
   if FCurrentUnitName <> '' then
     Full := Format('Warning: %s at line %d col %d in %s',
       [AMsg, ALine, ACol, FCurrentUnitName])
@@ -2722,6 +2854,33 @@ begin
       Exit(True);
     end;
   Result := False;
+end;
+
+function TSemanticAnalyser.HasNativeTLSAttribute(AAttrs: TStringList): Boolean;
+var
+  I: Int;
+begin
+  if AAttrs = nil then
+  begin
+    Exit(False);
+  end;
+  for I := 0 to AAttrs.Count - 1 do
+    if AttrMatches(AAttrs.Strings[I], 'NativeTLS') then
+    begin
+      Exit(True);
+    end;
+  Result := False;
+end;
+
+procedure TSemanticAnalyser.ResolveNativeTLS(ADecl: TVarDecl);
+begin
+  if HasNativeTLSAttribute(ADecl.Attributes) then
+  begin
+    if not ADecl.IsThreadVar then
+      SemanticError('[NativeTLS] can only be applied to a threadvar',
+        ADecl.Line, ADecl.Col);
+    ADecl.IsNativeTLS := True;
+  end;
 end;
 
 function TSemanticAnalyser.IsCustomAttributeClass(const ATypeName: string): Boolean;
@@ -3927,6 +4086,61 @@ begin
       FCurrentUsesChain.Add(AUsedUnits.Strings[I]);
 end;
 
+procedure TSemanticAnalyser.CollectToolingFacts(AUnit: TUnit; AProg: TProgram);
+var
+  Table: TSymbolTable;
+begin
+  if FToolingFacts = nil then
+    Exit;
+  Table := FTable;
+  if (Table = nil) and (AProg <> nil) then
+    Table := AProg.SymbolTable
+  else if (Table = nil) and (AUnit <> nil) then
+    Table := AUnit.SymbolTable;
+  CollectASTToolingFacts(FToolingFacts, Table, AUnit, AProg,
+    FCurrentUnitName, FToolingFileName);
+end;
+
+procedure TSemanticAnalyser.AnalyseTooling(AProg: TProgram; AUnit: TUnit);
+var
+  SavedMode: Boolean;
+begin
+  SavedMode := FToolingMode;
+  FToolingMode := True;
+  if FToolingFacts = nil then
+    FToolingFacts := TToolingFacts.Create();
+  try
+    if AProg <> nil then
+    begin
+      try
+        Analyse(AProg);
+      except
+        on E: ESemanticError do
+          ;
+      end;
+      CollectToolingFacts(nil, AProg);
+    end
+    else if AUnit <> nil then
+    begin
+      try
+        AnalyseUnitIntfPart(AUnit);
+      except
+        on E: ESemanticError do
+          ;
+      end;
+      try
+        AnalyseUnitImplPart(AUnit);
+      except
+        on E: ESemanticError do
+          ;
+      end;
+      CollectToolingFacts(AUnit, nil);
+    end;
+  finally
+    FToolingMode := SavedMode;
+  end;
+end;
+
 procedure TSemanticAnalyser.Analyse(AProg: TProgram);
 var
   I: Int;
@@ -4027,6 +4241,7 @@ begin
           TVarDecl(AUnit.IntfBlock.Decls.Items[I]).Col);
       TVarDecl(AUnit.IntfBlock.Decls.Items[I]).ResolvedType := ParType;
       TVarDecl(AUnit.IntfBlock.Decls.Items[I]).IsGlobal := True;
+      ResolveNativeTLS(TVarDecl(AUnit.IntfBlock.Decls.Items[I]));
       for J := 0 to TVarDecl(AUnit.IntfBlock.Decls.Items[I]).Names.Count - 1 do
       begin
         Sym := TSymbol.Create(
@@ -4035,6 +4250,7 @@ begin
         Sym.IsGlobal    := True;
         Sym.IsThreadVar := TVarDecl(AUnit.IntfBlock.Decls.Items[I]).IsThreadVar;
         Sym.IsTypedConst := TVarDecl(AUnit.IntfBlock.Decls.Items[I]).IsTypedConst;
+        Sym.IsNativeTLS := TVarDecl(AUnit.IntfBlock.Decls.Items[I]).IsNativeTLS;
         if not FTable.Define(Sym) then
         begin
           Sym.Free();
@@ -4123,6 +4339,7 @@ begin
           TVarDecl(AUnit.ImplBlock.Decls.Items[I]).Col);
       TVarDecl(AUnit.ImplBlock.Decls.Items[I]).ResolvedType := ParType;
       TVarDecl(AUnit.ImplBlock.Decls.Items[I]).IsGlobal := True;
+      ResolveNativeTLS(TVarDecl(AUnit.ImplBlock.Decls.Items[I]));
       for J := 0 to TVarDecl(AUnit.ImplBlock.Decls.Items[I]).Names.Count - 1 do
       begin
         Sym := TSymbol.Create(
@@ -4131,6 +4348,7 @@ begin
         Sym.IsGlobal    := True;
         Sym.IsThreadVar := TVarDecl(AUnit.ImplBlock.Decls.Items[I]).IsThreadVar;
         Sym.IsTypedConst := TVarDecl(AUnit.ImplBlock.Decls.Items[I]).IsTypedConst;
+        Sym.IsNativeTLS := TVarDecl(AUnit.ImplBlock.Decls.Items[I]).IsNativeTLS;
         if not FTable.Define(Sym) then
         begin
           Sym.Free();
@@ -4278,9 +4496,23 @@ begin
       ImplIdx := IndexOfImplFor(MDecl);
       if (ImplIdx < 0) or
          (TMethodDecl(FProcIndex.Objects[ImplIdx]).Body = nil) then
-        SemanticError(
-          Format('Interface function ''%s'' has no implementation', [MDecl.Name]),
-          MDecl.Line, MDecl.Col);
+      begin
+        if FToolingMode then
+        begin
+          try
+            SemanticError(
+              Format('Interface function ''%s'' has no implementation', [MDecl.Name]),
+              MDecl.Line, MDecl.Col);
+          except
+            on E: ESemanticError do
+              ;
+          end;
+        end
+        else
+          SemanticError(
+            Format('Interface function ''%s'' has no implementation', [MDecl.Name]),
+            MDecl.Line, MDecl.Col);
+      end;
     end;
 
     { Analyse standalone implementation bodies (skip generic class method
@@ -4293,7 +4525,17 @@ begin
         Continue;
       if (ImplDecl.OwnerTypeName = '') and (ImplDecl.TypeParams <> nil) then
         Continue;
-      AnalyseStandaloneDecl(ImplDecl);
+      if FToolingMode then
+      begin
+        try
+          AnalyseStandaloneDecl(ImplDecl);
+        except
+          on E: ESemanticError do
+            ;
+        end;
+      end
+      else
+        AnalyseStandaloneDecl(ImplDecl);
     end;
 
     { After all unit-impl bodies are analysed, mark inline candidates. }
@@ -4306,10 +4548,34 @@ begin
     Self.LowerUnitSection(AUnit, True);
     if AUnit.InitStmts <> nil then
       for I := 0 to AUnit.InitStmts.Count - 1 do
-        AnalyseStmt(TASTStmt(AUnit.InitStmts.Items[I]));
+      begin
+        if FToolingMode then
+        begin
+          try
+            AnalyseStmt(TASTStmt(AUnit.InitStmts.Items[I]));
+          except
+            on E: ESemanticError do
+              ;
+          end;
+        end
+        else
+          AnalyseStmt(TASTStmt(AUnit.InitStmts.Items[I]));
+      end;
     if AUnit.FinalStmts <> nil then
       for I := 0 to AUnit.FinalStmts.Count - 1 do
-        AnalyseStmt(TASTStmt(AUnit.FinalStmts.Items[I]));
+      begin
+        if FToolingMode then
+        begin
+          try
+            AnalyseStmt(TASTStmt(AUnit.FinalStmts.Items[I]));
+          except
+            on E: ESemanticError do
+              ;
+          end;
+        end
+        else
+          AnalyseStmt(TASTStmt(AUnit.FinalStmts.Items[I]));
+      end;
 
     { Register + analyse anonymous-method thunks lifted during the body
       passes above.  Must run at unit scope (inside this try) so thunk
@@ -4341,6 +4607,8 @@ end;
 procedure TSemanticAnalyser.NoteUnitScope;
 begin
   FModuleScopeDepth := FTable.ScopeDepth;
+  if (FXrefUnitScopes = nil) and (FToolingFacts <> nil) then
+    FXrefUnitScopes := TList<TScope>.Create();
   if FXrefUnitScopes <> nil then
     FXrefUnitScopes.Add(FTable.CurrentScope);
 end;
@@ -4359,8 +4627,11 @@ procedure TSemanticAnalyser.NoteXref(ALine, ACol: Int; const AName, AKind, AUnit
 var
   Key, Q, U, Base: string;
   N, Lt, Gt: Int;
+  Ref: TToolingRef;
 begin
-  if (FXref = nil) or (FXrefSource = '') or (FXrefSuspended > 0) or InGenericInstanceBody() then
+  if (FXref = nil) and (FToolingFacts = nil) then
+    Exit;
+  if (FXrefSuspended > 0) or InGenericInstanceBody() then
     Exit;
   { A generic instance's member is its template's: TList<Int>.Add is
     TList.Add, in the unit declaring TList. }
@@ -4377,6 +4648,24 @@ begin
     if FTable.GenericDeclUnit(Base) <> '' then
       U := FTable.GenericDeclUnit(Base);
   end;
+  if FToolingFacts <> nil then
+  begin
+    ResetToolingRef(Ref);
+    Ref.UnitName := FCurrentUnitName;
+    Ref.FileName := FToolingFileName;
+    Ref.Name := AName;
+    Ref.TargetQualified := Q;
+    Ref.TargetUnit := U;
+    Ref.Line := ALine;
+    Ref.Col := ACol;
+    if SameText(AKind, 'member') or SameText(AKind, 'enum') then
+      Ref.Kind := trkMemberAccess
+    else
+      Ref.Kind := trkRead;
+    FToolingFacts.AddRef(Ref);
+  end;
+  if (FXref = nil) or (FXrefSource = '') then
+    Exit;
   Key := FXrefSource + #9 + IntToStr(ALine) + #9 + IntToStr(ACol);
   N := FXrefSeen.Count;
   FXrefSeen.Add(Key);
@@ -4392,7 +4681,7 @@ var
   S: TScope;
   Q, U: string;
 begin
-  if (FXref = nil) or (ASym = nil) then
+  if ((FXref = nil) and (FToolingFacts = nil)) or (ASym = nil) then
     Exit;
   if (ASym.Kind in [skParameter, skVarParameter]) or
      ((ASym.Kind = skVariable) and not ASym.IsGlobal) then
@@ -4410,7 +4699,7 @@ begin
   begin
     if S.LookupLocal(ASym.Name) = ASym then
     begin
-      if FXrefUnitScopes.IndexOf(S) < 0 then
+      if (FXrefUnitScopes = nil) or (FXrefUnitScopes.IndexOf(S) < 0) then
       begin
         NoteXref(ALine, ACol, AName, 'local', '', ASym.Name);
         Exit;
@@ -4438,7 +4727,7 @@ procedure TSemanticAnalyser.NotePropertyXref(ALine, ACol: Int; const AName: stri
 var
   Walk: TRecordTypeDesc;
 begin
-  if FXref = nil then
+  if (FXref = nil) and (FToolingFacts = nil) then
     Exit;
   Walk := FCurrentClass;
   while (Walk <> nil) and (Walk.Properties.IndexOf(AProp) < 0) do
@@ -4496,7 +4785,7 @@ var
   Sym: TSymbol;
   I: Int;
 begin
-  if (FXref = nil) or (ALine <= 0) then
+  if ((FXref = nil) and (FToolingFacts = nil)) or (ALine <= 0) then
     Exit;
   N := AName;
   I := Pos('<', N);
@@ -4583,7 +4872,7 @@ var
   U: string;
   T: TTypeDesc;
 begin
-  if FXref = nil then
+  if (FXref = nil) and (FToolingFacts = nil) then
     Exit;
   if (FCurrentClass <> nil) and
      ((ASym = nil) or ASym.IsGlobal or not (ASym.Kind in [skVariable, skParameter, skVarParameter])) then
@@ -4708,12 +4997,14 @@ begin
         VDecl.Line, VDecl.Col);
     VDecl.ResolvedType := ParType;
     VDecl.IsGlobal := True;
+    ResolveNativeTLS(VDecl);
     for J := 0 to VDecl.Names.Count - 1 do
     begin
       Sym := TSymbol.Create(VDecl.Names.Strings[J], skVariable, ParType);
       Sym.IsGlobal    := True;
       Sym.IsThreadVar := VDecl.IsThreadVar;
       Sym.IsTypedConst := VDecl.IsTypedConst;
+      Sym.IsNativeTLS := VDecl.IsNativeTLS;
       DefineGlobalLastWins(Sym, VDecl.Line, VDecl.Col);
     end;
     { fold and check the initialiser, as AnalyseUnit does: without this an
@@ -4787,6 +5078,7 @@ var
   ParType:  TTypeDesc;
   Sym:      TSymbol;
   VDecl:    TVarDecl;
+  CD:       TConstDecl;
 begin
   { Register impl-section TYPE declarations BEFORE linking class method bodies,
     so a class declared in the implementation section has its methods registered
@@ -4849,8 +5141,26 @@ begin
 
       { A concrete class method declared in either section must have an
         implementation in the impl section (see CheckClassMethodsImplemented). }
-      CheckClassMethodsImplemented(AUnit.IntfBlock);
-      CheckClassMethodsImplemented(AUnit.ImplBlock);
+      if FToolingMode then
+      begin
+        try
+          CheckClassMethodsImplemented(AUnit.IntfBlock);
+        except
+          on E: ESemanticError do
+            ;
+        end;
+        try
+          CheckClassMethodsImplemented(AUnit.ImplBlock);
+        except
+          on E: ESemanticError do
+            ;
+        end;
+      end
+      else
+      begin
+        CheckClassMethodsImplemented(AUnit.IntfBlock);
+        CheckClassMethodsImplemented(AUnit.ImplBlock);
+      end;
     finally
       FTable.DefineAtGlobalDepth := 0;
     end;
@@ -4858,6 +5168,20 @@ begin
     { Global variables are marked IsGlobal so codegen emits them as
       data-segment slots. }
     AnalyseArrayConstDecls(AUnit.ImplBlock);
+    { F1c: record the impl-section constants for generic views of this
+      unit.  The pushed scope is popped at the end of the unit, so the
+      symbols above are invisible to other units' instantiations; the
+      index (like FImplVarIndex for impl-only vars) lets
+      LookupDefiningUnitImplConst find them again under the view.  This
+      runs after AnalyseArrayConstDecls so deferred, set and array consts
+      are folded; the decls stay owned by the unit block — the index
+      keeps raw pointers, like FProcIndex. }
+    for I := 0 to AUnit.ImplBlock.ConstDecls.Count - 1 do
+    begin
+      CD := TConstDecl(AUnit.ImplBlock.ConstDecls.Items[I]);
+      FImplConstIndex.AddObject(
+        FCurrentUnitName + #1 + CD.Name, CD);
+    end;
     for I := 0 to AUnit.ImplBlock.Decls.Count - 1 do
     begin
       VDecl := TVarDecl(AUnit.ImplBlock.Decls.Items[I]);
@@ -4867,17 +5191,28 @@ begin
         SemanticError(Format('Unknown type ''%s''', [VDecl.TypeName]), VDecl.Line, VDecl.Col);
       VDecl.ResolvedType := ParType;
       VDecl.IsGlobal := True;
+      ResolveNativeTLS(VDecl);
       for J := 0 to VDecl.Names.Count - 1 do
       begin
         Sym := TSymbol.Create(VDecl.Names.Strings[J], skVariable, ParType);
         Sym.IsGlobal    := True;
         Sym.IsThreadVar := VDecl.IsThreadVar;
         Sym.IsTypedConst := VDecl.IsTypedConst;
+        Sym.IsNativeTLS := VDecl.IsNativeTLS;
         if not FTable.Define(Sym) then
         begin
           Sym.Free();
           SemanticError(Format('Duplicate identifier ''%s''', [VDecl.Names.Strings[J]]), VDecl.Line, VDecl.Col);
         end;
+        { F1b: record the impl-section variable for generic views of this
+          unit.  The pushed scope is popped at the end of the unit, so the
+          symbol above is invisible to other units' instantiations; the
+          index (like FProcIndex for impl-only routines) lets
+          LookupDefiningUnitImplVar find it again under the view.  The
+          decl stays owned by the unit block — the index keeps a raw
+          pointer, like FProcIndex. }
+        FImplVarIndex.AddObject(
+          FCurrentUnitName + #1 + VDecl.Names.Strings[J], VDecl);
       end;
       if VDecl.InitConst <> nil then
         Self.AnalyseVarInitializer(VDecl);
@@ -5013,9 +5348,23 @@ begin
       ImplIdx := IndexOfImplFor(MDecl);
       if (ImplIdx < 0) or
          (TMethodDecl(FProcIndex.Objects[ImplIdx]).Body = nil) then
-        SemanticError(
-          Format('Interface function ''%s'' has no implementation', [MDecl.Name]),
-          MDecl.Line, MDecl.Col);
+      begin
+        if FToolingMode then
+        begin
+          try
+            SemanticError(
+              Format('Interface function ''%s'' has no implementation', [MDecl.Name]),
+              MDecl.Line, MDecl.Col);
+          except
+            on E: ESemanticError do
+              ;
+          end;
+        end
+        else
+          SemanticError(
+            Format('Interface function ''%s'' has no implementation', [MDecl.Name]),
+            MDecl.Line, MDecl.Col);
+      end;
     end;
 
     { Analyse standalone implementation bodies (skip class method impls
@@ -5026,7 +5375,17 @@ begin
       ImplDecl := TMethodDecl(AUnit.ImplBlock.ProcDecls.Items[I]);
       if ImplDecl.OwnerTypeName <> '' then Continue;
       if ImplDecl.TypeParams <> nil then Continue;
-      AnalyseStandaloneDecl(ImplDecl);
+      if FToolingMode then
+      begin
+        try
+          AnalyseStandaloneDecl(ImplDecl);
+        except
+          on E: ESemanticError do
+            ;
+        end;
+      end
+      else
+        AnalyseStandaloneDecl(ImplDecl);
     end;
 
     { After all unit-impl bodies are analysed, mark inline candidates. }
@@ -5039,10 +5398,34 @@ begin
     Self.LowerUnitSection(AUnit, True);
     if AUnit.InitStmts <> nil then
       for I := 0 to AUnit.InitStmts.Count - 1 do
-        AnalyseStmt(TASTStmt(AUnit.InitStmts.Items[I]));
+      begin
+        if FToolingMode then
+        begin
+          try
+            AnalyseStmt(TASTStmt(AUnit.InitStmts.Items[I]));
+          except
+            on E: ESemanticError do
+              ;
+          end;
+        end
+        else
+          AnalyseStmt(TASTStmt(AUnit.InitStmts.Items[I]));
+      end;
     if AUnit.FinalStmts <> nil then
       for I := 0 to AUnit.FinalStmts.Count - 1 do
-        AnalyseStmt(TASTStmt(AUnit.FinalStmts.Items[I]));
+      begin
+        if FToolingMode then
+        begin
+          try
+            AnalyseStmt(TASTStmt(AUnit.FinalStmts.Items[I]));
+          except
+            on E: ESemanticError do
+              ;
+          end;
+        end
+        else
+          AnalyseStmt(TASTStmt(AUnit.FinalStmts.Items[I]));
+      end;
 
     { Register + analyse anonymous-method thunks lifted during the body
       passes above.  Must run at unit scope (inside this try) so thunk
@@ -5066,6 +5449,18 @@ begin
     FCurrentUnitName since the analyser may not be mid-analysis. }
   FProcIndex.AddObject(AName, ADecl);
   AddGroupEntry(FProcGroups, AName, ADecl);
+end;
+
+procedure TSemanticAnalyser.RegisterImportedImplVar(const AUnitName, AVarName: string;
+                                                    ADecl: TVarDecl);
+begin
+  FImplVarIndex.AddObject(AUnitName + #1 + AVarName, ADecl);
+end;
+
+procedure TSemanticAnalyser.RegisterImportedImplConst(const AUnitName, AConstName: string;
+                                                      ADecl: TConstDecl);
+begin
+  FImplConstIndex.AddObject(AUnitName + #1 + AConstName, ADecl);
 end;
 
 procedure TSemanticAnalyser.RegisterImportedMethod(const ATypeName: string;
@@ -5244,7 +5639,209 @@ end;
 
 function TSemanticAnalyser.LookupViaUsesChain(const AName: string): TSymbol;
 begin
+  { Inside a generic view the defining unit's own implementation scope
+    resolves before its uses chain — as it does for that unit's own
+    bodies, where the pushed implementation scope (layer 1) precedes the
+    chain (layer 4).  Outside a view this changes nothing. }
+  if (FGenericViews.Count > 0) and (FTable <> nil) and
+     (FTable.GenericViewUnit <> '') then
+  begin
+    Result := LookupDefiningUnitImplRoutine(AName);
+    if Result <> nil then Exit;
+    { F1b: the view's own implementation-section variables resolve the
+      same way, after the routines — as in the unit's own bodies, where
+      the pushed implementation scope precedes the chain for both. }
+    Result := LookupDefiningUnitImplVar(AName);
+    if Result <> nil then Exit;
+    { F1c: the view's own implementation-section scalar constants resolve
+      the same way, after the variables — as in the unit's own bodies,
+      where the pushed implementation scope holds consts, vars and
+      routines alike ahead of the chain. }
+    Result := LookupDefiningUnitImplConst(AName);
+    if Result <> nil then Exit;
+  end;
   Result := LookupInChain(FCurrentUsesChain, AName);
+end;
+
+function TSemanticAnalyser.LookupDefiningUnitImplRoutine(
+  const AName: string): TSymbol;
+var
+  I, PIdx: Int;
+  MDecl: TMethodDecl;
+  F: TGenericViewFrame;
+  Sym: TSymbol;
+begin
+  Result := nil;
+  if (FGenericViews.Count = 0) or (FTable = nil) then Exit;
+  if FTable.GenericViewUnit = '' then Exit;
+  F := TGenericViewFrame(FGenericViews.Items[FGenericViews.Count - 1]);
+  { A symbol synthesised for this view already. }
+  PIdx := F.Pins.IndexOf(AName);
+  if PIdx >= 0 then
+  begin
+    Result := TSymbol(F.Pins.Objects[PIdx]);
+    Exit;
+  end;
+  for I := 0 to FProcIndex.Count - 1 do
+  begin
+    if not SameText(FProcIndex.Strings[I], AName) then Continue;
+    MDecl := TMethodDecl(FProcIndex.Objects[I]);
+    { Only the view's declaring unit answers here, and only with routines
+      no interface advertises: interface routines of that unit already
+      resolve through the global scope and the uses chain.  Every overload
+      is registered, so the first match stands for the name; argument
+      matching runs later in ResolveStandaloneOverload. }
+    if (MDecl = nil) or not MDecl.IsImplOnly then Continue;
+    if not SameText(MDecl.OwningUnit, FTable.GenericViewUnit) then Continue;
+    Sym := TSymbol.Create(MDecl.Name, skProcedure, nil);
+    if MDecl.ReturnTypeName <> '' then
+    begin
+      Sym.Kind := skFunction;
+      Sym.TypeDesc := MDecl.ResolvedReturnType;
+    end;
+    Sym.Decl := MDecl;
+    Sym.OwningUnit := MDecl.OwningUnit;
+    Sym.IsOverload := MDecl.IsOverload;
+    F.PinSyms.Add(Sym);
+    F.Pins.AddObject(AName, Sym);
+    Result := Sym;
+    Exit;
+  end;
+end;
+
+function TSemanticAnalyser.LookupDefiningUnitImplVar(
+  const AName: string): TSymbol;
+var
+  I, PIdx, Sep: Int;
+  F: TGenericViewFrame;
+  Key: string;
+  VDecl: TVarDecl;
+  Sym: TSymbol;
+begin
+  Result := nil;
+  if (FGenericViews.Count = 0) or (FTable = nil) then Exit;
+  if FTable.GenericViewUnit = '' then Exit;
+  F := TGenericViewFrame(FGenericViews.Items[FGenericViews.Count - 1]);
+  { A symbol synthesised for this view already (a type argument pin wins
+    over a same-named variable, as it does for routines). }
+  PIdx := F.Pins.IndexOf(AName);
+  if PIdx >= 0 then
+  begin
+    Result := TSymbol(F.Pins.Objects[PIdx]);
+    Exit;
+  end;
+  for I := 0 to FImplVarIndex.Count - 1 do
+  begin
+    { Only the view's declaring unit answers here; an interface variable
+      of that unit already resolves through the global scope and the
+      uses chain. }
+    Key := FImplVarIndex.Strings[I];
+    Sep := StrPos(#1, Key);
+    if Sep < 0 then Continue;
+    if not SameText(Copy(Key, 0, Sep), FTable.GenericViewUnit) then Continue;
+    if not SameText(StrCopyTail(Key, Sep + 1), AName) then Continue;
+    VDecl := TVarDecl(FImplVarIndex.Objects[I]);
+    { An imported generic-instance impl var is resolved lazily (see
+      RegisterImplVars): only a lookup that wants it pays for, and risks,
+      the instantiation. }
+    if (VDecl <> nil) and (VDecl.ResolvedType = nil) and
+       (StrPos('<', VDecl.TypeName) >= 0) then
+      VDecl.ResolvedType := ResolveImportedTypeName(VDecl.TypeName);
+    if (VDecl = nil) or (VDecl.ResolvedType = nil) then Continue;
+    Sym := TSymbol.Create(StrCopyTail(Key, Sep + 1), skVariable,
+      VDecl.ResolvedType);
+    Sym.IsGlobal    := True;
+    Sym.IsThreadVar := VDecl.IsThreadVar;
+    Sym.IsTypedConst := VDecl.IsTypedConst;
+    Sym.IsNativeTLS := VDecl.IsNativeTLS;
+    Sym.IsWeak      := VDecl.IsWeak;
+    Sym.IsUnretained := VDecl.IsUnretained;
+    Sym.OwningUnit  := FTable.GenericViewUnit;
+    { An implementation-section variable: ContestedVarEmitName gives it
+      the owner-prefixed link name (see below), the same treatment a
+      same-named variable of two units gets. }
+    Sym.IsImplPrivate := True;
+    Sym.Decl := VDecl;
+    F.PinSyms.Add(Sym);
+    F.Pins.AddObject(AName, Sym);
+    Result := Sym;
+    Exit;
+  end;
+end;
+
+function TSemanticAnalyser.LookupDefiningUnitImplConst(
+  const AName: string): TSymbol;
+var
+  I, PIdx, Sep: Int;
+  F: TGenericViewFrame;
+  Key: string;
+  CD: TConstDecl;
+  TD: TTypeDesc;
+  Sym: TSymbol;
+begin
+  Result := nil;
+  if (FGenericViews.Count = 0) or (FTable = nil) then Exit;
+  if FTable.GenericViewUnit = '' then Exit;
+  F := TGenericViewFrame(FGenericViews.Items[FGenericViews.Count - 1]);
+  { A symbol synthesised for this view already (a type-argument pin wins
+    over a same-named constant, as it does for routines and variables). }
+  PIdx := F.Pins.IndexOf(AName);
+  if PIdx >= 0 then
+  begin
+    Result := TSymbol(F.Pins.Objects[PIdx]);
+    Exit;
+  end;
+  for I := 0 to FImplConstIndex.Count - 1 do
+  begin
+    { Only the view's declaring unit answers here; an interface constant
+      of that unit already resolves through the global scope and the
+      uses chain. }
+    Key := FImplConstIndex.Strings[I];
+    Sep := StrPos(#1, Key);
+    if Sep < 0 then Continue;
+    if not SameText(Copy(Key, 0, Sep), FTable.GenericViewUnit) then Continue;
+    if not SameText(StrCopyTail(Key, Sep + 1), AName) then Continue;
+    CD := TConstDecl(FImplConstIndex.Objects[I]);
+    if CD = nil then Continue;
+    { Array and set consts are storage-backed (data blob under a mangled
+      label); rebuilding their canonical type and label here is left out
+      (see the declaration comment) — the lookup misses, as before. }
+    if CD.IsArrayConst or CD.IsSet then Continue;
+    { The folded type DefineScalarConst registers for this const: a
+      written or inferred TypeName resolves it exactly; the
+      remaining untyped kinds (string, float, integer literal) fall back
+      to their literal type, mirroring RegisterConsts on the .bif path.
+      An impl-section type of the defining unit does not resolve here, so
+      such a const keeps its folded value but may carry a literal-kind
+      type instead of the declared one. }
+    TD := nil;
+    if CD.TypeName <> '' then
+      TD := Self.LookupDeclaredType(CD.TypeName);
+    if TD = nil then
+    begin
+      if CD.IsString then
+        TD := FTable.TypeString
+      else if CD.IsFloat then
+        TD := FTable.TypeDouble
+      else if CD.IsUInt64 then
+        TD := FTable.TypeUInt64
+      else
+        TD := FTable.TypeInteger;
+    end;
+    Sym := TSymbol.Create(StrCopyTail(Key, Sep + 1), skConstant, TD);
+    Sym.ConstValue := CD.IntVal;
+    Sym.ConstString := CD.StrVal;
+    Sym.OwningUnit := FTable.GenericViewUnit;
+    { An implementation-section constant: never addressable by its bare
+      name outside that unit, so — like the F1b variable — it is pinned
+      to the view frame and never leaks into other units' lookups.  No
+      link-name treatment: scalar consts substitute at the use site. }
+    Sym.IsImplPrivate := True;
+    F.PinSyms.Add(Sym);
+    F.Pins.AddObject(AName, Sym);
+    Result := Sym;
+    Exit;
+  end;
 end;
 
 function TSemanticAnalyser.LookupViaOuterChains(const AName: string): TSymbol;
@@ -5524,7 +6121,19 @@ function TSemanticAnalyser.MemberVisibleTo(AVisibility: TMemberVisibility;
                                            AFromClass: TRecordTypeDesc): Boolean;
 var
   C: TRecordTypeDesc;
+  EffUnit: string;
 begin
+  { F1b: a generic body analysed under its declaring unit's view runs with
+    that unit's privacy context — the body was written against it, and F1
+    already treats the view's unit as current for impl-routine overload
+    filtering.  Only members the viewed unit declares get this; foreign
+    code (no view, or a view of another unit) keeps the old rule, so a
+    bare or unit-qualified access from another unit stays rejected. }
+  EffUnit := AFromUnit;
+  if (FGenericViews.Count > 0) and (FTable <> nil)
+     and (FTable.GenericViewUnit <> '')
+     and SameText(ADeclaringUnit, FTable.GenericViewUnit) then
+    EffUnit := ADeclaringUnit;
   case AVisibility of
     mvPublic, mvPublished:
       Result := True;
@@ -5533,12 +6142,12 @@ begin
       { Unit-scoped: visible to any code in the declaring unit.  A member
         whose declaring unit is unknown (empty) is treated as same-unit —
         program-scope types and pre-visibility imports must not be locked out. }
-      Result := (ADeclaringUnit = '') or SameText(ADeclaringUnit, AFromUnit);
+      Result := (ADeclaringUnit = '') or SameText(ADeclaringUnit, EffUnit);
 
     mvProtected:
       begin
         { Same unit OR AFromClass is the declaring type or a descendant of it. }
-        Result := (ADeclaringUnit = '') or SameText(ADeclaringUnit, AFromUnit);
+        Result := (ADeclaringUnit = '') or SameText(ADeclaringUnit, EffUnit);
         if not Result then
         begin
           C := AFromClass;
@@ -7886,6 +8495,7 @@ begin
         method has no vtable slot, and the descendant's own class def does not
         declare it, so the itab emitters climb Parent querying FindMethodSym. }
       RT.AddMethodSym(NewMDecl.Name, NewMDecl.ResolvedEmitName);
+      RT.AddMethodSym(InterfaceImplSignature(NewMDecl), NewMDecl.ResolvedEmitName);
       if SameText(NewMDecl.Name, 'Destroy') then
       begin
         RT.HasDestroyMethod := True;
@@ -8349,6 +8959,9 @@ var
   VarFlags:    string;
   ParentName:  string;
   ParentDesc:  TTypeDesc;
+  PropDecl:    TPropertyDecl;
+  PropInfo:    TPropertyInfo;
+  SubstName:   string;
 begin
   Result := nil;
 
@@ -8413,7 +9026,7 @@ begin
         Result.AddMethod(Result.Parent.MethodName(I),
           Result.Parent.MethodReturnTypeName(I),
           Result.Parent.MethodParamVarFlagsStr(I),
-          Result.Parent.CloneMethodParams(I));
+          Result.Parent.CloneMethodParams(I), Result.Parent.MethodResultType(I));
     end;
 
     { Register interface method names with substituted return types + var-param flags }
@@ -8430,7 +9043,60 @@ begin
       end;
       Result.AddMethod(MDecl.Name,
         SubstTypeParam(MDecl.ReturnTypeName, Templ.ParamNames, Args),
-        VarFlags, IntfParamInfosFor(MDecl, Templ.ParamNames, Args));
+        VarFlags, IntfParamInfosFor(MDecl, Templ.ParamNames, Args),
+        FTable.FindType(SubstTypeParam(MDecl.ReturnTypeName, Templ.ParamNames, Args)));
+    end;
+
+    { Register the template's own properties with substituted types.  The
+      instantiation used to copy only methods, so any property of a generic
+      interface (P.Done on IPromise<Int>) failed lookup with 'has no method
+      or property'.  Parent properties need no copy: FindProperty walks the
+      Result.Parent chain.  Accessors must be methods of the instance (same
+      check as the non-generic path); interfaces have no fields, so
+      field-backed accessors cannot exist.  Properties are compile-time
+      sugar over their accessors: they occupy no itab slots and change no
+      method-table layout. }
+    for I := 0 to Templ.IntfDef.Properties.Count - 1 do
+    begin
+      PropDecl := TPropertyDecl(Templ.IntfDef.Properties.Items[I]);
+      if Result.FindProperty(PropDecl.Name) <> nil then Continue;
+      if (PropDecl.ReadName <> '') and
+         not Result.HasMethod(PropDecl.ReadName) then
+        SemanticError(Format(
+          'Interface property ''%s.%s'': read accessor ''%s'' is not a method of the interface',
+          [ATypeName, PropDecl.Name, PropDecl.ReadName]), 0, 0);
+      if (PropDecl.WriteName <> '') and
+         not Result.HasMethod(PropDecl.WriteName) then
+        SemanticError(Format(
+          'Interface property ''%s.%s'': write accessor ''%s'' is not a method of the interface',
+          [ATypeName, PropDecl.Name, PropDecl.WriteName]), 0, 0);
+      PropInfo := TPropertyInfo.Create();
+      PropInfo.Name := PropDecl.Name;
+      SubstName := SubstTypeParam(PropDecl.TypeName, Templ.ParamNames, Args);
+      PropInfo.TypeDesc := FindTypeOrInstantiate(SubstName);
+      if PropInfo.TypeDesc = nil then
+      begin
+        PropInfo.Free();
+        SemanticError(Format(
+          'Unknown type ''%s'' for interface property ''%s.%s''',
+          [SubstName, ATypeName, PropDecl.Name]), 0, 0);
+      end;
+      { Canonical method casing — link-time symbols are case-sensitive. }
+      if PropDecl.ReadName <> '' then
+        PropInfo.ReadMethod :=
+          Result.MethodName(Result.MethodIndex(PropDecl.ReadName));
+      if PropDecl.WriteName <> '' then
+        PropInfo.WriteMethod :=
+          Result.MethodName(Result.MethodIndex(PropDecl.WriteName));
+      PropInfo.IndexParamName := PropDecl.IndexParamName;
+      if PropDecl.IndexTypeName <> '' then
+      begin
+        SubstName := SubstTypeParam(PropDecl.IndexTypeName,
+          Templ.ParamNames, Args);
+        PropInfo.IndexTypeDesc := FindTypeOrInstantiate(SubstName);
+      end;
+      PropInfo.IsDefault := PropDecl.IsDefault;
+      Result.AddProperty(PropInfo);
     end;
 
     { Register the instantiation for codegen }
@@ -9070,7 +9736,17 @@ begin
     declarations, transferring the body so AnalyseMethodBodies can process it. }
   LinkClassMethodImpls(ABlock);
   LinkGenericClassMethodImpls(ABlock);
-  CheckClassMethodsImplemented(ABlock);
+  if FToolingMode then
+  begin
+    try
+      CheckClassMethodsImplemented(ABlock);
+    except
+      on E: ESemanticError do
+        ;
+    end;
+  end
+  else
+    CheckClassMethodsImplemented(ABlock);
   RepairEarlyGenericInstances();
   { Register standalone proc/func signatures before class method bodies so that
     methods can call free functions declared in the same block. }
@@ -11015,9 +11691,21 @@ var
 begin
   Result := '';
   if (ASym = nil) or not ASym.IsGlobal or (ASym.Kind <> skVariable) or
-     ASym.IsClassVar or ASym.IsThreadVar or (ASym.OwningUnit = '') then
+     ASym.IsClassVar or (ASym.OwningUnit = '') then
     Exit;
-  if not AQualified and (FContestedGlobals.IndexOf(ASym.Name) < 0) then
+  { F1b: an implementation-section variable of the unit whose generic is
+    being viewed is never addressable by its bare name outside that unit
+    (its scope is popped; the uses chain never sees it), so the analysed
+    node takes the owner-prefixed link name up front — the same rewrite a
+    contested global gets.  The definition side already emits that name
+    (GlobalSymName), so the cross-unit reference links.  Interface
+    globals keep the old path: they still resolve through the table at
+    codegen time. }
+  if not AQualified and (FContestedGlobals.IndexOf(ASym.Name) < 0)
+     and not ((FGenericViews.Count > 0) and (FTable <> nil)
+       and ASym.IsImplPrivate
+       and (FTable.GenericViewUnit <> '')
+       and SameText(ASym.OwningUnit, FTable.GenericViewUnit)) then
     Exit;
   { an unmangled RTL unit's var keeps its bare symbol }
   if MangleUnitPrefix(ASym.OwningUnit) = '' then
@@ -11031,6 +11719,10 @@ begin
     Alias.IsGlobal := True;
     Alias.IsWeak := ASym.IsWeak;
     Alias.IsUnretained := ASym.IsUnretained;
+    { a threadvar's alias is a threadvar of the same kind: the backends
+      address it through the thread-local model, not as a plain global }
+    Alias.IsThreadVar := ASym.IsThreadVar;
+    Alias.IsNativeTLS := ASym.IsNativeTLS;
     if FTable.DefineGlobal(Alias) then
     begin
       { DefineGlobal stamps the unit being analysed; the alias must carry no
@@ -11655,6 +12347,9 @@ begin
           FDecl.IsWeak := True;
         if HasUnretainedAttribute(FDecl.Attributes) then
           FDecl.IsUnretained := True;
+        if HasNativeTLSAttribute(FDecl.Attributes) then
+          SemanticError('[NativeTLS] can only be applied to a threadvar',
+            FDecl.Line, FDecl.Col);
       end;
       CheckedRegisterGeneric(TD);
       Continue;
@@ -11964,7 +12659,7 @@ begin
           IntfDesc.AddMethod(IntfDesc.Parent.MethodName(J),
             IntfDesc.Parent.MethodReturnTypeName(J),
             IntfDesc.Parent.MethodParamVarFlagsStr(J),
-            IntfDesc.Parent.CloneMethodParams(J));
+            IntfDesc.Parent.CloneMethodParams(J), IntfDesc.Parent.MethodResultType(J));
       end;
       for J := 0 to ITD.Methods.Count - 1 do
       begin
@@ -11978,7 +12673,7 @@ begin
                             else VarFlags := VarFlags + '0';
         end;
         IntfDesc.AddMethod(MDecl.Name, MDecl.ReturnTypeName, VarFlags,
-          IntfParamInfosFor(MDecl, nil, nil));
+          IntfParamInfosFor(MDecl, nil, nil), FTable.FindType(MDecl.ReturnTypeName));
       end;
       { Register interface properties.  Accessors must be methods of the
         interface itself (or an inherited one) — interfaces have no fields,
@@ -12277,6 +12972,14 @@ begin
           else if MDecl.IsOverride then
           begin
             Slot := RT.FindVTableSlot(MangledKey);
+            { FX2 (lsc/plan/sql-fix): a bare `override` (no `overload`
+              directive) of one member of an inherited overload group
+              keys by plain name, while the base slots are keyed
+              name$sig. Fall back to the signature key so cross-unit
+              overrides match the slot they override. }
+            if (Slot < 0) and (not MDecl.IsOverload) then
+              Slot := RT.FindVTableSlot(
+                MDecl.Name + '$' + MangleParamSig(MDecl));
             if Slot < 0 then
             begin
               ParentSym := FTable.Lookup('TObject');
@@ -12332,6 +13035,9 @@ begin
           Format('Unknown type ''%s'' for field', [FDecl.TypeName]),
           FDecl.Line, FDecl.Col);
       FDecl.ResolvedType := FldType;
+      if HasNativeTLSAttribute(FDecl.Attributes) then
+        SemanticError('[NativeTLS] can only be applied to a threadvar',
+          FDecl.Line, FDecl.Col);
       { Resolve [Weak] on fields.  Same type constraint as local vars. }
       if HasWeakAttribute(FDecl.Attributes) then
       begin
@@ -12441,7 +13147,13 @@ begin
           backend that later has to name it from a DESCENDANT's itab (the
           descendant may be in another unit and never see this AST). }
         if RT <> nil then
+        begin
           RT.AddMethodSym(MDecl.Name, MDecl.ResolvedEmitName);
+          if MDecl.IsAbstract then
+            RT.AddMethodSym(InterfaceImplSignature(MDecl), '_AbstractMethodError')
+          else if not MDecl.IsStatic then
+            RT.AddMethodSym(InterfaceImplSignature(MDecl), MDecl.ResolvedEmitName);
+        end;
 
         { Resolve method-level custom attributes and reify them.  The name
           must resolve to a TCustomAttribute descendant (the [Weak] field
@@ -12523,6 +13235,10 @@ begin
         if MDecl.IsVirtual or MDecl.IsOverride or MDecl.IsConstructor then
         begin
           MDecl.VTableSlot := RT.FindVTableSlot(MangledKey);
+          if (MDecl.VTableSlot < 0) and MDecl.IsOverride and
+            (not MDecl.IsOverload) then
+            MDecl.VTableSlot := RT.FindVTableSlot(
+              MDecl.Name + '$' + MangleParamSig(MDecl));
           if MDecl.IsOverride and (MDecl.VTableSlot < 0) then
             SemanticError(
               Format('Method ''%s'' marked override but no matching virtual base method found',
@@ -12732,6 +13448,10 @@ begin
         for J := 0 to IntfDesc.MethodCount() - 1 do
         begin
           Key := IntfDesc.MethodName(J);
+          if (IntfDesc.MethodNameCount(Key) > 1) and
+             (RT.InterfaceImpl(IntfDesc, J) = '') then
+            SemanticError(Format('Class ''%s'' does not implement ''%s'' from interface ''%s''',
+              [TD.Name, IntfDesc.MethodSignature(J), IntfName]), TD.Line, TD.Col);
           if RT.FindField(Key) = nil then
           begin
             { Check method exists in class — search method list }
@@ -12836,7 +13556,19 @@ begin
     else
       Continue;
     for J := 0 to Methods.Count - 1 do
-      AnalyseMethodDecl(TMethodDecl(Methods.Items[J]), RT);
+    begin
+      if FToolingMode then
+      begin
+        try
+          AnalyseMethodDecl(TMethodDecl(Methods.Items[J]), RT);
+        except
+          on E: ESemanticError do
+            ;
+        end;
+      end
+      else
+        AnalyseMethodDecl(TMethodDecl(Methods.Items[J]), RT);
+    end;
   end;
 end;
 
@@ -14600,12 +15332,31 @@ begin
       FCurrentMethodDecl  := nil;
       FInNestedOfMethod   := True;
       try
-        AnalyseStandaloneDecl(ADecl);
+        if FToolingMode then
+        begin
+          try
+            AnalyseStandaloneDecl(ADecl);
+          except
+            on E: ESemanticError do
+              ;
+          end;
+        end
+        else
+          AnalyseStandaloneDecl(ADecl);
       finally
         FCurrentClass       := SavedClass;
         FCurrentMethodOwner := SavedMethodOwner;
         FCurrentMethodDecl  := SavedMethodDecl;
         FInNestedOfMethod   := False;
+      end;
+    end
+    else if FToolingMode then
+    begin
+      try
+        AnalyseStandaloneDecl(ADecl);
+      except
+        on E: ESemanticError do
+          ;
       end;
     end
     else
@@ -15445,6 +16196,7 @@ begin
           Decl.Line, Decl.Col);
       Decl.IsUnretained := True;
     end;
+    ResolveNativeTLS(Decl);
 
     { Depth 2 = inside the top-level program block — these are global variables. }
     Decl.IsGlobal := (FScopeDepth = 1);  { depth 1 = main program block (global scope) }
@@ -15502,6 +16254,7 @@ begin
       Sym.IsGlobal    := Decl.IsGlobal;
       Sym.IsThreadVar := Decl.IsThreadVar;
       Sym.IsTypedConst := Decl.IsTypedConst;
+      Sym.IsNativeTLS := Decl.IsNativeTLS;
       if not FTable.Define(Sym) then
       begin
         Sym.Free();
@@ -16199,12 +16952,32 @@ procedure TSemanticAnalyser.AnalyseStmts(ABlock: TBlock);
 var
   I:         Int;
   PrevBlock: TBlock;
+  SavedLine, SavedCol, SavedDepth: Int;
 begin
   PrevBlock := FCurrentLocalBlock;
   FCurrentLocalBlock := ABlock;
   try
     for I := 0 to ABlock.Stmts.Count - 1 do
-      AnalyseStmt(TASTStmt(ABlock.Stmts.Items[I]));
+    begin
+      if FToolingMode then
+      begin
+        SavedLine := FUseLine;
+        SavedCol := FUseCol;
+        SavedDepth := FUseViewDepth;
+        try
+          AnalyseStmt(TASTStmt(ABlock.Stmts.Items[I]));
+        except
+          on E: ESemanticError do
+          begin
+            FUseLine := SavedLine;
+            FUseCol := SavedCol;
+            FUseViewDepth := SavedDepth;
+          end;
+        end;
+      end
+      else
+        AnalyseStmt(TASTStmt(ABlock.Stmts.Items[I]));
+    end;
   finally
     FCurrentLocalBlock := PrevBlock;
   end;
@@ -17174,7 +17947,7 @@ begin
     XRecv := TFieldAssignment(AStmt).RecordName;
     XMember := TFieldAssignment(AStmt).FieldName;
     AnalyseFieldAssignment(TFieldAssignment(AStmt));
-    if (FXref <> nil) and (TFieldAssignment(AStmt).MemberLine > 0) then
+    if ((FXref <> nil) or (FToolingFacts <> nil)) and (TFieldAssignment(AStmt).MemberLine > 0) then
     begin
       NoteMemberXref(TFieldAssignment(AStmt).MemberLine, TFieldAssignment(AStmt).MemberCol, XMember,
         XrefReceiverType(TFieldAssignment(AStmt).ObjExpr, XRecv), TFieldAssignment(AStmt).FieldInfo, nil);
@@ -17189,7 +17962,7 @@ begin
     XRecv := TMethodCallStmt(AStmt).ObjectName;
     XMember := TMethodCallStmt(AStmt).Name;
     AnalyseMethodCall(TMethodCallStmt(AStmt));
-    if FXref <> nil then
+    if (FXref <> nil) or (FToolingFacts <> nil) then
     begin
       XCall := TMethodCallStmt(AStmt);
       if XCall.IsProcFieldCall then
@@ -18945,8 +19718,58 @@ begin
   end;
 end;
 
+function TSemanticAnalyser.SelectInterfaceOverload(AIntf: TInterfaceTypeDesc;
+  const AName: string; AArgs: TObjectList; ALine, ACol: Int): string;
+var
+  Candidates, Params: TObjectList;
+  Seen: TStringList;
+  Decl, Best: TMethodDecl;
+  Par: TMethodParam;
+  Info: TIntfParamInfo;
+  I, J: Int;
+  Key: string;
+begin
+  Candidates := TObjectList.Create(True);
+  Seen := TStringList.Create();
+  try
+    for I := 0 to AIntf.MethodCount() - 1 do
+    begin
+      if not SameText(AIntf.MethodName(I), AName) then Continue;
+      Params := AIntf.MethodParams(I);
+      if Params = nil then Continue;
+      Decl := TMethodDecl.Create();
+      Decl.Name := AName;
+      Decl.VTableSlot := I;
+      for J := 0 to Params.Count - 1 do
+      begin
+        Info := TIntfParamInfo(Params.Items[J]);
+        Par := TMethodParam.Create();
+        Par.ResolvedType := ResolveIntfParam(Info);
+        Par.TypeName := Info.TypeName;
+        Par.IsVarParam := Info.IsVar;
+        Par.IsConstParam := Info.IsConst;
+        Par.IsOpenArray := Info.IsOpenArray;
+        Par.HasDefault := Info.DefaultParam <> nil;
+        Decl.Params.Add(Par);
+      end;
+      Key := AIntf.MethodSignature(I);
+      if Seen.IndexOf(Key) < 0 then
+      begin
+        Seen.Add(Key);
+        Candidates.Add(Decl);
+      end;
+    end;
+    Best := ResolveOverloadInGroup(Candidates, AName, AArgs.Count, AArgs,
+      ALine, ACol, '');
+    Result := AIntf.MethodSignature(Best.VTableSlot);
+  finally
+    Seen.Free();
+    Candidates.Free();
+  end;
+end;
+
 procedure TSemanticAnalyser.ValidateIntfMethodVarArgs(AArgs: TObjectList;
-  AIntf: TInterfaceTypeDesc; const AName: string; ALine, ACol: Int);
+  AIntf: TInterfaceTypeDesc; var AName: string; ALine, ACol: Int);
 var
   I: Int;
   MIdx: Int;
@@ -18955,14 +19778,16 @@ var
   Slot: TASTExpr;
   ParT: TTypeDesc;
 begin
-  { A '->' lambda argument was deferred (AnalyseArgSlot): type it from the
-    declared parameter -- the one place an interface call knows them -- or
+  { Resolve the complete overload before contextualising a deferred lambda.
+    Type it from the selected interface parameter or
     let it fail with the ordinary "Cannot infer" diagnostic. }
   if AIntf <> nil then
   begin
+    if AIntf.MethodNameCount(AName) > 1 then
+      AName := SelectInterfaceOverload(AIntf, AName, AArgs, ALine, ACol);
     MIdx := AIntf.MethodIndex(AName);
     Params := nil;
-    if (MIdx >= 0) and (AIntf.MethodNameCount(AName) = 1) then
+    if MIdx >= 0 then
       Params := AIntf.MethodParams(MIdx);
     for I := 0 to AArgs.Count - 1 do
       if IsPendingArrow(TASTExpr(AArgs.Items[I])) then
@@ -18997,11 +19822,9 @@ begin
     does (BUG-20261004-intf-call-args-unchecked): only the var flags were
     checked, so G.Scale(2, 4) against Scale(D: Double; N: Integer) passed 2
     in an integer register to a callee reading a float one.  The resolved
-    types also drive the backends' argument classification.  A method name
-    registered twice (a redeclared inherited method) is left to the var
-    check above, as is a parameter whose type cannot be resolved here. }
+    types also drive the backends' argument classification. }
   Params := AIntf.MethodParams(MIdx);
-  if (Params = nil) or (AIntf.MethodNameCount(AName) <> 1) then
+  if Params = nil then
     Exit;
   if AArgs.Count > Params.Count then
     SemanticError(Format(
@@ -20403,31 +21226,31 @@ begin
   end;
 end;
 
+procedure TSemanticAnalyser.AppendDefaultArg(AArgs: TObjectList;
+  Par: TMethodParam; const AContext: string; ALine, ACol: Int);
+begin
+  if Par.DefaultValue = nil then
+    SemanticError(
+      Format('No default value for parameter ''%s'' of ''%s''',
+        [Par.ParamName, AContext]), ALine, ACol);
+  FXrefSuspended := FXrefSuspended + 1;
+  try
+    AnalyseDefaultValueExpr(Par, AContext, ALine, ACol);
+  finally
+    FXrefSuspended := FXrefSuspended - 1;
+  end;
+  AArgs.Add(CloneDefaultExprNode(Par.DefaultValue));
+end;
+
 procedure TSemanticAnalyser.AppendDefaultArgs(AArgs: TObjectList;
   ADecl: TMethodDecl; const AContext: string; ALine, ACol: Int);
 var
-  I:        Int;
-  Par:      TMethodParam;
-  CloneEx:  TASTExpr;
+  I: Int;
 begin
   if ADecl = nil then Exit;
   for I := AArgs.Count to ADecl.Params.Count - 1 do
-  begin
-    Par := TMethodParam(ADecl.Params.Items[I]);
-    if Par.DefaultValue = nil then
-      SemanticError(
-        Format('No default value for parameter ''%s'' of ''%s''',
-          [Par.ParamName, AContext]),
-        ALine, ACol);
-    FXrefSuspended := FXrefSuspended + 1;
-    try
-      AnalyseDefaultValueExpr(Par, AContext, ALine, ACol);
-    finally
-      FXrefSuspended := FXrefSuspended - 1;
-    end;
-    CloneEx := CloneDefaultExprNode(Par.DefaultValue);
-    AArgs.Add(CloneEx);
-  end;
+    AppendDefaultArg(AArgs, TMethodParam(ADecl.Params.Items[I]), AContext,
+      ALine, ACol);
 end;
 
 { After overload resolution: any bracket-literal argument matched against a
@@ -21035,12 +21858,17 @@ begin
     covers nil-literal, class subtypes, untyped-Pointer compatibility,
     enum/integer crossover, procedural-type signature compatibility,
     and similar.  Cost 1 (widening). }
+  Inc(FSuppressToolingDiag);
   try
-    CheckTypesMatch(AParam, AArg, '', 0, 0);
-    Result := 1;
-  except
-    on E: ESemanticError do
-      Result := 0;
+    try
+      CheckTypesMatch(AParam, AArg, '', 0, 0);
+      Result := 1;
+    except
+      on E: ESemanticError do
+        Result := 0;
+    end;
+  finally
+    Dec(FSuppressToolingDiag);
   end;
 end;
 
@@ -21094,7 +21922,16 @@ end;
 
 function TSemanticAnalyser.IsVisibleOverloadCand(ACand: TMethodDecl;
   const AWinUnit: string): Boolean;
+var
+  EffUnit: string;
 begin
+  { Inside a generic view an implementation-section routine of the VIEWED
+    unit is visible (F1): the view analyses the declaring unit's bodies, so
+    its unit is the "current" one for the privacy check below. }
+  EffUnit := FCurrentUnitName;
+  if (FGenericViews.Count > 0) and (FTable <> nil) and
+     (FTable.GenericViewUnit <> '') then
+    EffUnit := FTable.GenericViewUnit;
   { Impl-only (implementation-section) routines are PRIVATE to their unit.
     When several units each declare a same-named private helper (e.g.
     DiagAbort in both blaise_arc and blaise_exc), only the one owned by the
@@ -21102,8 +21939,8 @@ begin
     visible here and must not count toward ambiguity.  Routines exported
     from an interface (IsImplOnly=False) remain globally visible as before. }
   if ACand.IsImplOnly and (ACand.OwningUnit <> '') and
-     (FCurrentUnitName <> '') and
-     not SameText(ACand.OwningUnit, FCurrentUnitName) then
+     (EffUnit <> '') and
+     not SameText(ACand.OwningUnit, EffUnit) then
     Exit(False);
   if (AWinUnit <> '') and not SameText(ACand.OwningUnit, AWinUnit) then
     Exit(False);
@@ -24469,7 +25306,7 @@ begin
   begin
     SetUsePos(AExpr.Line, AExpr.Col);
   end;
-  if FXref = nil then
+  if (FXref = nil) and (FToolingFacts = nil) then
   begin
     Result := Self.AnalyseExprCore(AExpr);
     Self.NoteRoutineUse(AExpr);
