@@ -29,10 +29,14 @@ fibres sees the per-thread behaviour described below unchanged.  A threadvar
 declared `[NativeTLS]` stays per OS thread; the runtime's own state (the
 allocator, the exception chain, the thread-exit lists, the active-context
 pointer) is declared that way because it runs where no context exists.  The
-mechanism and the contract are in `runtime-abi.adoc`.  Only the x86-64 native
-backend on Linux and FreeBSD generates this today; on the other targets a
-threadvar is still per OS thread, so two fibres on one thread share it.  The
-statements below about a thread's copy read as "the copy of the thread's root
+mechanism and the contract are in `runtime-abi.adoc`.  The native backends
+generate this on x86-64 ELF (Linux, FreeBSD), x86-64 PE (Windows) and arm64
+Mach-O (macOS).  No target keeps a per-thread `threadvar` by default: the arm64
+backend refuses a `threadvar` on an ELF arm64 target (`linux-arm64`,
+`freebsd-arm64`) with a "not yet" error rather than emit the Mach-O sequence
+there, so a program either gets fibre-local semantics or does not compile.
+`linux-i386` has no native backend source and was not checked.  The statements below about a
+thread's copy read as "the copy of the thread's root
 context, or of a fibre's context, whichever is active".
 
 *Initialised threadvars:* a threadvar may carry an initialiser, exactly as a
@@ -121,7 +125,12 @@ a `__thread_vars` descriptor whose thunk returns the calling thread's address
 of its storage in `__thread_data` / `__thread_bss`.  The storage has the
 layout a plain global of the same type would have (an interface is one
 16-byte obj + itab block), so every access path is shared with ordinary
-globals.
+globals.  A `[NativeTLS]` threadvar uses the descriptor call as is.  Any other threadvar adds the active
+context's `SlotPointer` to the address of the same storage label, so it is a
+fibre-local slot (`native-target-architecture.adoc`, "Fibre-local threadvars on
+arm64 (Mach-O)").  The PE x86-64 backend does the same with the TEB's TLS
+array (`native-target-architecture.adoc`, "Fibre-local threadvars on x86-64
+(PE: Windows)").
 
 *Unit interface serialisation:* The `IsThreadVar` flag is serialised through
 `.bif` files so that importing units correctly mark symbols as thread-local.
