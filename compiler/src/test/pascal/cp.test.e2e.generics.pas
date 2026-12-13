@@ -56,6 +56,13 @@ type
       method and its instance method do not shadow the globals
       (BUG-20261203-generic-func-inherits-method-context) }
     procedure TestRun_GenericFunc_BareNamesFromTemplateContext;
+    { a generic class method and a generic free routine declared in a unit
+      can call a free routine that the unit declares only in its
+      implementation section, when instantiated from another unit; two
+      units with the same implementation-routine name do not clash, an
+      overloaded implementation routine resolves, and a private method of
+      the generic class stays callable from its other methods (F1) }
+    procedure TestRun_GenericBodyCallsDefiningUnitImplRoutine;
     { A constraint violation on a template declared in a unit is reported
       at the program's line, in the program -- not at that line "in" the
       template's unit (BUG-20261120-constraint-error-no-location) }
@@ -2543,6 +2550,94 @@ begin
   AssertRunsOnAll(Src,
     'global direct' + LE + '5' + LE + 'global direct' + LE + '5' + LE +
     'global direct' + LE + '5' + LE, 0);
+end;
+
+procedure TE2EGenericsTests.TestRun_GenericBodyCallsDefiningUnitImplRoutine;
+const
+  UA = '''
+    unit f1impla;
+    interface
+    type TBox<T> = class
+      private
+        procedure Priv(X: Int);
+      public
+        procedure Run(X: T);
+        function RunO(X, Y: Int): Int;
+      end;
+    function BoxId<T>(X: T): T;
+    implementation
+    procedure Helper(X: Int);
+    begin WriteLn('a:', X); end;
+    procedure HelperO(X: Int); overload;
+    begin WriteLn('a1:', X); end;
+    procedure HelperO(X, Y: Int); overload;
+    begin WriteLn('a2:', X + Y); end;
+    procedure TBox<T>.Priv(X: Int);
+    begin Helper(X * 10); end;
+    procedure TBox<T>.Run(X: T);
+    begin Helper(1); Priv(2); HelperO(3); end;
+    function TBox<T>.RunO(X, Y: Int): Int;
+    begin HelperO(X, Y); Result := X - Y; end;
+    function BoxId<T>(X: T): T;
+    begin Helper(4); Result := X; end;
+    end.
+    ''';
+  UB = '''
+    unit f1implb;
+    interface
+    type TOther<T> = class
+      procedure Go(X: T);
+    end;
+    implementation
+    procedure Helper(X: Int);
+    begin WriteLn('b:', X); end;
+    procedure TOther<T>.Go(X: T);
+    begin Helper(7); end;
+    end.
+    ''';
+  PSrc = '''
+    program P;
+    uses f1impla, f1implb;
+    var B: TBox<Int>; O: TOther<Int>;
+    begin
+      B := TBox<Int>.Create();
+      B.Run(0);
+      WriteLn(B.RunO(9, 4));
+      WriteLn(BoxId<Int>(42));
+      O := TOther<Int>.Create();
+      O.Go(0);
+      B.Free(); O.Free()
+    end.
+    ''';
+  Expected = 'a:1' + LE + 'a:20' + LE + 'a1:3' + LE + 'a2:13' + LE +
+    '5' + LE + 'a:4' + LE + '42' + LE + 'b:7' + LE;
+var
+  Output: string;
+  RCode: Int;
+  Ok: Boolean;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  WriteScratchUnit(UA);
+  WriteScratchUnit(UB);
+  { Start cold even on a rerun: leftover unit objects from an earlier run
+    would put this compile on the warm path (see below). }
+  DeleteScratchFile('f1impla.o');
+  DeleteScratchFile('f1implb.o');
+  Ok := CompileAndRunInScratch(PSrc, Output, RCode);
+  AssertTrue('compile+run: ' + Output, Ok);
+  AssertEquals('exit code', 0, RCode);
+  AssertEquals('impl-routine calls from generic bodies', Expected, Output);
+  { Drop the cached unit objects so the --debug build also compiles the
+    units from source.  A warm build loads the units from their cached
+    .bif, which carries no implementation-section routine declarations,
+    so the generic bodies cannot resolve them there — that path needs a
+    .bif format change (F1 STOP, reported; not implemented here). }
+  DeleteScratchFile('f1impla.o');
+  DeleteScratchFile('f1implb.o');
+  Ok := CompileAndRunInScratchDebug(PSrc, Output, RCode);
+  AssertTrue('--debug compile+run: ' + Output, Ok);
+  AssertEquals('--debug exit code (output: ' + Output + ')', 0, RCode);
+  AssertTrue('--debug no leak report, got: ' + Output, Pos('leak', Output) < 0);
 end;
 
 initialization
