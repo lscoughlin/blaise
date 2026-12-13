@@ -30,6 +30,7 @@ type
   published
     { every ready fiber runs to its next suspension, and the call returns }
     procedure TestRunReady_RunsSpawnedFibers;
+    procedure TestRunReady_FromAnotherPoolLeavesDefaultQueueAlone;
     { a fiber that yields runs again on the next call, not in this one }
     procedure TestRunReady_YieldingFiberRunsOnTheNextCall;
     { a sleeping fiber is left for later; it runs once its deadline passes }
@@ -198,6 +199,42 @@ begin
   AssertTrue('b done', B.State = fsDone);
   AssertEquals('none live', 0, SchedulerLiveCount());
   AssertEquals('none ready', 0, FiberReadyCount());
+end;
+
+var
+  GNestedHostRun: Int;
+  GDefaultFiberRuns: Int;
+
+procedure TryHostRunFromPrivatePool(AArg: Pointer);
+begin
+  GNestedHostRun := FiberRunReady();
+end;
+
+procedure CountDefaultFiberRun(AArg: Pointer);
+begin
+  Inc(GDefaultFiberRuns);
+end;
+
+procedure TFiberHostTests.TestRunReady_FromAnotherPoolLeavesDefaultQueueAlone;
+var
+  Pool: TSchedPool;
+begin
+  GNestedHostRun := -1;
+  GDefaultFiberRuns := 0;
+  SpawnFiber(@CountDefaultFiberRun, nil);
+  Pool := TSchedPool.Create();
+  Pool.Start(1, False);
+  try
+    Pool.Spawn(@TryHostRunFromPrivatePool, nil, 0);
+    Pool.Run();
+    AssertEquals('the private-pool fiber cannot drive the host loop', 0,
+      GNestedHostRun);
+    AssertEquals('the default fiber remains queued', 0, GDefaultFiberRuns);
+  finally
+    Pool.Shutdown();
+  end;
+  AssertEquals('the host loop still runs the default fiber', 1, FiberRunReady());
+  AssertEquals('the default fiber ran only once', 1, GDefaultFiberRuns);
 end;
 
 procedure TFiberHostTests.TestRunReady_YieldingFiberRunsOnTheNextCall;
