@@ -1414,6 +1414,18 @@ begin
     Exit;
   end;
 
+  { Re-check the cancel AFTER publishing PK_PARKING (card B5c).  The caller
+    tested CancelPending before the commit; a FiberCancel in between saw
+    State <> fsBlocked and relied on this re-check or on the PK_PARKING it
+    finds (it resumes whenever ParkState <> PK_RUNNING).  Withdraw the park
+    and raise rather than sleep on a wake nobody will send. }
+  if CancelPending(T) then
+  begin
+    T.ParkState := PK_RUNNING;
+    ObserveCancel(T);
+    Exit;
+  end;
+
   T.State := fsBlocked;
   T.Fib^.ParkAs := FST_BLOCKED;
   FiberSwitch(T.Fib, W.SchedFib);
@@ -1439,6 +1451,14 @@ begin
   { Commit to parking exactly as FiberParkCurrent does; a notification that
     raced in ends the wait without parking (and without touching the heap). }
   if not _AtomicCASPtr(@T.ParkState, Pointer(PK_RUNNING), Pointer(PK_PARKING)) then
+  begin
+    T.ParkState := PK_RUNNING;
+    ObserveCancel(T);
+    Exit(True);
+  end;
+
+  { Re-check the cancel after publishing PK_PARKING; see FiberParkCurrent. }
+  if CancelPending(T) then
   begin
     T.ParkState := PK_RUNNING;
     ObserveCancel(T);
@@ -1686,8 +1706,17 @@ begin
 
   { A fiber parked on a sync primitive (fsBlocked) must be woken so it observes
     the cancellation at its suspension point.  FiberResume is thread-safe and
-    idempotent via the park handshake. }
-  if ATask.State = fsBlocked then
+    idempotent via the park handshake.
+
+    A fibre may be committing to park right now: it checked CancelPending
+    (clear) and has published PK_PARKING but not yet fsBlocked.  The state
+    word, not fsBlocked, tells whether a park has been committed; resuming
+    whenever it is not PK_RUNNING reaches that fibre, which re-checks the
+    cancel after its commit (FiberParkCurrent*) and so cannot sleep on a lost
+    wake.  The fence orders the Cancelled store before the ParkState load (a
+    Dekker pair with the park CAS).  Card B5c. }
+  _AtomicAddInt64(@ATask.ParkState, 0);
+  if (ATask.State = fsBlocked) or (ATask.ParkState <> PK_RUNNING) then
   begin
     FiberResume(ATask);
     if not ATask.Pool.Multicore then
@@ -1745,9 +1774,11 @@ begin
   { Publish the re-arm before any wake, as FiberCancel publishes Cancelled. }
   ATask.CancelDelivered := False;
 
-  { Same wake routes as FiberCancel: a fibre parked on a sync primitive is
-    resumed; a sleeper is pulled from its owning worker's timer heap. }
-  if ATask.State = fsBlocked then
+  { Same wake routes as FiberCancel (a fibre committing to park included): a
+    fibre parked on a sync primitive is resumed; a sleeper is pulled from its
+    owning worker's timer heap. }
+  _AtomicAddInt64(@ATask.ParkState, 0);
+  if (ATask.State = fsBlocked) or (ATask.ParkState <> PK_RUNNING) then
   begin
     FiberResume(ATask);
     if not ATask.Pool.Multicore then
