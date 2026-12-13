@@ -19,12 +19,13 @@
   NATIVE BACKEND ONLY (Net.Tcp -> async.io -> async.fibers).  Self-registers
   via the initialization section. }
 
+{ Every server binds an ephemeral loopback port (PickPort, from Test.Ports), never a fixed one, because several gates run on one host at once. }
 unit NetTcp.Tests;
 
 interface
 
 uses
-  blaise.testing, SysUtils, Net.Tcp, async.fibers, Net.Sockets;
+  blaise.testing, SysUtils, Net.Tcp, async.fibers, Net.Sockets, Test.Ports;
 
 type
   TNetTcpTests = class(TTestCase)
@@ -112,11 +113,19 @@ begin
 end;
 
 procedure TNetTcpTests.TestClientServerEcho;
-const
-  PORT = 29401;
+var
+  PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
 begin
-  GServer := TTcpServer.Create(PORT);
-  AssertTrue('server start', GServer.Start());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    GServer := TTcpServer.Create(PORT);
+    Started := GServer.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('server start', Started);
   GHandler := TLineEchoHandler.Create();
   GPort := PORT;
   GResult := '';
@@ -136,13 +145,21 @@ end;
 
 procedure TNetTcpTests.TestConcurrentClients;
 const
-  PORT = 29402;
   NCLIENTS = 8;
 var
+  PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
   I, Cnt: Int;
 begin
-  GServer := TTcpServer.Create(PORT);
-  AssertTrue('server start', GServer.Start());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    GServer := TTcpServer.Create(PORT);
+    Started := GServer.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('server start', Started);
   GHandler := TLineEchoHandler.Create();
   GPort := PORT;
   GResult := '';
@@ -179,11 +196,19 @@ begin
 end;
 
 procedure TNetTcpTests.TestGracefulStop;
-const
-  PORT = 29403;
+var
+  PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
 begin
-  GServer := TTcpServer.Create(PORT);
-  AssertTrue('server start', GServer.Start());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    GServer := TTcpServer.Create(PORT);
+    Started := GServer.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('server start', Started);
   GHandler := TLineEchoHandler.Create();
   GResult := '';
 
@@ -279,11 +304,19 @@ begin
 end;
 
 procedure TNetTcpTests.TestWrite_PeerClosed_ClientSide;
-const
-  PORT = 29404;
+var
+  PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
 begin
-  GServer := TTcpServer.Create(PORT);
-  AssertTrue('server start', GServer.Start());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    GServer := TTcpServer.Create(PORT);
+    Started := GServer.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('server start', Started);
   GHandler := TCloseHandler.Create();
   GPort := PORT;
   GResult := '';
@@ -299,11 +332,19 @@ begin
 end;
 
 procedure TNetTcpTests.TestWrite_PeerClosed_ServerSide;
-const
-  PORT = 29405;
+var
+  PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
 begin
-  GServer := TTcpServer.Create(PORT);
-  AssertTrue('server start', GServer.Start());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    GServer := TTcpServer.Create(PORT);
+    Started := GServer.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('server start', Started);
   GHandler := TWriteUntilFailHandler.Create();
   GPort := PORT;
   GResult := '';
