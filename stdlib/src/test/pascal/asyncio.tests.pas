@@ -25,6 +25,7 @@ uses
 type
   TAsyncIoTests = class(TTestCase)
   published
+    procedure TestTimedReadAfterSkippedPark;
     procedure TestSocketPair_SendRecvRoundTrip;
     procedure TestLoopback_AcceptConnect;
     procedure TestDeadline_Expires_ReturnsTimedOut;
@@ -218,6 +219,36 @@ begin
   ResetScheduler();
   c_close_fd(GPairA);
   c_close_fd(GPairB);
+end;
+
+procedure ReadAfterPendingWake(AArg: Pointer);
+var
+  Buf: array[0..3] of Byte;
+  N: Int64;
+begin
+  FiberResume(CurrentFiberTask());
+  N := FiberRecvT(GPairA, @Buf[0], Length(Buf), 2000);
+  if N = Length(Buf) then
+    GIoLog := GIoLog + 'recv:' + BufToStr(Buf, Int32(N)) + ' ';
+end;
+
+procedure TAsyncIoTests.TestTimedReadAfterSkippedPark;
+begin
+  AssertTrue('socketpair', MakePair(GPairA, GPairB));
+  SetNonBlocking(GPairA);
+  SetNonBlocking(GPairB);
+  GIoLog := '';
+  try
+    SpawnFiber(@ReadAfterPendingWake, nil);
+    SpawnFiber(@PairSender, nil);
+    RunScheduler();
+    AssertEquals('the timed read survives skipping the first park',
+      'sent4 recv:ping ', GIoLog);
+  finally
+    ResetScheduler();
+    c_close_fd(GPairA);
+    c_close_fd(GPairB);
+  end;
 end;
 
 { --- blocking fallback (no scheduler) --------------------------------------- }
