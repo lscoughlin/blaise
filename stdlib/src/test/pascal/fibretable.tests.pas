@@ -46,6 +46,7 @@ type
     procedure TestRawPthreadRootPublishedWhileAlive;
     procedure TestTThreadRootPublishedWhileAlive;
     procedure TestDetachThenReattachGivesNewEntry;
+    procedure TestSchedulerInSubmissionContextKeepsRootEntry;
   end;
 
 implementation
@@ -1055,6 +1056,73 @@ begin
   Th.WaitFor();
   Th.Free();
   RtCheckGone(GRtId2, GRtTid, 'after exit');
+  RtCheckAllEven();
+  AssertEquals('first failure', '', GFail);
+end;
+
+{ A scheduler created inside an executor submission: RunSubmission installs a
+  fresh non-root context, and a pool worker run there calls FiberCreateMain.
+  The thread's live root entry must stay published and owned by the root (it
+  used to be replaced and removed while the root context still pointed at it,
+  so the thread-exit teardown removed it a second time, after the table had
+  handed it to another fibre: that entry then read as Free with Id 0). }
+var
+  GSubId: UInt64;
+  GSubRootEntry: Pointer;
+  GSubMainEntry: Pointer;
+
+type
+  TSubThread = class(TThread)
+  protected
+    procedure Execute; override;
+  end;
+
+procedure TSubThread.Execute;
+var
+  Root, Fresh: PSlotContext;
+  Main: PFiber;
+begin
+  Root := CtxCurrent();
+  GRtTid := FibreOsThreadId();
+  GSubId := Root^.Id;
+  GSubRootEntry := Root^.Entry;
+  Fresh := CtxCreate();
+  CtxInstall(Fresh);
+  Main := FiberCreateMain();
+  GSubMainEntry := Main^.TabEntry;
+  _AtomicAddInt32(@GRtPhase, 1);
+  RtWaitFor(@GRtGo, 1);
+  CtxInstall(Root);
+  CtxFree(Fresh);
+end;
+
+procedure TFibreTableTests.TestSchedulerInSubmissionContextKeepsRootEntry;
+var
+  Th: TSubThread;
+  Ok: Boolean;
+  E: Pointer;
+begin
+  RtReset(0);
+  GSubId := 0;
+  GSubRootEntry := nil;
+  GSubMainEntry := nil;
+  Th := TSubThread.Create(False);
+  Ok := RtWaitFor(@GRtPhase, 1);
+  AssertTrue('the thread built its scheduler in time', Ok);
+  if Ok then
+  begin
+    E := FtFind(GSubId);
+    AssertTrue('the root entry is still published', E <> nil);
+    AssertTrue('and is the entry the root context had', E = GSubRootEntry);
+    AssertTrue('the scheduler main fibre shares the root entry',
+      GSubMainEntry = GSubRootEntry);
+    AssertEquals('one entry for the root', 1, Int64(RtCountRootsOf(GSubId)));
+    RtCheckAllEven();
+  end;
+  GRtGo := 1;
+  Th.WaitFor();
+  Th.Free();
+  RtCheckGone(GSubId, GRtTid, 'after exit');
   RtCheckAllEven();
   AssertEquals('first failure', '', GFail);
 end;
