@@ -6245,17 +6245,15 @@ begin
   end
   else if AFA.IsClassAccess then
   begin
-    Self.Emit(Format(#9'movq %s, %s', [Self.VarOperand(AFA.RecordName), ADstReg]));
+    Self.EmitVarBaseToReg(AFA.RecordName, False, ADstReg);
     if AFA.IsVarParam then
       { var-param class: slot -> caller var -> instance }
       Self.Emit(Format(#9'movq (%s), %s', [ADstReg, ADstReg]));
   end
   else if AFA.IsVarParam then
-  begin
-    Self.Emit(Format(#9'movq %s, %s', [Self.VarOperand(AFA.RecordName), ADstReg]));
-  end
+    Self.EmitVarBaseToReg(AFA.RecordName, False, ADstReg)
   else
-    Self.EmitVarAddr(AFA.RecordName, ADstReg);
+    Self.EmitVarBaseToReg(AFA.RecordName, True, ADstReg);
   { Add the field offset to reach the fat pointer's obj slot. }
   if AFA.FieldInfo.Offset > 0 then
     Self.Emit(Format(#9'addq $%d, %s', [AFA.FieldInfo.Offset, ADstReg]));
