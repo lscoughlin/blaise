@@ -421,6 +421,13 @@ type
       instances bare, and on arm64 spelled a dotted unit's vtable prefix
       with an underscore where the backend keeps the dot. }
     procedure TestDebugOpdf_StdlibGenericsAndDottedUnit_Links;
+    { Regression: a whole-program (--no-incremental) build of a program that
+      uses Classes/TThread compiles runtime.context (reached through
+      async.thread) into the program object while the driver also links its
+      precompiled RTL object.  Its <Unit>_init was a strong definition, so the
+      Mach-O link failed with 'duplicate symbol _runtime.context_init'.  An RTL
+      unit's _init is now weak, like its _fini and routines. }
+    procedure TestWholeProgram_ClassesThread_LinksAndRuns;
     { Regression (F1-followup cross-unit static members): a class with `static`
       members — a static var, a static method, and a static const — declared in
       one unit and used through the COMPILED .bif boundary from another unit.
@@ -6635,6 +6642,55 @@ begin
     AssertEquals(Mode + ' use_opdfshapes exit code', 0, Rc);
     AssertEquals(Mode + ' use_opdfshapes stdout', '2 x 5 9' + #10, Captured);
   end;
+end;
+
+procedure TSepCompileTests.TestWholeProgram_ClassesThread_LinksAndRuns;
+const
+  ProgSrc =
+    '''
+    program WholeThread;
+    uses Classes;
+    type
+      TWorker = class(TThread)
+      protected
+        procedure Execute(); override;
+      end;
+    procedure TWorker.Execute();
+    begin
+      WriteLn('worker ran');
+    end;
+    var
+      W: TWorker;
+    begin
+      W := TWorker.Create(False);
+      W.WaitFor();
+      WriteLn('done');
+    end.
+    ''';
+var
+  Dir, ProgPas, ProgBin: string;
+  Captured: string;
+  Rc: Int;
+begin
+  if not ToolchainAvailable() then
+  begin
+    Fail('toolchain missing — compiler or RTL not found');
+    Exit
+  end;
+  Dir := FScratch + '/wholeprog_thread';
+  ForceDirectories(Dir);
+  ProgPas := Dir + '/wholethread.pas';
+  ProgBin := Dir + '/wholethread';
+  WriteFile(ProgPas, ProgSrc);
+  Rc := RunBlaise(['--source', ProgPas, '--output', ProgBin, '--no-incremental',
+                   '--unit-path', ProjectRoot() + 'stdlib/src/main/pascal'],
+                  Captured);
+  AssertEquals('whole-program build exit code (out: ' + Captured + ')', 0, Rc);
+  AssertTrue('no duplicate symbol (out: ' + Captured + ')',
+    Pos('duplicate symbol', Captured) < 0);
+  Rc := RunBinary(ProgBin, Captured);
+  AssertEquals('wholethread exit code', 0, Rc);
+  AssertEquals('wholethread stdout', 'worker ran' + #10 + 'done' + #10, Captured);
 end;
 
 { Shared source for the two cross-unit static-member tests below.  RegModU

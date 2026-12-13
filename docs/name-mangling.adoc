@@ -130,6 +130,13 @@ Five categories accepted as "unmangled":
   `blaise_mem`, `blaise_str`, `blaise_thread`, `blaise_weak`. The
   runtime support library.
 
+An RTL-owned unit's definitions are bound weak (routines, globals, `<Unit>_init`
+and `<Unit>_fini`).  A whole-program build compiles any RTL unit a stdlib unit
+`uses` (for example `runtime.context`, reached through `async.thread`) into the
+program object, while the driver also links that unit's precompiled RTL object;
+the weak copies collapse.  A strong `<Unit>_init` made the Mach-O link fail
+with `duplicate symbol _runtime.context_init`.
+
 . **Anything else** is mangled.
 
 
