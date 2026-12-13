@@ -162,6 +162,9 @@ type
     FSignalDone: Int32;       { atomic: that thread has issued its signal }
     FWord: Int32;             { atomic generation word of the OS park }
     FDeadlineNs: Int64;       { absolute deadline of a timed fibre wait }
+    FNext: TWaiter;           { queue links; owned by the queue, under its lock }
+    [Unretained] FPrev: TWaiter;
+    FLinked: Boolean;
     constructor Create(AQueue: TWaitQueue; ATask: TFiberTask;
       AToken: Pointer);
     { Block until woken, timed out (AMs >= 0) or cancelled. }
@@ -180,7 +183,11 @@ type
   TWaitQueue = class
   private
     FMtx: array[0..7] of Int64;
-    FItems: TList<TWaiter>;
+    { Intrusive FIFO: head (strong, via FNext), tail (unretained).  Pop,
+      push and unlink are O(1); a queue can hold 100000 waiters. }
+    FHead: TWaiter;
+    [Unretained] FTail: TWaiter;
+    FCount: Int;
   public
     constructor Create;
     destructor Destroy; override;
@@ -386,6 +393,9 @@ begin
   Self.FSignalDone := 0;
   Self.FWord := 0;
   Self.FDeadlineNs := 0;
+  Self.FNext := nil;
+  Self.FPrev := nil;
+  Self.FLinked := False;
 end;
 
 function TWaiter.CancelPending: Boolean;
@@ -637,12 +647,26 @@ end;
 constructor TWaitQueue.Create;
 begin
   pthread_mutex_init(@Self.FMtx[0], nil);
-  Self.FItems := TList<TWaiter>.Create();
+  Self.FHead := nil;
+  Self.FTail := nil;
+  Self.FCount := 0;
 end;
 
 destructor TWaitQueue.Destroy;
+var
+  W: TWaiter;
 begin
-  Self.FItems.Free();
+  { unlink iteratively: dropping the head would otherwise release the whole
+    chain recursively }
+  while Self.FHead <> nil do
+  begin
+    W := Self.FHead;
+    Self.FHead := W.FNext;
+    W.FNext := nil;
+    W.FPrev := nil;
+    W.FLinked := False;
+  end;
+  Self.FTail := nil;
   pthread_mutex_destroy(@Self.FMtx[0]);
   inherited Destroy();
 end;
@@ -659,18 +683,23 @@ end;
 
 procedure TWaitQueue.RemoveLocked(AWaiter: TWaiter);
 var
-  I: Int;
+  P, N: TWaiter;
 begin
-  I := 0;
-  while I < Self.FItems.Count do
-  begin
-    if Pointer(Self.FItems.Get(I)) = Pointer(AWaiter) then
-    begin
-      Self.FItems.Delete(I);
-      Exit;
-    end;
-    I := I + 1;
-  end;
+  if not AWaiter.FLinked then Exit;
+  P := AWaiter.FPrev;
+  N := AWaiter.FNext;
+  if P <> nil then
+    P.FNext := N
+  else
+    Self.FHead := N;
+  if N <> nil then
+    N.FPrev := P
+  else
+    Self.FTail := P;
+  AWaiter.FNext := nil;
+  AWaiter.FPrev := nil;
+  AWaiter.FLinked := False;
+  Self.FCount := Self.FCount - 1;
 end;
 
 function TWaitQueue.Enqueue: TWaiter;
@@ -687,7 +716,14 @@ begin
     W.FToken := Pointer(Tok);
   end;
   Self.Lock();
-  Self.FItems.Add(W);
+  W.FPrev := Self.FTail;
+  if Self.FTail <> nil then
+    Self.FTail.FNext := W
+  else
+    Self.FHead := W;
+  Self.FTail := W;
+  W.FLinked := True;
+  Self.FCount := Self.FCount + 1;
   Self.Unlock();
   Result := W;
 end;
@@ -709,13 +745,13 @@ begin
   while True do
   begin
     Self.Lock();
-    if Self.FItems.Count = 0 then
+    if Self.FHead = nil then
     begin
       Self.Unlock();
       Exit;
     end;
-    W := Self.FItems.Get(0);
-    Self.FItems.Delete(0);
+    W := Self.FHead;
+    Self.RemoveLocked(W);
     Skip := W.CancelPending();
     if Skip then
       W.FState := WS_CANCELLED
@@ -742,7 +778,7 @@ end;
 function TWaitQueue.Count: Int;
 begin
   Self.Lock();
-  Result := Self.FItems.Count;
+  Result := Self.FCount;
   Self.Unlock();
 end;
 
