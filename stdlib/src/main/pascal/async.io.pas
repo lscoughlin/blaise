@@ -185,6 +185,8 @@ type
     IoTask: TFiberTask;      { the fiber doing the I/O; resumed on timeout }
     Fired: Boolean;          { the deadline elapsed }
     Cancel: Boolean;         { the I/O finished first; helper should exit }
+    Keep: TDeadlineCtx;      { the helper's reference, taken by the spawner and
+                               dropped by the helper when it ends }
     Millis: Int64;
   end;
 
@@ -197,15 +199,19 @@ var
 begin
   Ctx := TDeadlineCtx(AArg);
   try
-    FiberSleep(Ctx.Millis);
-  except
-    on E: EFiberCancelled do
-      Exit;                  { I/O completed first; nothing to do }
-  end;
-  if not Ctx.Cancel then
-  begin
-    Ctx.Fired := True;
-    FiberResume(Ctx.IoTask);
+    try
+      FiberSleep(Ctx.Millis);
+    except
+      on E: EFiberCancelled do
+        Exit;                { I/O completed first; nothing to do }
+    end;
+    if not Ctx.Cancel then
+    begin
+      Ctx.Fired := True;
+      FiberResume(Ctx.IoTask);
+    end;
+  finally
+    Ctx.Keep := nil;         { the spawner's reference for this helper ends }
   end;
 end;
 
@@ -230,6 +236,14 @@ begin
     Ctx.IoTask := Me;
     Ctx.Fired := False;
     Ctx.Cancel := False;
+    { The helper receives Ctx as a bare pointer and only takes its own reference
+      when it first runs.  If this fibre's park is skipped (the readiness was
+      delivered before it parked) it returns, and drops its reference, before the
+      helper has run: the helper would find a freed context.  Keep a reference on
+      the helper's behalf; the helper drops it when it ends.  (Waiting here for
+      the helper to start instead would spin: the yielding fibre sits on top of
+      its worker's deque, ahead of the helper it waits for.) }
+    Ctx.Keep := Ctx;
     Ctx.Millis := ADeadlineMs;
     Helper := SpawnFiber(@DeadlineHelper, Pointer(Ctx));
   end;
@@ -244,9 +258,6 @@ begin
     Ctx.Cancel := True;
     if not Ctx.Fired then
       FiberCancel(Helper);
-    { Ctx is owned here; it stays referenced by the helper task until the
-      helper finishes, but the helper only reads Fired/Cancel/Millis which are
-      set.  ARC frees Ctx when both references drop. }
   end
   else
     Result := True;
