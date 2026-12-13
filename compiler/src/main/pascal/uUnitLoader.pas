@@ -66,13 +66,9 @@ type
       not semantically imported (and thus are absent from PrebuiltObjectPaths
       and the source-compiled unit set).  Caller links these too. }
     property LinkOnlyObjects:     TStringList read FLinkOnlyObjects;
-    { Names of impl-only dependencies that HAVE an initialization section, in
-      dependency order (deepest first).  These units are linked but never
-      semantically imported, so nothing else registers them — without this the
-      caller emits their object yet never calls <Unit>_init, and the unit's
-      globals stay nil.  Objects[I] is non-nil when the unit also has a
-      finalization section. }
-    property LinkOnlyInitUnits:   TStringList read FLinkOnlyInitUnits;
+    { Retain dependency edges and init/fini flags for the driver even when
+      a cached unit is linked without importing its symbols. }
+    property LinkOnlyIfaces:      TObjectList read FLinkOnlyIfaces;
     { Libraries the impl-only dependencies bind with external 'lib' (their
       .bif LinkLibs), one entry per (library, unit); LinkLibOwners names the
       unit, so the caller can tell user-bound libraries from RTL-owned ones,
@@ -112,9 +108,7 @@ type
                                            imported (see CollectLinkOnlyObject) }
     FLinkOnlySeen:         TStringList;  { unit names already visited by the
                                            link-only collector — cycle guard }
-    FLinkOnlyInitUnits:    TStringList;  { impl-only deps with an initialization
-                                           section; Objects[I] non-nil when the
-                                           unit also has a finalization one }
+    FLinkOnlyIfaces:       TObjectList;  { owned TUnitInterface }
     FLinkOnlyLibs:         TStringList;  { (library, owning unit) pairs of }
     FLinkOnlyLibOwners:    TStringList;  { the impl-only deps; parallel lists }
     { Sort FPrebuiltIfaces / FPrebuiltObjectPaths so a unit follows every unit
@@ -488,7 +482,7 @@ begin
       Exit;
     end;
     { Recurse FIRST so this dep's own dependencies are linked — and recorded
-      for init — ahead of it.  The recursion is what makes FLinkOnlyInitUnits
+      for init — ahead of it.  The recursion is what makes the link-only list
       dependency-ordered: a unit is appended only after everything it uses. }
     for I := 0 to Iface.UsedUnits.Count - 1 do
       CollectLinkOnlyObject(Iface.UsedUnits.Strings[I]);
@@ -512,23 +506,8 @@ begin
       FLinkOnlyLibs.Add(Iface.LinkLibs.Strings[I]);
       FLinkOnlyLibOwners.Add(AName);
     end;
-    { An impl-only dep is LINKED but never semantically imported, so no other
-      path registers its <Unit>_init.  Record it here or the object ships with
-      an initialization section that is never called — the unit's globals stay
-      nil and the first use segfaults with no compile- or link-time
-      diagnostic.  (This is what broke BlaiseGuard: every rule unit impl-uses
-      Guard.Rules, whose initialization creates the GRules list.) }
-    if Iface.HasInitialization then
-      if FLinkOnlyInitUnits.IndexOf(AName) < 0 then
-      begin
-        { Objects[] carries the fini flag: non-nil = also has a finalization
-          section.  Any non-nil pointer works as the marker; the list itself
-          is non-owning (raw untyped slots, see TStringList.Objects). }
-        if Iface.HasFinalization then
-          FLinkOnlyInitUnits.AddObject(AName, Pointer(Self))
-        else
-          FLinkOnlyInitUnits.AddObject(AName, nil);
-      end;
+    FLinkOnlyIfaces.Add(Iface);
+    Iface := nil;
   finally
     Iface.Free();
   end;
@@ -962,7 +941,7 @@ begin
   FLinkOnlyObjects     := TStringList.Create();
   FLinkOnlyObjects.CaseSensitive := False;
   FLinkOnlySeen        := TStringList.Create();
-  FLinkOnlyInitUnits   := TStringList.Create();
+  FLinkOnlyIfaces      := TObjectList.Create(True);
   FLinkOnlyLibs        := TStringList.Create();
   FLinkOnlyLibOwners   := TStringList.Create();
   FLinkOnlySeen.CaseSensitive := False;
@@ -973,7 +952,7 @@ begin
   FLinkOnlySeen.Free();
   FLinkOnlyLibOwners.Free();
   FLinkOnlyLibs.Free();
-  FLinkOnlyInitUnits.Free();
+  FLinkOnlyIfaces.Free();
   FLinkOnlyObjects.Free();
   FPrebuiltObjectPaths.Free();
   FPrebuiltIfaces.Free();
