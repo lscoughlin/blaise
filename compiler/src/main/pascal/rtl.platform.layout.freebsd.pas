@@ -38,8 +38,9 @@ unit rtl.platform.layout.freebsd;
 //
 // _TlsTemplate (flat, like _FiberStackBounds) reports the program's TLS
 // template -- image address, initialised size, total size, alignment -- from
-// PT_TLS, found through elf_aux_info (libc, or runtime.start.static.freebsd in
-// a --static build).  runtime.context copies it into each slot context.
+// PT_TLS, found through elf_aux_info (runtime.start.static.freebsd in a
+// --static build) or, under libc, whose elf_aux_info answers none of the
+// program-header entries, through the auxiliary vector after the environment.  runtime.context copies it into each slot context.
 
 interface
 
@@ -328,10 +329,37 @@ end;
 
 function elf_aux_info(Aux: Int32; Buf: Pointer; BufLen: Int32): Int32;
   external name 'elf_aux_info';
+function _EnvVector: Pointer; external name '_EnvVector';
+
+{ The ELF auxiliary vector value for AType, read from the process stack: it
+  follows the environment's nil terminator (argc, argv, nil, envp, nil, auxv).
+  FreeBSD's libc elf_aux_info answers only the entries libc itself exposes and
+  returns ENOENT for AT_PHDR, AT_PHENT and AT_PHNUM, so a program linked
+  against libc (a PIE) finds its program headers here; only the --static
+  start unit's own elf_aux_info answers those.  0 when there is no such entry
+  or the environment is not known yet. }
+function AuxVectorValue(AType: Int64): Int64;
+var
+  P: PInt64;
+begin
+  Result := 0;
+  P := _EnvVector();
+  if P = nil then Exit;
+  while P^ <> 0 do
+    P := PInt64(Pointer(PChar(P) + 8));
+  P := PInt64(Pointer(PChar(P) + 8));
+  while P^ <> 0 do
+  begin
+    if P^ = AType then
+      Exit(PInt64(Pointer(PChar(P) + 8))^);
+    P := PInt64(Pointer(PChar(P) + 16));
+  end;
+end;
 
 { ELF: find PT_TLS through the program headers the kernel reports (AT_PHDR,
-  AT_PHENT, AT_PHNUM), which a dynamic build reads from libc and a --static
-  build from its own start unit.  p_vaddr is absolute for the non-PIE
+  AT_PHENT, AT_PHNUM), which a --static build reads through its own start
+  unit's elf_aux_info and a libc build from the auxiliary vector on the
+  stack (libc's elf_aux_info does not answer these).  p_vaddr is absolute for the non-PIE
   executables the internal linker writes; a PT_PHDR entry, when present, gives
   the load bias of a position-independent image. }
 procedure _TlsTemplate(out AImage: Pointer; out AFileSz, AMemSz, AAlign: Int64);
@@ -356,6 +384,13 @@ begin
   AuxInt := 0;
   elf_aux_info(5, @AuxInt, 4);   { AT_PHNUM }
   PhNum := AuxInt;
+  if Phdr = 0 then
+  begin
+    { libc build: elf_aux_info does not know these entries (see above) }
+    Phdr := AuxVectorValue(3);
+    PhEnt := AuxVectorValue(4);
+    PhNum := AuxVectorValue(5);
+  end;
   if PhEnt = 0 then PhEnt := 56;
   if (Phdr = 0) or (PhNum = 0) or (PhEnt < 56) then Exit;
   Bias := 0;

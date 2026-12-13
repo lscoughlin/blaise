@@ -306,6 +306,7 @@ case "$cmd" in
     }
     check hello 'Hello'
     check fileio 'file-io-ok|exists-ok|done'
+    check tlsfibre 'start=7/1234 after=101|start=7/1234 after=102|main=99'
     [ $fail -eq 0 ] || exit 1
     echo "FREEBSD_CROSSCHECK_OK"
     ;;
