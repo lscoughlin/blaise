@@ -29,8 +29,8 @@ unit HttpOverload.Tests;
 interface
 
 uses
-  blaise.testing, SysUtils, StrUtils, Net.Http.Server, Net.Tcp, Net.Sockets,
-  async.fibers, runtime.atomic;
+  blaise.testing, SysUtils, StrUtils, Classes, Net.Http.Server, Net.Tcp,
+  Net.Sockets, async.fibers, async.io, runtime.atomic;
 
 type
   THttpOverloadTests = class(TTestCase)
@@ -40,6 +40,17 @@ type
     procedure TestKeepAliveCountsOnce;
     procedure TestPoolRefusalWhenQueueFull;
     procedure TestDestroyCancelsIdleKeepAlive;
+  end;
+
+  { A fibre of the default (single-worker) scheduler resumed by ANOTHER thread
+    must run promptly even though the scheduler is idle, blocked on a long
+    timer or in the reactor.  THttpFiberServer depends on it: its connection
+    fibres run on the server's own pool, and when that pool's thread polls the
+    reactor it resumes the clients parked on the test scheduler. }
+  TCrossThreadWakeTests = class(TTestCase)
+  published
+    procedure TestForeignResumeWakesIdleScheduler;
+    procedure TestForeignResumeWakesSchedulerInReactor;
   end;
 
   { Answers every request with its path. }
@@ -496,7 +507,110 @@ begin
   GApp := nil;
 end;
 
+{ ---- cross-thread resume of a single-worker scheduler fibre ---------------- }
+
+type
+  { Resumes GXTarget from a plain OS thread after a pause. }
+  TXResumeThread = class(TThread)
+  public
+    ResumedAt: Int64;
+    procedure Execute; override;
+  end;
+
+var
+  GXTarget: TFiberTask;
+  GXSleeper: TFiberTask;
+  GXAcceptor: TFiberTask;
+  GXThread: TXResumeThread;
+  GXWokeAt: Int64;
+  GXListenFd: Int;
+
+procedure TXResumeThread.Execute;
+begin
+  Sleep(100);
+  ResumedAt := MonotonicNowNs();
+  FiberResume(GXTarget);
+end;
+
+procedure XParkedFiber(AArg: Pointer);
+begin
+  GXTarget := CurrentFiberTask();
+  GXThread := TXResumeThread.Create(True);
+  GXThread.Start();
+  FiberParkCurrent();
+  GXWokeAt := MonotonicNowNs();
+  { let the run end: the long sleeper and the acceptor are only there to keep
+    the scheduler blocked }
+  FiberCancel(GXSleeper);
+  if GXAcceptor <> nil then
+    FiberCancel(GXAcceptor);
+end;
+
+procedure XSleeperFiber(AArg: Pointer);
+begin
+  FiberSleep(20000);
+end;
+
+procedure XAcceptorFiber(AArg: Pointer);
+begin
+  FiberAccept(GXListenFd);
+end;
+
+{ Latency in ms from the resume to the fibre running, or -1 if it never ran. }
+function RunCrossThreadWake(AWithReactor: Boolean): Int64;
+var
+  Port: UInt16;
+begin
+  GXWokeAt := 0;
+  GXAcceptor := nil;
+  GXListenFd := -1;
+  if AWithReactor then
+  begin
+    GXListenFd := TcpListenEphemeral(INADDR_LOOPBACK, 4, Port);
+    SetNonBlocking(GXListenFd);
+  end;
+  GXSleeper := SpawnFiber(@XSleeperFiber, nil);
+  if AWithReactor then
+    GXAcceptor := SpawnFiber(@XAcceptorFiber, nil);
+  SpawnFiber(@XParkedFiber, nil);
+  RunScheduler();
+  GXThread.WaitFor();
+  if GXWokeAt = 0 then
+    Result := -1
+  else
+    Result := (GXWokeAt - GXThread.ResumedAt) div 1000000;
+  GXThread.Free();
+  GXThread := nil;
+  if GXListenFd >= 0 then
+    CloseSocket(GXListenFd);
+  ResetScheduler();
+  GXTarget := nil;
+  GXSleeper := nil;
+  GXAcceptor := nil;
+end;
+
+procedure TCrossThreadWakeTests.TestForeignResumeWakesIdleScheduler;
+var
+  Ms: Int64;
+begin
+  Ms := RunCrossThreadWake(False);
+  { the scheduler was blocked for 20 s by the sleeper: the resume must cut it
+    short, not wait for the deadline }
+  AssertTrue('the resumed fibre ran', Ms >= 0);
+  AssertTrue('the foreign resume was prompt (' + IntToStr(Ms) + ' ms)', Ms < 1000);
+end;
+
+procedure TCrossThreadWakeTests.TestForeignResumeWakesSchedulerInReactor;
+var
+  Ms: Int64;
+begin
+  Ms := RunCrossThreadWake(True);
+  AssertTrue('the resumed fibre ran', Ms >= 0);
+  AssertTrue('the foreign resume was prompt (' + IntToStr(Ms) + ' ms)', Ms < 1000);
+end;
+
 initialization
   RegisterTest(THttpOverloadTests);
+  RegisterTest(TCrossThreadWakeTests);
 
 end.

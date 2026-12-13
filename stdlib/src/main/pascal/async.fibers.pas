@@ -978,6 +978,7 @@ procedure McRequestCancelWake(AP: TSchedPool); forward;
 procedure WakeWorker(AW: TWorker); forward;
 procedure WakeAllWorkers(AP: TSchedPool); forward;
 procedure InjectorPush(AP: TSchedPool; ATask: TFiberTask); forward;
+function InjectorPopRaw(AP: TSchedPool): Pointer; forward;
 procedure McPushOwn(AW: TWorker; ATask: TFiberTask); forward;
 procedure PinnedPush(AW: TWorker; ATask: TFiberTask); forward;
 
@@ -1152,6 +1153,23 @@ begin
   Result := T;
 end;
 
+{ Move the tasks other threads made ready (SingleWorkerEnqueue) from the pool's
+  injector onto the single worker's own run queue.  Owner only. }
+procedure SingleDrainInjector(AW: TWorker);
+var
+  P: Pointer;
+  T: TFiberTask;
+begin
+  while AW.Pool.InjectorHead <> nil do      { unlocked peek: a missed push is woken for }
+  begin
+    P := InjectorPopRaw(AW.Pool);
+    if P = nil then
+      Exit;
+    T := TFiberTask(P);
+    AW.RunQ.Push(T);
+  end;
+end;
+
 procedure RunSchedulerBody;
 var
   W: TWorker;
@@ -1159,6 +1177,7 @@ var
   NowNs: Int64;
   Gen, LastGen: Int;
   Settled: Boolean;
+  WaitNs: Int64;
 begin
   W := NeedSingleWorker(GDefaultPool);
   if W.Running then
@@ -1190,23 +1209,53 @@ begin
       LastGen := Gen;
       SweepClaimedTimed(W);
     end;
+    { Tasks other threads made ready (SingleWorkerEnqueue) join the run queue. }
+    SingleDrainInjector(W);
     T := W.RunQ.Pop();
     if T = nil then
     begin
       { Nothing ready.  Where can a wake come from?
           * a due timer (timer heap), and/or
           * an fd becoming ready (the reactor), when L3 fiber I/O parked a
-            fiber on a registered fd (fsBlocked, off every queue).
-        Park on whichever applies; if BOTH are absent yet fibers are live,
+            fiber on a registered fd (fsBlocked, off every queue), and/or
+          * another thread making a task ready (SingleWorkerEnqueue wakes
+            ParkWord and the reactor).
+        Park on whichever applies; if ALL are absent yet fibers are live,
         nothing can ever wake them on a single worker — a real stall. }
       if ReactorFdCount() > 0 then
       begin
-        { Block in the reactor, bounded by the nearest timer deadline so our
-          own sleepers still fire on time (unbounded when no timer). }
         if W.Timers.Count > 0 then
-          ServiceReactor(W.Timers.PeekMin().Deadline - MonotonicNowNs())
+        begin
+          WaitNs := W.Timers.PeekMin().Deadline - MonotonicNowNs();
+          if WaitNs <= 0 then
+            Continue;                { a timer is due: re-loop and fire it }
+        end
         else
-          ServiceReactor(-1);
+          WaitNs := Int64(10) * Int64(1000000);
+        { Never wait past the safety cap (as the multicore loop): a cross-thread
+          wake normally arrives through ParkWord or the reactor wake, and the cap
+          makes a lost one self-heal.  ServiceReactor treats a non-positive
+          budget as a poll, so the no-timer case must not pass -1. }
+        if WaitNs > Int64(10) * Int64(1000000) then
+          WaitNs := Int64(10) * Int64(1000000);
+        if (W.ParkWord = 0) and
+           _AtomicCASPtr(@GReactorPolling, Pointer(0), Pointer(1)) then
+        begin
+          { The ONE reactor poller of the process (workers of other pools poll
+            too, and the reactor's event buffer admits a single Wait at a time).
+            Block bounded by the nearest timer deadline so our own sleepers
+            still fire on time; a cross-thread resume posts the reactor's wake. }
+          ServiceReactor(WaitNs);
+          _AtomicXchgPtr(@GReactorPolling, Pointer(0));
+        end
+        else if W.ParkWord = 0 then
+        begin
+          { Another thread is the poller; it resumes our fibres through
+            SingleWorkerEnqueue, which wakes ParkWord.  A finite cap makes any
+            lost wake self-heal. }
+          FutexWait(@W.ParkWord, 0, WaitNs);
+        end;
+        W.ParkWord := 0;
         Continue;
       end;
       if W.Timers.Count = 0 then
@@ -1218,8 +1267,14 @@ begin
         raise Exception.Create('RunScheduler: stalled - live fibers but ' +
           'nothing ready, no timers and no I/O');
       end;
-      { Never busy-wait: sleep until the nearest deadline. }
-      OsSleepNs(W.Timers.PeekMin().Deadline - MonotonicNowNs());
+      { Never busy-wait: sleep until the nearest deadline, or until another
+        thread makes a task ready (SingleWorkerEnqueue wakes ParkWord). }
+      WaitNs := W.Timers.PeekMin().Deadline - MonotonicNowNs();
+      if WaitNs > Int64(10) * Int64(1000000) then
+        WaitNs := Int64(10) * Int64(1000000);
+      if (WaitNs > 0) and (W.ParkWord = 0) then
+        FutexWait(@W.ParkWord, 0, WaitNs);
+      W.ParkWord := 0;
       Continue;
     end;
     T.State := fsRunning;
@@ -1340,6 +1395,27 @@ end;
   that pool (multicore) or the pool's single worker's FIFO.  Used by
   FiberResume and, in multicore, from any thread: a resume from a fibre of one
   pool wakes a task parked in another on the other pool's workers. }
+{ Make ATask runnable on the pool's SINGLE worker (the thread running
+  RunScheduler).  That worker's run queue is owner-only, so the owner pushes
+  straight to it; any other thread (a worker of another pool resuming a fibre
+  parked on a socket, a plain thread) hands the task over through the pool's
+  mutex-protected injector, which the single worker's loop drains, and wakes the
+  worker wherever it is blocked: its futex park, or the reactor poll (which has
+  no timeout when no timer is pending, so without this wake the worker would
+  sleep on a ready task for good). }
+procedure SingleWorkerEnqueue(P: TSchedPool; ATask: TFiberTask);
+begin
+  if GTLSingleRunner then
+  begin
+    P.SingleWorker.RunQ.Push(ATask);
+    Exit;
+  end;
+  InjectorPush(P, ATask);
+  WakeWorker(P.SingleWorker);
+  if GReactor <> nil then
+    GReactor.Wake();
+end;
+
 procedure ScheduleRunnable(ATask: TFiberTask);
 var
   P: TSchedPool;
@@ -1371,7 +1447,7 @@ begin
       GReactor.Wake();
   end
   else if P.SingleWorker <> nil then
-    P.SingleWorker.RunQ.Push(ATask);
+    SingleWorkerEnqueue(P, ATask);
 end;
 
 { True while a cancellation has been requested and not yet delivered, and the
