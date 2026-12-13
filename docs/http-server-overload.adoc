@@ -83,7 +83,9 @@ counts; a keep-alive connection counts once for its lifetime.
 
 The defaults are starting values.  They have not been tuned: the benchmark
 harness that would tune them is a later card.  `Workers`, `QueueCapacity`,
-`MaxActiveConnections` and `OnOverload` are read at `Serve`.
+`MaxActiveConnections` and `OnOverload` are read at `Serve`.  The open-file
+limit is read at `Start` (see below), and `Serve` may clamp `MaxActiveConnections`
+to it.
 
 `ActiveConnections` reports the current count.
 
@@ -100,9 +102,33 @@ that wait and closes its socket.  Called off a scheduler it cannot wait: the
 connection fibres end when the scheduler next runs.  They hold the registry,
 not the server, so the server can be freed first.
 
-== Open questions
+== The open-file limit check
 
 The active-connection cap is reachable only if the process's open-file limit
-allows it (the listener and other descriptors also count).  The check at
-`Start` that clamps the cap to that limit is a separate card and is not in
-this version.
+allows it, because each admitted connection holds a descriptor and the listener
+and the program's other descriptors also count.
+
+* `Start` and `StartAny` read the soft `RLIMIT_NOFILE` limit with `getrlimit`
+  before binding.  The limit is read through `FdUsableCount` in `Net.Http.Server`.
+* The usable count is the soft limit less `FD_RESERVE` (64 descriptors for the
+  listener, stdio and the program's own files and sockets), and at least 1.  A
+  soft limit above 1048576 is treated as unlimited: no clamp.
+* `Serve` clamps `MaxActiveConnections` to the usable count when the requested
+  value is larger.  It calls `OnFdLimit` (type `TFdLimitHook`) with the requested
+  value and the usable count before the accept loop starts, and
+  `EffectiveMaxActive` reports the cap in use (0 before `Serve`).
+* The server never raises the limit.
+* Platforms: `RLIMIT_NOFILE` is 7 on Linux and 8 on FreeBSD and macOS.  Windows
+  has no such limit and the check is skipped (no clamp, no hook).
+
+The clamp is tested on POSIX by `TestOpenFileLimitClampsCap` and
+`TestOpenFileLimitAboveCapUnchanged` in `HttpOverload.Tests`.  They lower or
+raise the soft limit inside the test process and restore it afterwards.  The
+`RLIMIT_NOFILE` values 7 (Linux) and 8 (macOS) were read from the Python
+`resource` module on each host.  The test does not check the constant itself:
+the server and the test use the same value.
+
+Verified on Linux x86-64 and on macOS arm64 (the clamp tests and the overload
+and fibre suites).  FreeBSD needs verification on FreeBSD: its constant (8) and
+the clamp.  The Windows branch (no check, no hook) needs verification on
+Windows.

@@ -125,6 +125,12 @@ type
     block. }
   TOverloadHook = procedure(AReason: Int32; AResponse: THttpResponse);
 
+  { Called from Serve when the open-file limit read at Start is lower than
+    MaxActiveConnections.  ARequested is MaxActiveConnections; AUsable is the
+    cap Serve uses instead (the soft NOFILE limit less FD_RESERVE).  Runs on the
+    calling fibre before the accept loop starts; it must not block. }
+  TFdLimitHook = procedure(ARequested, AUsable: Int);
+
   THttpConnRegistry = class;
 
   { One admitted connection, handed to its dispatcher fibre.  The registry
@@ -190,9 +196,11 @@ type
 
     Workers is the intended parallelism (default: the CPU count) and only sizes
     the default QueueCapacity (4 x Workers).  Set Workers, QueueCapacity,
-    MaxActiveConnections and OnOverload before Serve.  Destroy stops accepting,
-    cancels the connection fibres and, when called from a fibre, waits a few
-    seconds for them to end. }
+    MaxActiveConnections and OnOverload before Serve.  Start and StartAny read
+    the soft open-file limit; Serve clamps MaxActiveConnections to it (less
+    FD_RESERVE) and calls OnFdLimit when it does.  The limit is not raised.
+    Destroy stops accepting, cancels the connection fibres and, when called
+    from a fibre, waits a few seconds for them to end. }
   THttpFiberServer = class
   private
     FPort: Int;
@@ -203,18 +211,26 @@ type
     FQueueCapacity: Int;   { 0 = 4 x workers }
     FMaxActive: Int;       { admitted, not yet finished connections; default 1024 }
     FOnOverload: TOverloadHook;
+    FOnFdLimit: TFdLimitHook;
+    FFdUsable: Int;        { cap allowed by the open-file limit, read at Start; 0 = none }
+    FEffMax: Int;          { the cap Serve used; 0 before Serve }
     FRegistry: THttpConnRegistry;
     procedure CloseConnections;
     function GetActiveConnections: Int;
   public
     constructor Create(APort: Int; AReusePort: Boolean = False);
     destructor Destroy; override;
-    { Bind + listen on 127.0.0.1:Port.  Returns False on failure. }
+    { Bind + listen on 127.0.0.1:Port.  Returns False on failure.  Reads the
+      soft open-file limit (FdUsableCount) for the connection cap that Serve
+      applies. }
     function Start: Boolean;
-    { Bind + listen on all interfaces (INADDR_ANY):Port. }
+    { Bind + listen on all interfaces (INADDR_ANY):Port.  Reads the open-file
+      limit as Start does. }
     function StartAny: Boolean;
-    { Run the accept loop, admitting each connection to the pool.
-      Returns when Stop is called.  Drive from inside a fiber. }
+    { Run the accept loop, admitting each connection to the pool.  Clamps
+      MaxActiveConnections to the open-file limit read at Start, calling
+      OnFdLimit when it does.  Returns when Stop is called.  Drive from inside
+      a fiber. }
     procedure Serve(AHandler: IRequestHandler);
     { Stop the accept loop and close the listen socket.  Connections already
       admitted run until their client closes them. }
@@ -226,6 +242,11 @@ type
     property MaxActiveConnections: Int read FMaxActive write FMaxActive;
     property ActiveConnections: Int read GetActiveConnections;
     property OnOverload: TOverloadHook read FOnOverload write FOnOverload;
+    { Set before Serve.  Called when Serve clamps MaxActiveConnections to the
+      open-file limit (see docs/http-server-overload.adoc). }
+    property OnFdLimit: TFdLimitHook read FOnFdLimit write FOnFdLimit;
+    { The active-connection cap Serve used (after any clamp); 0 before Serve. }
+    property EffectiveMaxActive: Int read FEffMax;
   end;
 
 { Parse a raw request head into a THttpRequest (caller owns the result). }
@@ -258,9 +279,63 @@ const
   { How long Destroy waits for cancelled connections before releasing the pool. }
   CLOSE_WAIT_MS     = 3000;
   DEFAULT_MAX_ACTIVE = 1024;
+  { Descriptors the open-file check keeps back from the connection cap: the
+    listener, stdio, the program's own files and sockets.  The cap is clamped to
+    soft limit - FD_RESERVE (at least 1). }
+  FD_RESERVE = 64;
+  { RLIMIT_NOFILE differs by OS: Linux 7, FreeBSD and macOS 8. }
+  {$IFDEF FREEBSD}
+  FD_RLIMIT_NOFILE = 8;
+  {$ELSE}
+  {$IFDEF DARWIN}
+  FD_RLIMIT_NOFILE = 8;
+  {$ELSE}
+  FD_RLIMIT_NOFILE = 7;
+  {$ENDIF}
+  {$ENDIF}
 
 const
   RECV_BUF = 8192;
+
+{ ---- open-file limit (RLIMIT_NOFILE) ----
+  The RTL provides getrlimit on Linux, FreeBSD and Windows (runtime.syscall.*)
+  and libc provides it on macOS.  Windows has no such limit and is not read. }
+{$IFNDEF WINDOWS}
+type
+  TFdRLimit = record
+    RlimCur: UInt64;
+    RlimMax: UInt64;
+  end;
+
+function fd_getrlimit(AResource: Int32; ARlim: Pointer): Int32;
+  external name 'getrlimit';
+{$ENDIF}
+
+{ The number of connections the open-file limit allows: the soft NOFILE limit
+  less FD_RESERVE, at least 1.  Returns 0 when no limit is read (Windows, or
+  getrlimit failed) or when the soft limit is effectively unlimited. }
+function FdUsableCount: Int;
+{$IFDEF WINDOWS}
+begin
+  Result := 0;
+end;
+{$ELSE}
+var
+  Rl: TFdRLimit;
+begin
+  Result := 0;
+  Rl.RlimCur := 0;
+  Rl.RlimMax := 0;
+  if fd_getrlimit(FD_RLIMIT_NOFILE, @Rl) <> 0 then
+    Exit;
+  if Rl.RlimCur > UInt64(1048576) then
+    Exit;
+  if Rl.RlimCur <= UInt64(FD_RESERVE) then
+    Result := 1
+  else
+    Result := Int(Rl.RlimCur) - FD_RESERVE;
+end;
+{$ENDIF}
 
 { ---- private string helpers ---- }
 
@@ -1025,6 +1100,9 @@ begin
   FQueueCapacity := 0;
   FMaxActive := DEFAULT_MAX_ACTIVE;
   FOnOverload := nil;
+  FOnFdLimit := nil;
+  FFdUsable := 0;
+  FEffMax := 0;
   FRegistry := THttpConnRegistry.Create();
   FServer := TTcpServer.Create(UInt16(APort), AReusePort);
 end;
@@ -1060,13 +1138,17 @@ begin
   Result := Int(FRegistry.ActiveCount());
 end;
 
+{ Both Start and StartAny read the open-file limit before binding, so the cap
+  Serve applies is fixed by the limit in force when the server starts. }
 function THttpFiberServer.Start: Boolean;
 begin
+  FFdUsable := FdUsableCount();
   Result := FServer.Start();
 end;
 
 function THttpFiberServer.StartAny: Boolean;
 begin
+  FFdUsable := FdUsableCount();
   Result := FServer.StartOn(INADDR_ANY);
 end;
 
@@ -1074,7 +1156,7 @@ procedure THttpFiberServer.Serve(AHandler: IRequestHandler);
 var
   Conn: IConnHandler;
   Adm: IConnAdmitter;
-  Workers, Queue: Int;
+  Workers, Queue, Cap: Int;
 begin
   Workers := FWorkers;
   if Workers <= 0 then
@@ -1083,7 +1165,15 @@ begin
   if Queue <= 0 then
     Queue := 4 * Workers;
   Conn := THttpKeepAliveHandler.Create(AHandler, FMaxKeepAlive);
-  Adm := THttpAdmitter.Create(FRegistry, FMaxActive, Queue, FOnOverload);
+  Cap := FMaxActive;
+  if (FFdUsable > 0) and (Cap > FFdUsable) then
+  begin
+    if FOnFdLimit <> nil then
+      FOnFdLimit(Cap, FFdUsable);
+    Cap := FFdUsable;
+  end;
+  FEffMax := Cap;
+  Adm := THttpAdmitter.Create(FRegistry, Cap, Queue, FOnOverload);
   FServer.ServeAdmitted(Conn, Adm);
 end;
 
