@@ -9434,17 +9434,25 @@ instantiation from another unit resolves it in the declaring unit's scope,
 ahead of the declaring unit's `uses` chain, the same order the declaring
 unit's own bodies use. Overload resolution prefers the declaring unit's
 routine the same way: a same-named implementation routine of another unit is
-not a candidate and cannot make the call ambiguous. A `private` method of
-the generic class keeps the rule it already had: it is reachable from the
-class's own methods however the class is instantiated.
+not a candidate and cannot make the call ambiguous. The unit's
+implementation-section variables resolve the same way, for reads and writes
+alike: the generic body sees the variable its own unit declares, linked
+under the variable's unit-prefixed name, while a same-named variable of
+another unit is never a candidate. A `private` (or `protected`) member of
+the generic class is reachable from the class's own methods however the
+class is instantiated — bare, `Self`-qualified, or through an instance —
+and from a generic free routine of the same unit, which is the same
+unit-privacy the non-generic rule gives. Direct access from another unit
+stays rejected: a bare or unit-qualified implementation name, and a private
+member through an instance, do not resolve abroad.
 
 The instantiated body is emitted into the instantiating program, while the
-implementation routine itself is emitted once, in its own unit's object,
-under its unit-prefixed link name; the instantiator links that object as for
-any other cross-unit call. A consumer that loads the unit only from its
-cached interface (`.bif`) cannot resolve such a call: the interface carries
-no implementation-section declarations. That path needs new `.bif` content
-and is left out here.
+implementation routine or variable itself is emitted once, in its own unit's
+object, under its unit-prefixed link name; the instantiator links that
+object as for any other cross-unit call. A consumer that loads the unit
+only from its cached interface (`.bif`) cannot resolve such a reference:
+the interface carries no implementation-section declarations. That path
+needs new `.bif` content and is left out here.
 
 A type argument keeps the meaning it has where the instantiation is written.
 In `TBox<TRec>`, `TRec` is the instantiating program's type, even when the
