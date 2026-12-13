@@ -84,6 +84,7 @@ type
     procedure TestOPDF_Set_SizeInBytes;
     procedure TestOPDF_Property_RecType;
     procedure TestOPDF_Property_MethodBacked_LayoutIntact;
+    procedure TestOPDF_Property_UsesInheritedAccessor;
     procedure TestOPDF_Interface_RecType;
     procedure TestOPDF_Constant_OrdRecord;
     procedure TestOPDF_Constant_OrdValue;
@@ -820,6 +821,34 @@ begin
   AssertTrue('ReadMethodNameLen = 14', Contains(IR, '.2byte 14  # ReadMethodNameLen'));
   AssertTrue('WriteMethodNameLen = 14', Contains(IR, '.2byte 14  # WriteMethodNameLen'));
   AssertTrue('NameLen = 3', Contains(IR, '.2byte 3  # NameLen'));
+end;
+
+procedure TOPDFTests.TestOPDF_Property_UsesInheritedAccessor;
+var
+  IR: string;
+begin
+  IR := GenOPDF(
+    '''
+    program InheritedAccessor;
+    type
+      TBase = class
+        function GetValue: Int;
+        property Value: Int read GetValue;
+      end;
+      TChild = class(TBase)
+        property AnotherValue: Int read GetValue;
+      end;
+    function TBase.GetValue: Int;
+    begin
+      Result := 17;
+    end;
+    begin end.
+    ''');
+  AssertTrue('property is present', Contains(IR, '# recProperty: AnotherValue'));
+  AssertTrue('the property getter resolves to the parent method',
+    Contains(IR, 'TBase_GetValue  # ReadAddr (getter)'));
+  AssertFalse('no undefined child getter symbol',
+    Contains(IR, 'TChild_GetValue'));
 end;
 
 procedure TOPDFTests.TestOPDF_Interface_RecType;
