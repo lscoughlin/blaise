@@ -7307,6 +7307,14 @@ begin
       begin
         if IntIdx2 < 6 then
           Self.AddSlot(P.ParamName, P.ResolvedType, Offset)
+        else if IsMethodPtrType(P.ResolvedType) and not P.IsVarParam then
+        begin
+          { A closure arrives as one pointer. Its by-value copy occupies two
+            words and must live in the callee's frame. }
+          FFrame.Add('$incoming.' + P.ParamName, StackOff);
+          Self.AddSlot(P.ParamName, P.ResolvedType, Offset);
+          Inc(StackOff, 8);
+        end
         else
         begin
           { Stack-passed param: lives at +StackOff(%rbp), pushed by caller. }
@@ -29078,7 +29086,10 @@ begin
     P := TMethodParam(ADecl.Params.Items[I]);
     if P.IsOpenArray or P.IsVarParam then Continue;
     if not IsMethodPtrType(P.ResolvedType) then Continue;
-    Self.Emit(Format(#9'movq %s, %%rsi', [Self.VarOperand(P.ParamName)]));
+    if FFrame.ContainsKey('$incoming.' + P.ParamName) then
+      Self.Emit(Format(#9'movq %s, %%rsi', [Self.VarOperand('$incoming.' + P.ParamName)]))
+    else
+      Self.Emit(Format(#9'movq %s, %%rsi', [Self.VarOperand(P.ParamName)]));
     Self.Emit(Format(#9'leaq %s, %%rdx', [Self.VarOperand(P.ParamName)]));
     Self.Emit(#9'movq (%rsi), %rax');
     Self.Emit(#9'movq 8(%rsi), %rcx');

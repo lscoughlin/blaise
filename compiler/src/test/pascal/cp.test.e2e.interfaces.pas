@@ -22,6 +22,7 @@ type
   protected
     procedure SetUp; override;
   published
+    procedure TestRun_StackClosurePreservesFollowingArguments;
     { a property that shares its name with an inherited parameterless method
       hides it for a bare read, on an interface and on a class receiver --
       the method stays reachable as X.Size().  The interface read called the
@@ -3133,6 +3134,29 @@ begin
       H.Free()
     end.
     ''', '114' + LE, 0);
+end;
+
+procedure TE2EInterfaceTests.TestRun_StackClosurePreservesFollowingArguments;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertRunsOnAll('''
+    program P;
+    type
+      ISample = interface function Value: Int; end;
+      TNotify = reference to procedure;
+      TTarget = class
+        constructor Create(Role: Int; const A, B: ISample; const Notify: TNotify; First, Second: Int);
+      end;
+    constructor TTarget.Create(Role: Int; const A, B: ISample; const Notify: TNotify; First, Second: Int);
+    begin inherited Create(); Notify(); WriteLn(First); WriteLn(Second) end;
+    procedure Run;
+    var N: Int; Callback: TNotify; Target: TTarget; Empty: ISample;
+    begin
+      N := 17; Callback := procedure begin WriteLn(N) end;
+      Target := TTarget.Create(0, Empty, Empty, Callback, 283, 761)
+    end;
+    begin Run() end.
+    ''', '17' + LE + '283' + LE + '761' + LE, 0);
 end;
 
 initialization
