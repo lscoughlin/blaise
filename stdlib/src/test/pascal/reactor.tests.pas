@@ -21,7 +21,7 @@ unit Reactor.Tests;
 interface
 
 uses
-  blaise.testing, SysUtils, async.reactor,
+  blaise.testing, SysUtils, Classes, async.reactor,
   { the per-OS readiness reactor: kqueue on FreeBSD and macOS, epoll on
     Linux, poll (WSAPoll) on Windows.  All expose the same surface, so the
     tests are written against a TOsReactor alias and exercise whichever
@@ -62,6 +62,7 @@ type
 
   TReactorTests = class(TTestCase)
   published
+    procedure TestConcurrentRegistrationCount;
     procedure TestPoll_EmptyBeforeWrite;
     procedure TestWait_DeliversTokenWithRead;
     procedure TestModify_ToWritable;
@@ -258,6 +259,85 @@ begin
   c_close_fd(A);
   c_close_fd(B);
 end;
+
+{$IFNDEF WINDOWS}
+type
+  TReactorCountWorker = class(TThread)
+  public
+    Reactor: TOsReactor;
+    Gate: TEvent;
+    Fd: Int;
+    Added: Boolean;
+    procedure Execute; override;
+  end;
+
+procedure TReactorCountWorker.Execute;
+var
+  I: Int;
+  Interest: TIoInterests;
+begin
+  if Gate.WaitFor(2000) <> wrSignaled then Exit;
+  Interest := [ioRead];
+  for I := 1 to 1000 do
+  begin
+    Reactor.Add(Fd, Interest, nil);
+    Reactor.Remove(Fd);
+  end;
+  Reactor.Add(Fd, Interest, nil);
+  Added := True;
+end;
+{$ENDIF}
+
+procedure TReactorTests.TestConcurrentRegistrationCount;
+{$IFDEF WINDOWS}
+begin
+  Ignore('epoll and kqueue only');
+end;
+{$ELSE}
+const
+  WorkerCount = 4;
+var
+  R: TOsReactor;
+  Gate: TEvent;
+  Workers: array[0..WorkerCount - 1] of TReactorCountWorker;
+  InFd, OutFd: array[0..WorkerCount - 1] of Int;
+  I, Opened: Int;
+begin
+  R := NewReactor();
+  Gate := TEvent.Create(True, False);
+  Opened := 0;
+  try
+    for I := 0 to WorkerCount - 1 do
+    begin
+      AssertTrue('socketpair', MakePair(InFd[I], OutFd[I]));
+      Inc(Opened);
+      Workers[I] := TReactorCountWorker.Create(True);
+      Workers[I].Reactor := R;
+      Workers[I].Gate := Gate;
+      Workers[I].Fd := InFd[I];
+      Workers[I].Start();
+    end;
+    Gate.SetEvent();
+    for I := 0 to WorkerCount - 1 do
+    begin
+      Workers[I].WaitFor();
+      AssertTrue('worker finished with a registered descriptor', Workers[I].Added);
+    end;
+    AssertEquals('all four live registrations are counted', WorkerCount, R.FdCount());
+    for I := 0 to WorkerCount - 1 do
+      R.Remove(InFd[I]);
+    AssertEquals('all registrations removed', 0, R.FdCount());
+  finally
+    Gate.SetEvent();
+    for I := 0 to Opened - 1 do
+    begin
+      Workers[I] := nil;
+      c_close_fd(InFd[I]);
+      c_close_fd(OutFd[I]);
+    end;
+  end;
+end;
+{$ENDIF}
 
 { --- Increment 2: scheduler <-> reactor integration -------------------------- }
 
