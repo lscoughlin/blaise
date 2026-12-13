@@ -22,6 +22,9 @@ type
   protected
     procedure SetUp; override;
   published
+    procedure TestRun_InheritedInterfaceOverloads;
+    procedure TestRun_InterfaceOverloadsDifferInParamCount;
+    procedure TestRun_InterfaceDefaultArguments;
     { a property that shares its name with an inherited parameterless method
       hides it for a bare read, on an interface and on a class receiver --
       the method stays reachable as X.Size().  The interface read called the
@@ -3133,6 +3136,96 @@ begin
       H.Free()
     end.
     ''', '114' + LE, 0);
+end;
+
+procedure TE2EInterfaceTests.TestRun_InterfaceDefaultArguments;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertRunsOnAll('''
+    program P;
+    type
+      IBase = interface
+        function Value(A: Int; B: Int64 = 10; C: Int = 2): Int64;
+        procedure Show(N: Int = -7);
+      end;
+      IChild = interface(IBase) end;
+      TImpl = class(IChild)
+        function Value(A: Int; B: Int64 = 30; C: Int = 4): Int64;
+        procedure Show(N: Int);
+      end;
+    function TImpl.Value(A: Int; B: Int64; C: Int): Int64;
+    begin Result := A + B + C end;
+    procedure TImpl.Show(N: Int); begin WriteLn(N) end;
+    var C: TImpl; I: IChild;
+    begin
+      C := TImpl.Create(); I := C;
+      WriteLn(C.Value(1));
+      WriteLn(I.Value(1));
+      WriteLn(I.Value(1, 100));
+      WriteLn(I.Value(1, 100, 8));
+      I.Show()
+    end.
+    ''', '35' + LE + '13' + LE + '103' + LE + '109' + LE + '-7' + LE, 0);
+end;
+
+procedure TE2EInterfaceTests.TestRun_InheritedInterfaceOverloads;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertRunsOnAll('''
+    program P;
+    type
+      TNumber = Int;
+      IBase = interface
+        function Pick(Value: Int): TNumber; overload;
+      end;
+      IChild = interface(IBase)
+        function Pick(const Value: string): string; overload;
+        function Pick(A, B: Int): Int; overload;
+      end;
+      TImpl = class(IChild)
+        function Pick(A, B: Int): Int; overload;
+        function Pick(const Value: string): string; overload;
+        function Pick(Value: Int): Int; overload;
+      end;
+    function TImpl.Pick(Value: Int): Int; begin Result := Value + 1 end;
+    function TImpl.Pick(const Value: string): string; begin Result := Value + '!' end;
+    function TImpl.Pick(A, B: Int): Int; begin Result := A * B end;
+    var C: TImpl; Base: IBase; Child: IChild;
+    begin
+      C := TImpl.Create(); Base := C; Child := C;
+      WriteLn(Base.Pick(5));
+      WriteLn(Child.Pick('text'));
+      WriteLn(Child.Pick(2, 4));
+      WriteLn(Child.Pick(9))
+    end.
+    ''', '6' + LE + 'text!' + LE + '8' + LE + '10' + LE, 0);
+end;
+
+procedure TE2EInterfaceTests.TestRun_InterfaceOverloadsDifferInParamCount;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  { the second overload extends the first with a trailing parameter; a call
+    through the interface must pick by argument count, as a direct call does }
+  AssertRunsOnAll('''
+    program P;
+    type
+      IW = interface
+        procedure Send(Status: Int); overload;
+        procedure Send(Status: Int; const Extra: string); overload;
+      end;
+      TW = class(IW)
+        procedure Send(Status: Int); overload;
+        procedure Send(Status: Int; const Extra: string); overload;
+      end;
+    procedure TW.Send(Status: Int); begin Write('one;') end;
+    procedure TW.Send(Status: Int; const Extra: string); begin Write('two;') end;
+    var W: TW; I: IW;
+    begin
+      W := TW.Create(); I := W;
+      I.Send(1); I.Send(2, 'x'); W.Send(3, 'y');
+      WriteLn()
+    end.
+    ''', 'one;two;two;' + LE, 0);
 end;
 
 initialization
