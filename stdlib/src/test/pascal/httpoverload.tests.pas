@@ -30,7 +30,7 @@ interface
 
 uses
   blaise.testing, SysUtils, StrUtils, Classes, Net.Http.Server, Net.Tcp,
-  Net.Sockets, async.fibers, async.io, runtime.atomic;
+  Net.Sockets, async.fibers, async.io, runtime.atomic, runtime.thread;
 
 type
   THttpOverloadTests = class(TTestCase)
@@ -51,6 +51,9 @@ type
   published
     procedure TestForeignResumeWakesIdleScheduler;
     procedure TestForeignResumeWakesSchedulerInReactor;
+    { the single-worker hand-over must still work after the default pool ran a
+      multicore batch and was shut down }
+    procedure TestForeignResumeAfterPoolShutdown;
     { a timed read whose park is skipped (the fibre was already resumed) must
       not leave its deadline helper holding a freed context }
     procedure TestTimedReadWithSkippedParkKeepsHelperContext;
@@ -599,6 +602,27 @@ begin
   Ms := RunCrossThreadWake(False);
   { the scheduler was blocked for 20 s by the sleeper: the resume must cut it
     short, not wait for the deadline }
+  AssertTrue('the resumed fibre ran', Ms >= 0);
+  AssertTrue('the foreign resume was prompt (' + IntToStr(Ms) + ' ms)', Ms < 1000);
+end;
+
+procedure PoolShutdownWork(AArg: Pointer);
+begin
+  FiberYield();
+end;
+
+procedure TCrossThreadWakeTests.TestForeignResumeAfterPoolShutdown;
+var
+  Ms: Int64;
+begin
+  FiberPoolStart(2);
+  SpawnFiber(@PoolShutdownWork, nil);
+  FiberPoolRun();
+  FiberPoolShutdown();
+  { the injector's lock is valid again (a destroyed mutex excludes nothing) }
+  AssertEquals('injector mutex lock', 0, Int(pthread_mutex_lock(@DefaultPool().InjectorMtx[0])));
+  pthread_mutex_unlock(@DefaultPool().InjectorMtx[0]);
+  Ms := RunCrossThreadWake(True);
   AssertTrue('the resumed fibre ran', Ms >= 0);
   AssertTrue('the foreign resume was prompt (' + IntToStr(Ms) + ' ms)', Ms < 1000);
 end;
