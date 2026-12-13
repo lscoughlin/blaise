@@ -43,7 +43,7 @@ uses
   {$ENDIF}
   {$ENDIF}
   {$ENDIF}
-  async.fibers;
+  async.fibers, runtime.atomic, runtime.thread;
 
 type
   {$IFDEF WINDOWS}
@@ -78,6 +78,13 @@ type
   TReactorSchedulerTests = class(TTestCase)
   published
     procedure TestFiberParksOnFdThenResumes;
+  end;
+
+  { First use of the global reactor from many OS threads at once creates exactly
+    one reactor, and every caller gets that one. }
+  TReactorInitRaceTests = class(TTestCase)
+  published
+    procedure TestConcurrentFirstUseCreatesOneReactor;
   end;
 
 implementation
@@ -316,7 +323,88 @@ begin
   c_close_fd(GRxB);
 end;
 
+{ --- first-use race ---------------------------------------------------------- }
+
+const
+  RACE_THREADS = 8;
+  RACE_ROUNDS = 40;
+
+var
+  GRaceOrigFactory: TReactorFactory;
+  GRaceCreated: Int32;          { atomic: factory calls }
+  GRaceArrived: Int32;          { atomic: threads at the start gate }
+  GRaceGo: Int32;               { atomic: gate open }
+  GRaceSeen: array[0..RACE_THREADS - 1] of Pointer;
+
+{ Wraps the real factory and widens the window between "nobody has a reactor"
+  and "the reactor is published". }
+function RaceCountingFactory: TReactor;
+begin
+  _AtomicAddInt32(@GRaceCreated, 1);
+  { A short busy window; no OS call needed. }
+  Result := GRaceOrigFactory();
+end;
+
+procedure RaceThread(Arg: Pointer);
+var
+  I, Spin: Int;
+begin
+  I := Int(Arg);
+  _AtomicAddInt32(@GRaceArrived, 1);
+  Spin := 0;
+  while (_AtomicAddInt32(@GRaceGo, 0) = 0) and (Spin < 200000000) do
+    Spin := Spin + 1;
+  GRaceSeen[I] := Pointer(GetReactor());
+end;
+
+procedure TReactorInitRaceTests.TestConcurrentFirstUseCreatesOneReactor;
+var
+  Round, I: Int;
+  Th: array[0..RACE_THREADS - 1] of Int64;
+  Distinct: Boolean;
+  Resettable: Boolean;
+begin
+  GRaceOrigFactory := GReactorFactory;
+  AssertTrue('a reactor adapter is registered', GRaceOrigFactory <> nil);
+  Resettable := True;
+  for Round := 1 to RACE_ROUNDS do
+  begin
+    if not ReactorResetForTest() then
+    begin
+      Resettable := False;
+      Break;
+    end;
+    GRaceCreated := 0;
+    GRaceArrived := 0;
+    GRaceGo := 0;
+    GReactorFactory := @RaceCountingFactory;
+    for I := 0 to RACE_THREADS - 1 do
+    begin
+      GRaceSeen[I] := nil;
+      Th[I] := 0;
+      pthread_create(@Th[I], nil, Pointer(@RaceThread), Pointer(I));
+    end;
+    while _AtomicAddInt32(@GRaceArrived, 0) < RACE_THREADS do
+      ;
+    _AtomicAddInt32(@GRaceGo, 1);
+    for I := 0 to RACE_THREADS - 1 do
+      pthread_join(Th[I], nil);
+    GReactorFactory := GRaceOrigFactory;
+    AssertEquals('exactly one reactor created in round ' + IntToStr(Round),
+      1, _AtomicAddInt32(@GRaceCreated, 0));
+    Distinct := False;
+    for I := 0 to RACE_THREADS - 1 do
+      if (GRaceSeen[I] = nil) or (GRaceSeen[I] <> GRaceSeen[0]) then
+        Distinct := True;
+    AssertFalse('every thread got the same reactor in round ' + IntToStr(Round),
+      Distinct);
+  end;
+  GReactorFactory := GRaceOrigFactory;
+  AssertTrue('the reactor was resettable (no stray fds registered)', Resettable);
+end;
+
 initialization
+  RegisterTest(TReactorInitRaceTests);
   RegisterTest(TReactorTests);
   RegisterTest(TReactorSchedulerTests);
 
