@@ -14205,6 +14205,11 @@ begin
         AIntf.MethodParams(AIntf.MethodIndex(AMethName)), I);
       Self.PushIntfArg(Arg, ParamIntf);
     end
+    else if IsMethodPtrType(Self.IntfParamTypeAt(AIntf, AMethName, I, Arg)) then
+    begin
+      Self.EmitFatArgAddrToRax(Arg);
+      Self.Emit(#9'pushq %rax');
+    end
     else if IsFloatFamily(Self.IntfParamTypeAt(AIntf, AMethName, I, Arg)) then
     begin
       { Float scalar argument: materialise to %xmm0 at the declared
