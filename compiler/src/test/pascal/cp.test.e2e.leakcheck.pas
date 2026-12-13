@@ -36,6 +36,11 @@ type
     { captured managed variables assigned in the declaring routine and in a
       closure keep exactly one owner: nothing leaks and nothing is freed twice }
     procedure TestDebug_CapturedManagedVars_NoLeak;
+    { F4 trigger, fixed by F2: a managed local captured by a closure in a
+      generic method, under the leak tracker -- the instantiation env must
+      release the capture exactly once (guards F2's per-instantiation
+      emission against double-release).  x86_64 fails to link until F2. }
+    procedure TestDebug_GenericMethodClosureManagedCapture_NoLeak;
     { every field kind read off an owned transient instance releases the
       instance exactly once, however many such reads one statement holds }
     procedure TestDebug_OwnedTransientBase_EveryFieldKind_NoLeak;
@@ -5631,6 +5636,48 @@ begin
     '3 5107 hi b x1y' + LineEnding +
     '4 True' + LineEnding +
     '32 7 p1q q 7' + LineEnding, Output);
+end;
+
+procedure TE2ELeakCheckTests.TestDebug_GenericMethodClosureManagedCapture_NoLeak;
+const
+  Src = '''
+    program CapGenMethod;
+    type
+      TProc = reference to procedure;
+      TBox = class
+        FCount: Int;
+        procedure Fill<T>(Value: T);
+      end;
+    procedure TBox.Fill<T>(Value: T);
+    var S: string; V: TProc;
+    begin
+      S := 'gen';
+      V := procedure
+        begin
+          WriteLn(FCount);
+          WriteLn(S);
+        end;
+      V();
+    end;
+    var B: TBox;
+    begin
+      B := TBox.Create();
+      B.FCount := 5;
+      B.Fill<Int>(42);
+      B.Free();
+    end.
+    ''';
+var
+  Output: string;
+  ExitCode: Int;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit end;
+  AssertTrue('compile+run',
+    CompileAndRunWithRTLDebug(Src, Output, ExitCode, True));
+  AssertEquals('exit 0', 0, ExitCode);
+  AssertEquals('stdout',
+    '5' + LineEnding +
+    'gen' + LineEnding, Output);
 end;
 
 procedure TE2ELeakCheckTests.TestDebug_StaticArrayGetterOpenArrayArg_NoLeak;
