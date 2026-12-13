@@ -750,10 +750,16 @@ end;
 function TWaitQueue.Enqueue: TWaiter;
 var
   W: TWaiter;
+  Tok: TOsCancelToken;
 begin
   W := TWaiter.Create(Self, CurrentFiberTask(), nil);
   if W.FTask = nil then
-    W.FToken := Pointer(OsCancelToken());
+  begin
+    { through a local: a call result cast straight to Pointer is never
+      released, which leaked a count on the thread's token per wait }
+    Tok := OsCancelToken();
+    W.FToken := Pointer(Tok);
+  end;
   Self.Lock();
   Self.FItems.Add(W);
   Self.Unlock();

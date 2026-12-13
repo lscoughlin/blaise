@@ -30,10 +30,10 @@
       thread's waits;
     * a facade (tkFacade): Classes.TThread itself.  It is a handle, so
       CurrentThread() inside Execute returns the TThread object as an IThread.
-      It starts its own OS thread (RunFacade, run as a method so the worker
+      It starts its own OS thread (ThrdRunFacade, run as a method so the worker
       borrows Self), which is joined, not detached, by WaitFor.  It has a cancel
       token only under CancelOnTerminate (set before start; created by
-      SetCancelOnTerminate, installed by RunFacade).  Without it Terminate only
+      SetCancelOnTerminate, installed by ThrdRunFacade).  Without it Terminate only
       sets the flag and interrupts no wait; with it Terminate requests
       cancellation and an unhandled EFiberCancelled ends the thread.  The
       running thread holds a counted reference to the object only under
@@ -74,9 +74,9 @@
   as documented (setting it after start raises EThreadError) and the owner may
   drop its reference at once.  A fibre or thread that never finishes is
   therefore never freed: Terminate is how to end it.  The same holds for a
-  root handle until its thread detaches or exits.  The root context of a main
-  thread that a static build ends without running thread-exit handlers is not
-  finished by exit; it is released with the process.
+  root handle until its thread detaches or exits.  The root context of the
+  main thread, which gets no thread-exit handler, is finished by this unit's
+  finalization.
 
   Bind and Unbind raise ENotImplemented on every kind; card B5 wires them. }
 
@@ -130,26 +130,26 @@ type
     members are not an API. }
   TThreadHandle = class(IThread)
   private
-    Kind: TThreadKind;
-    Done: TWaitQueue;
+    ThrdKind: TThreadKind;
+    ThrdDone: TWaitQueue;
     FStarted: Int32;       { atomic: 0 / 1 }
     FFinished: Int32;      { atomic: 0 / 1 }
     FTerminated: Int32;    { atomic: 0 / 1 }
     FFreeOnTerm: Int32;
     FJoinClaim: Int32;     { atomic: the facade's OS-thread join, once }
     FOsThread: Int64;      { the facade's pthread, joined not detached }
-    KeyTask: Pointer;      { the fibre's task, fibre kinds }
-    KeyCtx: UInt64;        { the context's Id, dedicated, facade and root kinds }
-    Task: TFiberTask;      { keeps the task alive }
-    Pool: TSchedPool;
-    Proc: TFiberProc;
-    Arg: Pointer;
-    Token: TOsCancelToken;
-    OwnsToken: Boolean;
-    function IsSelf: Boolean;
-    procedure MarkFinished;
+    ThrdKeyTask: Pointer;      { the fibre's task, fibre kinds }
+    ThrdKeyCtx: UInt64;        { the context's Id, dedicated, facade and root kinds }
+    ThrdTask: TFiberTask;      { keeps the task alive }
+    ThrdPool: TSchedPool;
+    ThrdProc: TFiberProc;
+    ThrdArg: Pointer;
+    ThrdToken: TOsCancelToken;
+    ThrdOwnsToken: Boolean;
+    function ThrdIsSelf: Boolean;
+    procedure ThrdMarkFinished;
   public
-    constructor CreateHandle(AKind: TThreadKind);
+    constructor ThrdCreateHandle(AKind: TThreadKind);
     destructor Destroy; override;
     procedure Start;
     procedure Terminate;
@@ -160,18 +160,24 @@ type
     function GetTerminated: Boolean;
     function GetFreeOnTerminate: Boolean;
     procedure SetFreeOnTerminate(AValue: Boolean);
-    { Facade support (Classes.TThread).  RunWorkload is what the facade's own
+    { Facade support (Classes.TThread).  ThrdRunWorkload is what the facade's own
       OS thread runs between registering and finishing its context. }
-    procedure RunWorkload; virtual;
+    procedure ThrdRunWorkload; virtual;
     { The facade thread's start routine; a method so that the worker borrows
       Self instead of holding a counted reference (see Classes.TThread). }
-    procedure RunFacade;
-    function Started: Boolean;
+    procedure ThrdRunFacade;
+    { The Thrd members are the facade's plumbing.  Every member of this
+      class is in scope as a bare name in a Classes.TThread subclass and
+      would hide a program-level identifier of the same name (a global
+      Started broke a subclass), so the plumbing carries an unlikely prefix.
+      What remains visible with its plain name is the IThread surface and
+      the accessors of FreeOnTerminate and CancelOnTerminate. }
+    function ThrdStarted: Boolean;
     { The facade's pthread, once, for a joiner (0 when already claimed). }
-    function TakeOsThread: Int64;
+    function ThrdTakeOsThread: Int64;
     { CancelOnTerminate of a facade (Classes.TThread).  True makes Terminate
       also request cancellation of the facade's OS thread: its cancel token is
-      created here and installed by RunFacade.  Setting it after start raises
+      created here and installed by ThrdRunFacade.  Setting it after start raises
       EThreadError. }
     procedure SetCancelOnTerminate(AValue: Boolean);
     function GetCancelOnTerminate: Boolean;
@@ -211,6 +217,7 @@ type
   TThreadRunMethod = procedure of object;
 
 var
+  GMainCtxId: UInt64;         { the context the unit was initialised on: the main thread's }
   GRegMtx: array[0..7] of Int64;
   GReg: array of Pointer;      { raw TThreadHandle pointers }
   GRegN: Int;
@@ -274,8 +281,8 @@ begin
     while I < GRegN do
     begin
       H := TThreadHandle(GReg[I]);
-      if (H.Kind = tkFiberWrap) and (H.KeyTask <> Pointer(ATask)) and
-         TaskFinal(H.Task) then
+      if (H.ThrdKind = tkFiberWrap) and (H.ThrdKeyTask <> Pointer(ATask)) and
+         TaskFinal(H.ThrdTask) then
       begin
         Dead := GReg[I];
         GReg[I] := GReg[GRegN - 1];
@@ -283,8 +290,8 @@ begin
         GRegN := GRegN - 1;
         Break;
       end;
-      if ((H.Kind = tkFiber) or (H.Kind = tkFiberWrap)) and
-         (H.KeyTask = Pointer(ATask)) then
+      if ((H.ThrdKind = tkFiber) or (H.ThrdKind = tkFiberWrap)) and
+         (H.ThrdKeyTask = Pointer(ATask)) then
       begin
         Result := H;
         Break;
@@ -310,8 +317,8 @@ begin
   while I < GRegN do
   begin
     H := TThreadHandle(GReg[I]);
-    if ((H.Kind = tkDedicated) or (H.Kind = tkRoot) or (H.Kind = tkFacade)) and
-       (H.KeyCtx = AId) then
+    if ((H.ThrdKind = tkDedicated) or (H.ThrdKind = tkRoot) or (H.ThrdKind = tkFacade)) and
+       (H.ThrdKeyCtx = AId) then
     begin
       Result := H;
       Break;
@@ -324,44 +331,44 @@ end;
 
 { --- TThreadHandle ---------------------------------------------------------- }
 
-constructor TThreadHandle.CreateHandle(AKind: TThreadKind);
+constructor TThreadHandle.ThrdCreateHandle(AKind: TThreadKind);
 begin
-  Self.Kind := AKind;
-  Self.Done := TWaitQueue.Create();
+  Self.ThrdKind := AKind;
+  Self.ThrdDone := TWaitQueue.Create();
   Self.FStarted := 0;
   Self.FFinished := 0;
   Self.FTerminated := 0;
   Self.FFreeOnTerm := 0;
-  Self.KeyTask := nil;
-  Self.KeyCtx := 0;
-  Self.Task := nil;
-  Self.Pool := nil;
-  Self.Proc := nil;
-  Self.Arg := nil;
-  Self.Token := nil;
-  Self.OwnsToken := False;
+  Self.ThrdKeyTask := nil;
+  Self.ThrdKeyCtx := 0;
+  Self.ThrdTask := nil;
+  Self.ThrdPool := nil;
+  Self.ThrdProc := nil;
+  Self.ThrdArg := nil;
+  Self.ThrdToken := nil;
+  Self.ThrdOwnsToken := False;
   Self.FJoinClaim := 0;
   Self.FOsThread := 0;
 end;
 
 destructor TThreadHandle.Destroy;
 begin
-  if Self.OwnsToken and (Self.Token <> nil) then
-    Self.Token.Free();
-  Self.Done.Free();
+  if Self.ThrdOwnsToken and (Self.ThrdToken <> nil) then
+    Self.ThrdToken.Free();
+  Self.ThrdDone.Free();
   inherited Destroy();
 end;
 
-procedure TThreadHandle.MarkFinished;
+procedure TThreadHandle.ThrdMarkFinished;
 begin
   _AtomicAddInt32(@Self.FFinished, 1);
-  Self.Done.WakeAll();
+  Self.ThrdDone.WakeAll();
 end;
 
 function TThreadHandle.GetFinished: Boolean;
 begin
-  if Self.Kind = tkFiberWrap then
-    Result := TaskFinal(Self.Task)
+  if Self.ThrdKind = tkFiberWrap then
+    Result := TaskFinal(Self.ThrdTask)
   else
     Result := _AtomicAddInt32(@Self.FFinished, 0) <> 0;
 end;
@@ -369,8 +376,8 @@ end;
 function TThreadHandle.GetTerminated: Boolean;
 begin
   Result := _AtomicAddInt32(@Self.FTerminated, 0) <> 0;
-  if (not Result) and (Self.Task <> nil) then
-    Result := Self.Task.Cancelled;
+  if (not Result) and (Self.ThrdTask <> nil) then
+    Result := Self.ThrdTask.Cancelled;
 end;
 
 function TThreadHandle.GetFreeOnTerminate: Boolean;
@@ -399,36 +406,36 @@ begin
   raise ENotImplemented.Create('IThread.Unbind: owner card B5');
 end;
 
-function TThreadHandle.IsSelf: Boolean;
+function TThreadHandle.ThrdIsSelf: Boolean;
 var
   T: TFiberTask;
   C: PSlotContext;
 begin
   T := CurrentFiberTask();
-  if (Self.Kind = tkFiber) or (Self.Kind = tkFiberWrap) then
+  if (Self.ThrdKind = tkFiber) or (Self.ThrdKind = tkFiberWrap) then
   begin
-    Result := (Self.KeyTask <> nil) and (Pointer(T) = Self.KeyTask);
+    Result := (Self.ThrdKeyTask <> nil) and (Pointer(T) = Self.ThrdKeyTask);
     Exit;
   end;
   Result := False;
   if T <> nil then
     Exit;
-  if Self.KeyCtx = 0 then
+  if Self.ThrdKeyCtx = 0 then
     Exit;
   C := CtxActive();
-  Result := (C <> nil) and (C^.Id = Self.KeyCtx);
+  Result := (C <> nil) and (C^.Id = Self.ThrdKeyCtx);
 end;
 
 procedure TThreadHandle.Terminate;
 begin
   _AtomicAddInt32(@Self.FTerminated, 1);
-  if (Self.Kind = tkFiber) or (Self.Kind = tkFiberWrap) then
+  if (Self.ThrdKind = tkFiber) or (Self.ThrdKind = tkFiberWrap) then
   begin
-    if Self.Task <> nil then
-      FiberCancel(Self.Task);
+    if Self.ThrdTask <> nil then
+      FiberCancel(Self.ThrdTask);
   end
-  else if Self.Token <> nil then
-    Self.Token.RequestCancel();
+  else if Self.ThrdToken <> nil then
+    Self.ThrdToken.RequestCancel();
 end;
 
 procedure TThreadHandle.WaitFor;
@@ -440,18 +447,18 @@ var
 begin
   if _AtomicAddInt32(@Self.FStarted, 0) = 0 then
     Exit;
-  if Self.IsSelf() then
+  if Self.ThrdIsSelf() then
     raise EThreadError.Create('WaitFor: a thread cannot wait for itself');
   { an OS-thread caller gets a root handle, and with it a cancel token, so
     that its wait is interruptible }
   if CurrentFiberTask() = nil then
     Me := CurrentThread();
   Ms := -1;
-  if Self.Kind = tkFiberWrap then
+  if Self.ThrdKind = tkFiberWrap then
     Ms := WAIT_POLL_MS;
   while not Self.GetFinished() do
   begin
-    W := Self.Done.Enqueue();
+    W := Self.ThrdDone.Enqueue();
     if Self.GetFinished() then
     begin
       W.Wait(0);
@@ -461,20 +468,20 @@ begin
   end;
   { the facade's thread is joined, not detached: when WaitFor returns the OS
     thread is gone and its resources are freed }
-  if Self.Kind = tkFacade then
+  if Self.ThrdKind = tkFacade then
   begin
-    Th := Self.TakeOsThread();
+    Th := Self.ThrdTakeOsThread();
     if Th <> 0 then
       pthread_join(Th, nil);
   end;
 end;
 
-function TThreadHandle.Started: Boolean;
+function TThreadHandle.ThrdStarted: Boolean;
 begin
   Result := _AtomicAddInt32(@Self.FStarted, 0) <> 0;
 end;
 
-function TThreadHandle.TakeOsThread: Int64;
+function TThreadHandle.ThrdTakeOsThread: Int64;
 begin
   Result := 0;
   if _AtomicAddInt32(@Self.FJoinClaim, 1) = 0 then
@@ -483,30 +490,30 @@ end;
 
 procedure TThreadHandle.SetCancelOnTerminate(AValue: Boolean);
 begin
-  if Self.Started() then
+  if Self.ThrdStarted() then
     raise EThreadError.Create(
       'CancelOnTerminate must be set before the thread starts');
   if AValue then
   begin
-    if Self.Token = nil then
+    if Self.ThrdToken = nil then
     begin
-      Self.Token := TOsCancelToken.Create();
-      Self.Token.SetPolls();
-      Self.OwnsToken := True
+      Self.ThrdToken := TOsCancelToken.Create();
+      Self.ThrdToken.SetPolls();
+      Self.ThrdOwnsToken := True
     end
   end
-  else if Self.Token <> nil then
+  else if Self.ThrdToken <> nil then
   begin
-    if Self.OwnsToken then
-      Self.Token.Free();
-    Self.Token := nil;
-    Self.OwnsToken := False
+    if Self.ThrdOwnsToken then
+      Self.ThrdToken.Free();
+    Self.ThrdToken := nil;
+    Self.ThrdOwnsToken := False
   end;
 end;
 
 function TThreadHandle.GetCancelOnTerminate: Boolean;
 begin
-  Result := Self.Token <> nil;
+  Result := Self.ThrdToken <> nil;
 end;
 
 procedure OsCancelPoint;
@@ -528,10 +535,10 @@ begin
   Result := (Tok <> nil) and Tok.Polls();
 end;
 
-procedure TThreadHandle.RunWorkload;
+procedure TThreadHandle.ThrdRunWorkload;
 begin
-  if Self.Proc <> nil then
-    Self.Proc(Self.Arg);
+  if Self.ThrdProc <> nil then
+    Self.ThrdProc(Self.ThrdArg);
 end;
 
 { --- workloads -------------------------------------------------------------- }
@@ -544,7 +551,7 @@ var
   Was: Boolean;
 begin
   Was := RegRemove(AHandle);
-  AHandle.MarkFinished();
+  AHandle.ThrdMarkFinished();
   if Was then
     _ClassRelease(Pointer(AHandle));
 end;
@@ -556,10 +563,10 @@ var
 begin
   H := TThreadHandle(AArg);
   T := CurrentFiberTask();
-  H.KeyTask := Pointer(T);
+  H.ThrdKeyTask := Pointer(T);
   RegAdd(H);
   try
-    H.Proc(H.Arg);
+    H.ThrdProc(H.ThrdArg);
   finally
     FinishWorkload(H);
   end;
@@ -572,12 +579,12 @@ var
 begin
   H := TThreadHandle(AArg);
   C := CtxCurrent();
-  H.KeyCtx := C^.Id;
+  H.ThrdKeyCtx := C^.Id;
   RegAdd(H);
-  SetOsCancelToken(H.Token);
+  SetOsCancelToken(H.ThrdToken);
   try
     try
-      H.Proc(H.Arg);
+      H.ThrdProc(H.ThrdArg);
     except
       { the exception does not outlive the thread; a cancelled workload ends
         here as well }
@@ -592,21 +599,21 @@ end;
   context, run the workload, then finish (leave the registry, mark finished,
   drop the FreeOnTerminate reference).  Run as a method: a call on Self takes
   no reference, so a running facade does not pin its owner's instance. }
-procedure TThreadHandle.RunFacade;
+procedure TThreadHandle.ThrdRunFacade;
 var
   C: PSlotContext;
   Pinned: Boolean;
   Installed: Boolean;
 begin
   C := CtxCurrent();
-  Self.KeyCtx := C^.Id;
+  Self.ThrdKeyCtx := C^.Id;
   RegAdd(Self);
-  Installed := Self.Token <> nil;
+  Installed := Self.ThrdToken <> nil;
   if Installed then
-    SetOsCancelToken(Self.Token);
+    SetOsCancelToken(Self.ThrdToken);
   try
     try
-      Self.RunWorkload();
+      Self.ThrdRunWorkload();
     except
       { a cancellation that Execute did not catch ends the thread here: the
         handle is finished below, as for a normal return }
@@ -615,11 +622,11 @@ begin
       end
     end
   finally
-    if Installed and (OsCancelToken() = Self.Token) then
+    if Installed and (OsCancelToken() = Self.ThrdToken) then
       SetOsCancelToken(nil);
     Pinned := Self.FFreeOnTerm <> 0;
     RegRemove(Self);
-    Self.MarkFinished();
+    Self.ThrdMarkFinished();
     { the last touch of the instance: this release may destroy it }
     if Pinned then
       _ClassRelease(Pointer(Self));
@@ -633,18 +640,18 @@ var
   Th: Int64;
   Entry: TThreadRunMethod;
 begin
-  if (Self.Kind = tkFiberWrap) or (Self.Kind = tkRoot) then
+  if (Self.ThrdKind = tkFiberWrap) or (Self.ThrdKind = tkRoot) then
     Exit;
   if _AtomicAddInt32(@Self.FStarted, 1) <> 0 then
     Exit;
   { the running context's reference.  A facade (TThread) holds one only
     under FreeOnTerminate: its owner's reference is what keeps the thread
     alive, and releasing the last one terminates and joins it. }
-  if (Self.Kind <> tkFacade) or (Self.FFreeOnTerm <> 0) then
+  if (Self.ThrdKind <> tkFacade) or (Self.FFreeOnTerm <> 0) then
     _ClassAddRef(Pointer(Self));
-  if Self.Kind = tkFacade then
+  if Self.ThrdKind = tkFacade then
   begin
-    Entry := @Self.RunFacade;
+    Entry := @Self.ThrdRunFacade;
     if pthread_create(@Self.FOsThread, nil, PPointer(@Entry)^, Pointer(Self)) <> 0 then
     begin
       _AtomicSubInt32(@Self.FStarted, 1);
@@ -653,10 +660,10 @@ begin
     end;
     Exit;
   end;
-  if Self.Kind = tkFiber then
+  if Self.ThrdKind = tkFiber then
   begin
     try
-      P := Self.Pool;
+      P := Self.ThrdPool;
       if P = nil then
         P := CurrentPool();
       T := P.Spawn(@FiberEntry, Pointer(Self), 0);
@@ -665,8 +672,8 @@ begin
       _ClassRelease(Pointer(Self));
       raise;
     end;
-    Self.Task := T;
-    Self.KeyTask := Pointer(T);
+    Self.ThrdTask := T;
+    Self.ThrdKeyTask := Pointer(T);
     if _AtomicAddInt32(@Self.FTerminated, 0) <> 0 then
       FiberCancel(T);
   end
@@ -688,10 +695,10 @@ function NewFiberThread(AProc: TFiberProc; AArg: Pointer;
 var
   H: TThreadHandle;
 begin
-  H := TThreadHandle.CreateHandle(tkFiber);
-  H.Proc := AProc;
-  H.Arg := AArg;
-  H.Pool := APool;
+  H := TThreadHandle.ThrdCreateHandle(tkFiber);
+  H.ThrdProc := AProc;
+  H.ThrdArg := AArg;
+  H.ThrdPool := APool;
   Result := H;
 end;
 
@@ -699,11 +706,11 @@ function NewDedicatedThread(AProc: TFiberProc; AArg: Pointer): IThread;
 var
   H: TThreadHandle;
 begin
-  H := TThreadHandle.CreateHandle(tkDedicated);
-  H.Proc := AProc;
-  H.Arg := AArg;
-  H.Token := TOsCancelToken.Create();
-  H.OwnsToken := True;
+  H := TThreadHandle.ThrdCreateHandle(tkDedicated);
+  H.ThrdProc := AProc;
+  H.ThrdArg := AArg;
+  H.ThrdToken := TOsCancelToken.Create();
+  H.ThrdOwnsToken := True;
   Result := H;
 end;
 
@@ -719,12 +726,12 @@ begin
   H := RegFindCtx(AId);
   if H = nil then
     Exit;
-  if H.Kind <> tkRoot then
+  if H.ThrdKind <> tkRoot then
     Exit;
-  if (H.Token <> nil) and (OsCancelToken() = H.Token) then
+  if (H.ThrdToken <> nil) and (OsCancelToken() = H.ThrdToken) then
     SetOsCancelToken(nil);
   Was := RegRemove(H);
-  H.MarkFinished();
+  H.ThrdMarkFinished();
   if Was then
     _ClassRelease(Pointer(H));
 end;
@@ -746,9 +753,9 @@ begin
     H := RegFindTask(T);
     if H = nil then
     begin
-      H := TThreadHandle.CreateHandle(tkFiberWrap);
-      H.Task := T;
-      H.KeyTask := Pointer(T);
+      H := TThreadHandle.ThrdCreateHandle(tkFiberWrap);
+      H.ThrdTask := T;
+      H.ThrdKeyTask := Pointer(T);
       H.FStarted := 1;
       _ClassAddRef(Pointer(H));
       RegAdd(H);
@@ -760,15 +767,15 @@ begin
   H := RegFindCtx(C^.Id);
   if H = nil then
   begin
-    H := TThreadHandle.CreateHandle(tkRoot);
-    H.KeyCtx := C^.Id;
+    H := TThreadHandle.ThrdCreateHandle(tkRoot);
+    H.ThrdKeyCtx := C^.Id;
     H.FStarted := 1;
-    H.Token := OsCancelToken();
-    if H.Token = nil then
+    H.ThrdToken := OsCancelToken();
+    if H.ThrdToken = nil then
     begin
-      H.Token := TOsCancelToken.Create();
-      H.OwnsToken := True;
-      SetOsCancelToken(H.Token);
+      H.ThrdToken := TOsCancelToken.Create();
+      H.ThrdOwnsToken := True;
+      SetOsCancelToken(H.ThrdToken);
     end;
     _ClassAddRef(Pointer(H));
     RegAdd(H);
@@ -793,5 +800,12 @@ end;
 initialization
   pthread_mutex_init(@GRegMtx[0], nil);
   GRegN := 0;
+  GMainCtxId := CtxCurrent()^.Id;
+
+finalization
+  { The main thread's root context (made by CurrentThread, for instance by
+    WaitFor on a TThread) gets no thread-exit hook, so its handle and the
+    cancel token it owns would be left to the process; release them here. }
+  FinishRoot(GMainCtxId);
 
 end.
