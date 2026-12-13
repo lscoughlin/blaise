@@ -2528,6 +2528,13 @@ begin
   Self.CancelGen := 0;
   Self.InjectorHead := nil;
   Self.InjectorTail := nil;
+  { Valid from creation: the default pool's injector is used from other threads
+    in single-worker mode (SingleWorkerEnqueue) before any pool is started.  A
+    zero-filled pthread mutex only happens to work on Linux; on macOS locking it
+    fails (EINVAL) and excludes nothing, so concurrent hand-overs corrupted the
+    injector and lost resumed fibres. }
+  pthread_mutex_init(@Self.InjectorMtx[0], nil);
+  pthread_mutex_init(@Self.TaskMtx[0], nil);
 end;
 
 procedure TSchedPool.Start(ANumWorkers: Int; AOwnThreads: Boolean);
@@ -2560,8 +2567,6 @@ begin
   Self.AllTasks := TList<TFiberTask>.Create();
   Self.InjectorHead := nil;
   Self.InjectorTail := nil;
-  pthread_mutex_init(@Self.InjectorMtx[0], nil);
-  pthread_mutex_init(@Self.TaskMtx[0], nil);
   Self.GlobalLive := 0;
   Self.OwnThreads := AOwnThreads;
   Self.ExternalThreads := AExternal;
