@@ -89,6 +89,12 @@ const
   INADDR_ANY      = 0;          { 0.0.0.0  — all interfaces }
   INADDR_LOOPBACK = 16777343;   { 127.0.0.1 = htonl($7F000001) }
 
+  { IPPROTO_TCP level and TCP_NODELAY option (Nagle off).  Both values are the
+    same on Linux, macOS, FreeBSD and Windows, so they are plain constants
+    rather than layout-seam functions. }
+  IPPROTO_TCP = 6;
+  TCP_NODELAY = 1;
+
 { OS-divergent socket constants, resolved by the linked
   rtl.platform.layout.<os> seam (e.g. SOL_SOCKET is 1 on Linux but $FFFF on
   FreeBSD).  Functions rather than consts so ONE compiled unit serves every
@@ -133,6 +139,8 @@ function Connect(AFd: Int32; AAddr: Pointer; AAddrLen: Int32): Int32;
   external name 'connect';
 function SetSockOpt(AFd, ALevel, AOptName: Int32; AOptVal: Pointer; AOptLen: Int32): Int32;
   external name 'setsockopt';
+function GetSockOpt(AFd, ALevel, AOptName: Int32; AOptVal: Pointer; AOptLen: Pointer): Int32;
+  external name 'getsockopt';
 function Recv(AFd: Int32; ABuf: Pointer; ALen: Int64; AFlags: Int32): Int64;
   external name 'recv';
 function Send(AFd: Int32; ABuf: Pointer; ALen: Int64; AFlags: Int32): Int64;
@@ -236,6 +244,17 @@ function BytesToString(ABuf: Pointer; ACount: Int): string;
   covers each send (Linux, FreeBSD); sets SO_NOSIGPIPE on macOS, which has no
   MSG_NOSIGNAL. }
 procedure SuppressSigPipe(AFd: Int);
+
+{ Turn Nagle's algorithm off (TCP_NODELAY) on AFd, so a small send leaves at
+  once instead of waiting for the ACK of an earlier one.  Returns True when the
+  kernel accepted the option.  Call it on every connected TCP socket that
+  writes a response in more than one send; the HTTP servers and TCP clients in
+  this library do.  A failure is not fatal: the socket still works, only with
+  Nagle's delay. }
+function SetNoDelay(AFd: Int; AOn: Boolean): Boolean;
+
+{ True if TCP_NODELAY is set on AFd (read back with getsockopt). }
+function GetNoDelay(AFd: Int): Boolean;
 
 { Ignore SIGPIPE process-wide so a write to a closed socket cannot terminate
   the process.  Call once at startup. }
@@ -529,6 +548,7 @@ begin
     Result := -1;
     Exit;
   end;
+  SetNoDelay(Fd, True);
   Result := Fd;
 end;
 
@@ -544,6 +564,7 @@ begin
   begin
     MakeBlocking(Result);
     SuppressSigPipe(Result);
+    SetNoDelay(Result, True);
   end;
 end;
 
@@ -676,6 +697,28 @@ begin
     One := 1;
     SetSockOpt(AFd, SOL_SOCKET(), SO_NOSIGPIPE(), @One, 4);
   end;
+end;
+
+function SetNoDelay(AFd: Int; AOn: Boolean): Boolean;
+var
+  One: Int32;
+begin
+  if AOn then
+    One := 1
+  else
+    One := 0;
+  Result := SetSockOpt(AFd, IPPROTO_TCP, TCP_NODELAY, @One, 4) = 0;
+end;
+
+function GetNoDelay(AFd: Int): Boolean;
+var
+  Val, Len: Int32;
+begin
+  Val := 0;
+  Len := 4;
+  if GetSockOpt(AFd, IPPROTO_TCP, TCP_NODELAY, @Val, @Len) <> 0 then
+    Exit(False);
+  Result := Val <> 0;
 end;
 
 procedure IgnoreSigPipe;
