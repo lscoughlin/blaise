@@ -26,7 +26,7 @@ unit async.reactor.epoll;
 interface
 
 uses
-  SysUtils, async.reactor;
+  SysUtils, async.reactor, runtime.atomic;
 
 type
   { Linux epoll adapter (edge-triggered, eventfd wake). }
@@ -36,7 +36,7 @@ type
     FWakeFd: Int;      { eventfd for cross-thread Wake, registered on FEpFd }
     FEventBuf: Pointer;    { array of epoll_event (12 bytes each, packed) }
     FEventCap: Int;    { capacity of FEventBuf in events }
-    FCount: Int;       { fds registered by callers (excludes the wake fd) }
+    FCount: Int32;     { fds registered by callers (excludes the wake fd); atomic }
     procedure Ctl(AOp, AFd: Int; AInterest: TIoInterests; AToken: Pointer);
     procedure EnsureBuf(ACap: Int);
   public
@@ -209,7 +209,10 @@ end;
 procedure TEpollReactor.Add(AFd: Int; AInterest: TIoInterests; AToken: Pointer);
 begin
   Self.Ctl(EPOLL_CTL_ADD, AFd, AInterest, AToken);
-  Self.FCount := Self.FCount + 1;
+  { Atomic: fibres on different workers Add and Remove concurrently, and a
+    lost update left the count at 0 with an fd registered, so no worker polled
+    the reactor and the fibre slept to its deadline (card B5c). }
+  _AtomicAddInt32(@Self.FCount, 1);
 end;
 
 procedure TEpollReactor.Modify(AFd: Int; AInterest: TIoInterests; AToken: Pointer);
@@ -223,8 +226,8 @@ var
 begin
   Empty := [];
   Self.Ctl(EPOLL_CTL_DEL, AFd, Empty, nil);
-  if Self.FCount > 0 then
-    Self.FCount := Self.FCount - 1;
+  if _AtomicSubInt32(@Self.FCount, 1) <= 0 then
+    _AtomicAddInt32(@Self.FCount, 1);
 end;
 
 { The epoll instance is itself readable while it holds a ready event (the
@@ -304,7 +307,7 @@ end;
 
 function TEpollReactor.FdCount: Int;
 begin
-  Result := Self.FCount;
+  Result := _AtomicAddInt32(@Self.FCount, 0);
 end;
 
 function CreateOsReactor: TReactor;
