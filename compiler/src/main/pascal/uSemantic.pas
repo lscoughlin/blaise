@@ -10879,7 +10879,7 @@ var
 begin
   Result := '';
   if (ASym = nil) or not ASym.IsGlobal or (ASym.Kind <> skVariable) or
-     ASym.IsClassVar or ASym.IsThreadVar or (ASym.OwningUnit = '') then
+     ASym.IsClassVar or (ASym.OwningUnit = '') then
     Exit;
   if not AQualified and (FContestedGlobals.IndexOf(ASym.Name) < 0) then
     Exit;
@@ -10895,6 +10895,10 @@ begin
     Alias.IsGlobal := True;
     Alias.IsWeak := ASym.IsWeak;
     Alias.IsUnretained := ASym.IsUnretained;
+    { a threadvar's alias is a threadvar of the same kind: the backends
+      address it through the thread-local model, not as a plain global }
+    Alias.IsThreadVar := ASym.IsThreadVar;
+    Alias.IsNativeTLS := ASym.IsNativeTLS;
     if FTable.DefineGlobal(Alias) then
     begin
       { DefineGlobal stamps the unit being analysed; the alias must carry no

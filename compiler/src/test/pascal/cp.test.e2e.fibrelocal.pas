@@ -20,7 +20,12 @@ unit cp.test.e2e.fibrelocal;
   second group needs fibres: two fibres on one worker see different slots,
   and the address of a slot is the same before and after a yield.  That group
   runs only where the backend generates the context-relative sequence, which
-  today is x86-64; the arm64 and Windows cards enable it for their target. }
+  today is x86-64; the arm64 and Windows cards enable it for their target.
+
+  The last group (card A3b) declares a threadvar of the same bare name in two
+  units, or in a unit and the program, fibre-local or [NativeTLS] or mixed,
+  and checks that each keeps its own slot under its qualified name, built cold
+  and then from the cached objects. }
 
 interface
 
@@ -45,6 +50,10 @@ type
     procedure TestRun_FibreSlot_SurvivesYieldAcrossManagedValue;
     procedure TestRun_ManagedValue_MainThreadNoFibres_FinalisedOnceAtExit;
     procedure TestRun_ManagedValue_ReleasedOnceAtFibreExit;
+    procedure TestRun_SameNamedThreadVars_FibreLocalPair_SeparateStorage;
+    procedure TestRun_SameNamedThreadVars_NativeTLSPair_SeparateStorage;
+    procedure TestRun_SameNamedThreadVars_MixedPair_SeparateStorage;
+    procedure TestRun_SameNamedThreadVar_UnitAndProgram_SeparateStorage;
   end;
 
 implementation
@@ -451,6 +460,171 @@ begin
   if not FibresRunFibreLocal() then begin Ignore('fibre-local threadvars: x86-64 only until the arm64 card'); Exit; end;
   AssertRTLRunsOnOne(beNative, 'fibrefree', SrcReleasedAtFibreExit,
     'freed 4 main True' + LE, 0);
+end;
+
+const
+  SameFibA = '''
+    unit sntfa;
+    interface
+    threadvar Cnt: Int32 = 10; Tag: string;
+    procedure BumpA;
+    implementation
+    procedure BumpA; begin Cnt := Cnt + 1; Tag := Tag + 'a' end;
+    end.
+    ''';
+  SameFibB = '''
+    unit sntfb;
+    interface
+    threadvar Cnt: Int32 = 20; Tag: string;
+    procedure BumpB;
+    implementation
+    procedure BumpB; begin Cnt := Cnt + 2; Tag := Tag + 'b' end;
+    end.
+    ''';
+  SameNatA = '''
+    unit sntna;
+    interface
+    threadvar [NativeTLS] Cnt: Int32 = 10;
+    procedure BumpA;
+    implementation
+    procedure BumpA; begin Cnt := Cnt + 1 end;
+    end.
+    ''';
+  SameNatB = '''
+    unit sntnb;
+    interface
+    threadvar [NativeTLS] Cnt: Int32 = 20;
+    procedure BumpB;
+    implementation
+    procedure BumpB; begin Cnt := Cnt + 2 end;
+    end.
+    ''';
+  SameMixB = '''
+    unit sntmb;
+    interface
+    threadvar [NativeTLS] Cnt: Int32 = 20;
+    procedure BumpB;
+    implementation
+    procedure BumpB; begin Cnt := Cnt + 2 end;
+    end.
+    ''';
+  SameFibProg = '''
+    program sntprog;
+    uses sntfa, sntfb;
+    begin
+      WriteLn(sntfa.Cnt, ' ', sntfb.Cnt);
+      sntfa.Cnt := 1; sntfb.Cnt := 2;
+      WriteLn(sntfa.Cnt, ' ', sntfb.Cnt);
+      BumpA(); BumpB(); BumpB();
+      WriteLn(sntfa.Cnt, ' ', sntfb.Cnt, ' ', sntfa.Tag, ' ', sntfb.Tag);
+    end.
+    ''';
+  SameFibExpect = '10 20' + LE + '1 2' + LE + '2 6 a bb' + LE;
+  SameNatProg = '''
+    program sntprog;
+    uses sntna, sntnb;
+    begin
+      WriteLn(sntna.Cnt, ' ', sntnb.Cnt);
+      sntna.Cnt := 1; sntnb.Cnt := 2;
+      WriteLn(sntna.Cnt, ' ', sntnb.Cnt);
+      BumpA(); BumpB(); BumpB();
+      WriteLn(sntna.Cnt, ' ', sntnb.Cnt);
+    end.
+    ''';
+  SameNatExpect = '10 20' + LE + '1 2' + LE + '2 6' + LE;
+  SameMixProg = '''
+    program sntprog;
+    uses sntfa, sntmb;
+    begin
+      WriteLn(sntfa.Cnt, ' ', sntmb.Cnt);
+      sntfa.Cnt := 1; sntmb.Cnt := 2;
+      WriteLn(sntfa.Cnt, ' ', sntmb.Cnt);
+      BumpA(); BumpB(); BumpB();
+      WriteLn(sntfa.Cnt, ' ', sntmb.Cnt, ' ', sntfa.Tag);
+    end.
+    ''';
+  SameMixExpect = '10 20' + LE + '1 2' + LE + '2 6 a' + LE;
+  SameUnitInProg = '''
+    unit sntpu;
+    interface
+    threadvar Cnt: Int32 = 10;
+    procedure BumpU;
+    implementation
+    procedure BumpU; begin Cnt := Cnt + 1 end;
+    end.
+    ''';
+  SameProgOwn = '''
+    program sntprog;
+    uses sntpu;
+    threadvar Cnt: Int32 = 20;
+    begin
+      WriteLn(sntpu.Cnt, ' ', Cnt);
+      sntpu.Cnt := 1; Cnt := 2;
+      WriteLn(sntpu.Cnt, ' ', Cnt);
+      BumpU();
+      WriteLn(sntpu.Cnt, ' ', Cnt);
+    end.
+    ''';
+  SameProgExpect = '10 20' + LE + '1 2' + LE + '2 2' + LE;
+
+procedure TE2EFibreLocalTests.TestRun_SameNamedThreadVars_FibreLocalPair_SeparateStorage;
+var
+  Output: string;
+  RCode: Int;
+begin
+  { two units each declare a fibre-local threadvar of the same bare name: a
+    qualified reference reaches the declaring unit's own slot, built cold and
+    then from the cached objects }
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertTrue('cold: ' + Output,
+    CompileAndRunWithUnits(SameFibA, SameFibB, SameFibProg, Output, RCode));
+  AssertEquals('exit code', 0, RCode);
+  AssertEquals('stdout', SameFibExpect, Output);
+  AssertTrue('warm: ' + Output, CompileAndRunInScratch(SameFibProg, Output, RCode));
+  AssertEquals('warm stdout', SameFibExpect, Output);
+end;
+
+procedure TE2EFibreLocalTests.TestRun_SameNamedThreadVars_NativeTLSPair_SeparateStorage;
+var
+  Output: string;
+  RCode: Int;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertTrue('cold: ' + Output,
+    CompileAndRunWithUnits(SameNatA, SameNatB, SameNatProg, Output, RCode));
+  AssertEquals('exit code', 0, RCode);
+  AssertEquals('stdout', SameNatExpect, Output);
+  AssertTrue('warm: ' + Output, CompileAndRunInScratch(SameNatProg, Output, RCode));
+  AssertEquals('warm stdout', SameNatExpect, Output);
+end;
+
+procedure TE2EFibreLocalTests.TestRun_SameNamedThreadVars_MixedPair_SeparateStorage;
+var
+  Output: string;
+  RCode: Int;
+begin
+  { one fibre-local, one [NativeTLS], same bare name }
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertTrue('cold: ' + Output,
+    CompileAndRunWithUnits(SameFibA, SameMixB, SameMixProg, Output, RCode));
+  AssertEquals('exit code', 0, RCode);
+  AssertEquals('stdout', SameMixExpect, Output);
+  AssertTrue('warm: ' + Output, CompileAndRunInScratch(SameMixProg, Output, RCode));
+  AssertEquals('warm stdout', SameMixExpect, Output);
+end;
+
+procedure TE2EFibreLocalTests.TestRun_SameNamedThreadVar_UnitAndProgram_SeparateStorage;
+var
+  Output: string;
+  RCode: Int;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertTrue('cold: ' + Output,
+    CompileAndRunWithUnitNative('sntpu', SameUnitInProg, SameProgOwn, Output, RCode));
+  AssertEquals('exit code', 0, RCode);
+  AssertEquals('stdout', SameProgExpect, Output);
+  AssertTrue('warm: ' + Output, CompileAndRunInScratch(SameProgOwn, Output, RCode));
+  AssertEquals('warm stdout', SameProgExpect, Output);
 end;
 
 initialization
