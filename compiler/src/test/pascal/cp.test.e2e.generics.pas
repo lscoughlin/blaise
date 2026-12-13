@@ -77,6 +77,14 @@ type
       variable or routine, a unit-qualified implementation variable, and
       a private member through an instance stay rejected (F1b) }
     procedure TestRun_GenericBodyForeignAccessRejected;
+    { a generic method and a generic free routine can read the defining
+      unit's implementation-section scalar constants (untyped and typed)
+      when instantiated from another unit; two units with the same
+      constant name do not clash (F1c) }
+    procedure TestRun_GenericBodyImplConstsVisible;
+    { foreign code still cannot reach them: a bare or unit-qualified
+      implementation-section constant stays rejected (F1c) }
+    procedure TestRun_GenericBodyForeignConstAccessRejected;
     { A constraint violation on a template declared in a unit is reported
       at the program's line, in the program -- not at that line "in" the
       template's unit (BUG-20261120-constraint-error-no-location) }
@@ -2932,6 +2940,127 @@ begin
   AssertFalse('a private method must not be callable abroad', Ok);
   AssertTrue('the diagnostic names the access violation, got: ' + Output,
              Pos('''VPriv'' is not accessible', Output) >= 0);
+end;
+
+procedure TE2EGenericsTests.TestRun_GenericBodyImplConstsVisible;
+const
+  UA = '''
+    unit f1cconsa;
+    interface
+    type TBox<T> = class
+      procedure Run(X: T);
+      function Sum: Int;
+    end;
+    function BoxBump<T>(B: TBox<T>): Int;
+    implementation
+    const K = 42;
+    const S: string = 'a';
+    procedure TBox<T>.Run(X: T);
+    begin WriteLn(K + 1); WriteLn(S); end;
+    function TBox<T>.Sum: Int;
+    begin Result := K; end;
+    function BoxBump<T>(B: TBox<T>): Int;
+    begin Result := B.Sum() + K; end;
+    end.
+    ''';
+  UB = '''
+    unit f1cconsb;
+    interface
+    type TOther<T> = class
+      procedure Go(X: T);
+    end;
+    implementation
+    const K = 1000;
+    const S: string = 'b';
+    procedure TOther<T>.Go(X: T);
+    begin WriteLn(K); WriteLn(S); end;
+    end.
+    ''';
+  PSrc = '''
+    program P;
+    uses f1cconsa, f1cconsb;
+    var B: TBox<Int>; O: TOther<Int>;
+    begin
+      B := TBox<Int>.Create();
+      B.Run(0);
+      WriteLn(B.Sum());
+      WriteLn(BoxBump<Int>(B));
+      O := TOther<Int>.Create();
+      O.Go(0);
+      B.Free(); O.Free()
+    end.
+    ''';
+  Expected = '43' + LE + 'a' + LE + '42' + LE + '84' + LE +
+    '1000' + LE + 'b' + LE;
+var
+  Output: string;
+  RCode: Int;
+  Ok: Boolean;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  WriteScratchUnit(UA);
+  WriteScratchUnit(UB);
+  { Start cold even on a rerun: a warm build loads the units from their
+    cached .bif, which carries no implementation-section constants, so
+    the generic bodies cannot resolve them there — the same .bif
+    limitation F1 documents for implementation routines (F1 STOP,
+    reported; not implemented here). }
+  DeleteScratchFile('f1cconsa.o');
+  DeleteScratchFile('f1cconsb.o');
+  Ok := CompileAndRunInScratch(PSrc, Output, RCode);
+  AssertTrue('compile+run: ' + Output, Ok);
+  AssertEquals('exit code', 0, RCode);
+  AssertEquals('impl-section consts from generic bodies', Expected, Output);
+  DeleteScratchFile('f1cconsa.o');
+  DeleteScratchFile('f1cconsb.o');
+  Ok := CompileAndRunInScratchDebug(PSrc, Output, RCode);
+  AssertTrue('--debug compile+run: ' + Output, Ok);
+  AssertEquals('--debug exit code (output: ' + Output + ')', 0, RCode);
+  AssertTrue('--debug no leak report, got: ' + Output, Pos('leak', Output) < 0);
+end;
+
+procedure TE2EGenericsTests.TestRun_GenericBodyForeignConstAccessRejected;
+const
+  UA = '''
+    unit f1cfore;
+    interface
+    type TBox<T> = class
+      procedure Run(X: T);
+    end;
+    implementation
+    const KFore = 7;
+    const SFore: string = 'z';
+    procedure TBox<T>.Run(X: T);
+    begin WriteLn(KFore); WriteLn(SFore); end;
+    end.
+    ''';
+  PBareConst = '''
+    program P;
+    uses f1cfore;
+    begin WriteLn(KFore); end.
+    ''';
+  PQualifiedConst = '''
+    program P;
+    uses f1cfore;
+    begin WriteLn(f1cfore.KFore); end.
+    ''';
+var
+  Output: string;
+  RCode: Int;
+  Ok: Boolean;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  WriteScratchUnit(UA);
+  DeleteScratchFile('f1cfore.o');
+  Ok := CompileAndRunInScratch(PBareConst, Output, RCode);
+  AssertFalse('a bare impl-section constant must not resolve abroad', Ok);
+  AssertTrue('the diagnostic names the constant, got: ' + Output,
+             Pos('''KFore''', Output) >= 0);
+  DeleteScratchFile('f1cfore.o');
+  Ok := CompileAndRunInScratch(PQualifiedConst, Output, RCode);
+  AssertFalse('a unit-qualified impl-section constant must not resolve', Ok);
+  AssertTrue('the diagnostic names the constant, got: ' + Output,
+             Pos('''KFore''', Output) >= 0);
 end;
 
 initialization
