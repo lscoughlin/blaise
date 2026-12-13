@@ -22,6 +22,7 @@ type
   protected
     procedure SetUp; override;
   published
+    procedure TestRun_NilInterfaceArgumentAtRegisterBoundary;
     { a property that shares its name with an inherited parameterless method
       hides it for a bare read, on an interface and on a class receiver --
       the method stays reachable as X.Size().  The interface read called the
@@ -3133,6 +3134,35 @@ begin
       H.Free()
     end.
     ''', '114' + LE, 0);
+end;
+
+procedure TE2EInterfaceTests.TestRun_NilInterfaceArgumentAtRegisterBoundary;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertRunsOnAll('''
+    program P;
+    type
+      IWake = interface procedure Wake; end;
+      TProbe = class
+        constructor Create(A, B, C, D, E: Int; const Wake: IWake;
+          Deadline: Int64 = 0; Budget: Int = 65536);
+      end;
+    constructor TProbe.Create(A, B, C, D, E: Int; const Wake: IWake;
+      Deadline: Int64; Budget: Int);
+    begin
+      inherited Create();
+      if Wake <> nil then Halt(1);
+      WriteLn(Deadline, ' ', Budget)
+    end;
+    var
+      Probe: TProbe;
+      Empty: IWake;
+    begin
+      Probe := TProbe.Create(1, 2, 3, 4, 5, Empty, 777, 888);
+      Probe := TProbe.Create(1, 2, 3, 4, 5, nil, 777, 888);
+      Probe := TProbe.Create(1, 2, 3, 4, 5, nil)
+    end.
+    ''', '777 888' + LE + '777 888' + LE + '0 65536' + LE, 0);
 end;
 
 initialization
