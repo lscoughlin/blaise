@@ -97,11 +97,14 @@ begin
   Result := Rl.RlimCur;
 end;
 
-function RecvFull(AFd: Int; ABuf: Pointer; ALen: Int): Boolean;
+{ AErr receives the failing result (a negative kernel error, 0 for EOF,
+  IO_ETIMEDOUT for a deadline); 1 when the call succeeded. }
+function RecvFullE(AFd: Int; ABuf: Pointer; ALen: Int; var AErr: Int64): Boolean;
 var
   Got: Int;
   N: Int64;
 begin
+  AErr := 1;
   Got := 0;
   while Got < ALen do
   begin
@@ -111,6 +114,7 @@ begin
       N := FiberRecv(AFd, Pointer(UInt(ABuf) + UInt(Got)), ALen - Got);
     if N <= 0 then
     begin
+      AErr := N;
       GLastN := N;
       GLastWhere := 1;
       Exit(False);
@@ -120,11 +124,19 @@ begin
   Result := True;
 end;
 
-function SendFull(AFd: Int; ABuf: Pointer; ALen: Int): Boolean;
+function RecvFull(AFd: Int; ABuf: Pointer; ALen: Int): Boolean;
+var
+  Err: Int64;
+begin
+  Result := RecvFullE(AFd, ABuf, ALen, Err);
+end;
+
+function SendFullE(AFd: Int; ABuf: Pointer; ALen: Int; var AErr: Int64): Boolean;
 var
   Sent: Int;
   N: Int64;
 begin
+  AErr := 1;
   Sent := 0;
   while Sent < ALen do
   begin
@@ -134,6 +146,7 @@ begin
       N := FiberSend(AFd, Pointer(UInt(ABuf) + UInt(Sent)), ALen - Sent);
     if N <= 0 then
     begin
+      AErr := N;
       GLastN := N;
       GLastWhere := 2;
       Exit(False);
@@ -141,6 +154,13 @@ begin
     Sent := Sent + Int(N);
   end;
   Result := True;
+end;
+
+function SendFull(AFd: Int; ABuf: Pointer; ALen: Int): Boolean;
+var
+  Err: Int64;
+begin
+  Result := SendFullE(AFd, ABuf, ALen, Err);
 end;
 
 { The server side of one connection, run as a fibre of the fibre pool. }
@@ -188,7 +208,11 @@ procedure AcceptorBody(AArg: Pointer);
 var
   Fd: Int;
 begin
-  while _AtomicAddInt32(@GAccepted, 0) < GWant do
+  { Also stops once every client has finished: a connection the kernel dropped
+    before it was accepted (see ClientBody) is never accepted, so waiting for
+    GWant accepts alone would wait forever. }
+  while (_AtomicAddInt32(@GAccepted, 0) < GWant) and
+        (_AtomicAddInt32(@GReplied, 0) + _AtomicAddInt32(@GFailed, 0) < GWant) do
   begin
     Fd := FiberAcceptT(GListenFd, 1000);
     if Fd >= 0 then
@@ -210,61 +234,86 @@ end;
 
 procedure ClientBody(AArg: Pointer);
 var
-  Fd, Rc, R, Attempt: Int;
+  Fd, Rc, R, Attempt, Resets: Int;
   SA: TSockAddrIn;
   Req, Rep: array[0..7] of Byte;
-  Ok: Boolean;
+  Ok, Redo: Boolean;
+  Err: Int64;
 begin
-  Fd := Socket(AF_INET, SOCK_STREAM, 0);
-  if Fd < 0 then
+  Resets := 0;
+  Redo := True;
+  while Redo do
   begin
-    _AtomicAddInt32(@GFailed, 1);
-    Exit;
-  end;
-  FillSockAddr(SA, INADDR_LOOPBACK, GPort);
-  { A burst of connects can overflow the listener's accept queue (macOS caps the
-    backlog at 128): the refused or reset attempt is retried on a new socket. }
-  Rc := -1;
-  Attempt := 0;
-  while (Rc <> 0) and (Attempt < 50) do
-  begin
-    if Attempt > 0 then
+    Redo := False;
+    Fd := Socket(AF_INET, SOCK_STREAM, 0);
+    if Fd < 0 then
     begin
-      c_close_fd(Fd);
-      FiberSleep(20);
-      Fd := Socket(AF_INET, SOCK_STREAM, 0);
-      if Fd < 0 then
-        Break;
+      _AtomicAddInt32(@GFailed, 1);
+      Exit;
     end;
-    SetNonBlocking(Fd);
-    if GTimed then
-      Rc := FiberConnectT(Fd, @SA, 16, 30000)
-    else
-      Rc := FiberConnect(Fd, @SA, 16);
-    Attempt := Attempt + 1;
-  end;
-  if (Fd < 0) or (Rc <> 0) then
-  begin
-    GLastN := Rc;
-    GLastWhere := 3;
-    _AtomicAddInt32(@GFailed, 1);
-    if Fd >= 0 then
+    FillSockAddr(SA, INADDR_LOOPBACK, GPort);
+    { A burst of connects can overflow the listener's accept queue (macOS caps
+      the backlog at 128): the refused or reset attempt is retried on a new
+      socket. }
+    Rc := -1;
+    Attempt := 0;
+    while (Rc <> 0) and (Attempt < 50) do
+    begin
+      if Attempt > 0 then
+      begin
+        c_close_fd(Fd);
+        FiberSleep(20);
+        Fd := Socket(AF_INET, SOCK_STREAM, 0);
+        if Fd < 0 then
+          Break;
+      end;
+      SetNonBlocking(Fd);
+      if GTimed then
+        Rc := FiberConnectT(Fd, @SA, 16, 30000)
+      else
+        Rc := FiberConnect(Fd, @SA, 16);
+      Attempt := Attempt + 1;
+    end;
+    if (Fd < 0) or (Rc <> 0) then
+    begin
+      GLastN := Rc;
+      GLastWhere := 3;
+      _AtomicAddInt32(@GFailed, 1);
+      if Fd >= 0 then
+        c_close_fd(Fd);
+      Exit;
+    end;
+    Ok := True;
+    Err := 1;
+    R := 0;
+    while Ok and (R < GRounds) do
+    begin
+      Req[0] := Byte(R);
+      Req[1] := Byte(Int(UInt(AArg)) and 255);
+      Req[2] := 0; Req[3] := 0; Req[4] := 0; Req[5] := 0; Req[6] := 0; Req[7] := 0;
+      Ok := SendFullE(Fd, @Req[0], 8, Err);
+      if Ok then
+        Ok := RecvFullE(Fd, @Rep[0], 8, Err);
+      if Ok and ((Rep[0] <> Byte(Req[0] + 1)) or (Rep[1] <> Req[1])) then
+        Ok := False;
+      if not Ok then
+        Break;
+      R := R + 1;
+    end;
+    { macOS can reset a connection that connect() already reported as
+      established, before the server's accept() ever returns it, when the host
+      is busy (reproduced with a plain C client and listener, no Blaise code:
+      a few of 100 loopback connections in a burst under CPU load).  The
+      server never sees such a connection, so the client does what any
+      client does: connect again.  Only a reset on the first request counts;
+      a reset later in a connection, a short reply or a timeout is a failure. }
+    if (not Ok) and (R = 0) and (Err < 0) and (Err <> IO_ETIMEDOUT) and
+       (Resets < 20) then
+    begin
+      Resets := Resets + 1;
       c_close_fd(Fd);
-    Exit;
-  end;
-  Ok := True;
-  R := 0;
-  while Ok and (R < GRounds) do
-  begin
-    Req[0] := Byte(R);
-    Req[1] := Byte(Int(UInt(AArg)) and 255);
-    Req[2] := 0; Req[3] := 0; Req[4] := 0; Req[5] := 0; Req[6] := 0; Req[7] := 0;
-    Ok := SendFull(Fd, @Req[0], 8);
-    if Ok then
-      Ok := RecvFull(Fd, @Rep[0], 8);
-    if Ok and ((Rep[0] <> Byte(Req[0] + 1)) or (Rep[1] <> Req[1])) then
-      Ok := False;
-    R := R + 1;
+      Redo := True;
+    end;
   end;
   if Ok then
     _AtomicAddInt32(@GReplied, 1)
@@ -413,19 +462,11 @@ end;
 
 procedure TFiberPoolIoTests.TestPoolServes_SingleWorkerClients;
 begin
-  {$IFDEF DARWIN}
-  Ignore('open issue on macOS: with the clients on the single-worker scheduler a few replies are never delivered');
-  Exit;
-  {$ENDIF}
   Self.RunScenario(0, 4, 1000, 1, False);
 end;
 
 procedure TFiberPoolIoTests.TestPoolServes_SingleWorkerClients_Timed;
 begin
-  {$IFDEF DARWIN}
-  Ignore('open issue on macOS: with the clients on the single-worker scheduler a few replies are never delivered');
-  Exit;
-  {$ENDIF}
   Self.RunScenario(0, 4, 1000, 1, True);
 end;
 
