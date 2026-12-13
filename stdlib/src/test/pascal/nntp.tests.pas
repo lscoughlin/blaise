@@ -31,7 +31,7 @@ interface
 
 uses
   blaise.testing, SysUtils, Net.Tcp, Net.Nntp, Net.Nntp.Server, Net.Mail.Reply,
-  async.fibers, async.io, Net.Sockets, Generics.Collections;
+  async.fibers, async.io, Net.Sockets, Generics.Collections, Test.Ports;
 
 type
   TNntpClientTests = class(TTestCase)
@@ -48,7 +48,6 @@ type
 implementation
 
 const
-  MOCK_PORT = 29671;
   { The article body the mock serves for ARTICLE.  Includes a line that starts
     with '.' so dot-stuffing/unstuffing is exercised, plus a CRLF and a NUL to
     prove the transfer is byte-exact and binary-clean once reassembled. }
@@ -60,6 +59,7 @@ const
 
 var
   GServer: TTcpServer;
+  GMockPort: UInt16;
   GHandler: IConnHandler;
   { results captured by the client fiber }
   GConnOk: Boolean;
@@ -157,7 +157,7 @@ var
 begin
   FiberSleep(2);
   Cli := TNntpClient.Create();
-  GConnOk := Cli.Connect('127.0.0.1', MOCK_PORT);
+  GConnOk := Cli.Connect('127.0.0.1', GMockPort);
   if GConnOk then
   begin
     GModeOk := Cli.ModeReader();
@@ -181,9 +181,20 @@ begin
 end;
 
 procedure TNntpClientTests.TestGroupArticleListPost;
+var
+  PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
 begin
-  GServer := TTcpServer.Create(MOCK_PORT);
-  AssertTrue('server start', GServer.Start());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    GServer := TTcpServer.Create(PORT);
+    Started := GServer.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('server start', Started);
+  GMockPort := PORT;
   GHandler := TMockNntpHandler.Create();
   GConnOk := False;
   GModeOk := False;
@@ -229,7 +240,6 @@ end;
   --------------------------------------------------------------------------- }
 
 const
-  SRV_PORT = 29681;
   { The article stored + fetched back.  Leading-dot line + NUL prove dot-stuffing
     and binary-clean byte-exact round-trip. }
   RT_ART = 'Subject: roundtrip' + #10 + 'From: bob' + #10 + #10
@@ -319,6 +329,7 @@ end;
 
 var
   GSrv: TNntpServer;
+  GSrvPort: UInt16;
   GStore: INntpStore;
   GRtConnOk: Boolean;
   GRtGroupOk: Boolean;
@@ -347,7 +358,7 @@ var
 begin
   FiberSleep(2);
   Cli := TNntpClient.Create();
-  GRtConnOk := Cli.Connect('127.0.0.1', SRV_PORT);
+  GRtConnOk := Cli.Connect('127.0.0.1', GSrvPort);
   if GRtConnOk then
   begin
     Cli.ModeReader();
@@ -378,9 +389,20 @@ begin
 end;
 
 procedure TNntpServerTests.TestClientServerRoundTrip;
+var
+  PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
 begin
-  GSrv := TNntpServer.Create(SRV_PORT);
-  AssertTrue('server start', GSrv.Start());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    GSrv := TNntpServer.Create(PORT);
+    Started := GSrv.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('server start', Started);
+  GSrvPort := PORT;
   GStore := TMemNntpStore.Create('comp.test');
   GRtConnOk := False;
   GRtGroupOk := False;

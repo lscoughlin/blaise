@@ -23,7 +23,7 @@ interface
 
 uses
   blaise.testing, SysUtils, Net.Tcp, Net.Pop3, Net.Mail.Reply,
-  async.fibers, Net.Sockets;
+  async.fibers, Net.Sockets, Test.Ports;
 
 type
   TPop3Tests = class(TTestCase)
@@ -112,11 +112,19 @@ begin
 end;
 
 procedure TPop3Tests.TestAuthStatRetrDeleQuit;
-const
-  PORT = 29601;
+var
+  PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
 begin
-  GServer := TTcpServer.Create(PORT);
-  AssertTrue('server start', GServer.Start());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    GServer := TTcpServer.Create(PORT);
+    Started := GServer.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('server start', Started);
   GHandler := TMockPop3Handler.Create();
   GPort := PORT;
   GUserOk := False;
