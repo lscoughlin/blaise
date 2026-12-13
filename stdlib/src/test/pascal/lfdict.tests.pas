@@ -37,10 +37,15 @@
   distinct), string keys and values round-trip, an interface live-count
   proving removed and freed dictionaries release every reference (no leak
   harness exists in stdlib/src/test/pascal, so the live count is the leak
-  check, as in lfqueue.tests.pas), and a mixed random workload from OS
+  check, as in lfqueue.tests.pas), a mixed random workload from OS
   threads against a lock-protected TDictionary reference model per key
   (disjoint key ranges per worker, so every Try*/read outcome must match
-  the model exactly).
+  the model exactly), and two retire-safety regressions (G5b2): a
+  remove/collect/traverse race hammering adjacent keys while EpochCollect
+  advances under traversal (a freed-while-linked node would fault or
+  corrupt the chain), and a replace/remove race on one boxed value (a
+  double-freed cell would destroy its box twice, which the live count
+  catches even when the heap survives).
 
   BOUNDED WAITS.  The dictionary never blocks, so a broken dictionary would
   spin, not hang: every worker spin is bounded by a deadline (MonotonicNowNs)
@@ -84,6 +89,8 @@ type
     procedure TestStringKeysAndValues;
     procedure TestManaged_DrainAndFreeReleaseAll;
     procedure TestMixedWorkloadVsReference;
+    procedure TestRemoveThenTraverseAfterEpochAdvance;
+    procedure TestReplaceRaceWithConcurrentRemove;
   end;
 
   { Value comparers (same roles as in concdict.tests.pas). }
@@ -1531,6 +1538,208 @@ begin
   AssertEquals('lock-free matches the model', 0, LDFails);
   LDTakedown();
   AssertEquals('nothing pending', 0, LFDrain());
+end;
+
+{ --- NEW (G5b2): remove, epoch advance, then traverse ------------------------ }
+
+{ Gap-1 regression.  Two threads hammer PutIfAbsent/TryRemove on adjacent
+  keys (adjacent hashes share one chain, so concurrent unlinks contend and
+  inline unlink CASes fail) while a third advances the epoch under them
+  and a fourth traverses.  Under retire-on-mark a failed inline unlink
+  would leave a retired-but-linked node that EpochCollect then frees while
+  linked, and the traversing thread would fault or corrupt the chain.
+  Under unlink-before-retire a marked-but-unlinked node is never freed, so
+  the run is safe by construction; the quiescent checks below confirm the
+  chain settles (keys removable, count exact, nothing pending). }
+
+const
+  LD_RT_ITERS = 300;  { insert/remove pairs per worker }
+  LD_RT_KEYS = 8;     { adjacent keys sharing one chain }
+
+var
+  LDRTStop: Int32;
+  LDRTT0: Int64;
+
+procedure LDRTRWWorker(AArg: Pointer);
+var
+  J, I: Int;
+begin
+  for J := 0 to LD_RT_ITERS - 1 do
+    for I := 0 to LD_RT_KEYS - 1 do
+    begin
+      LDInt.PutIfAbsent(I, 7000 + I);
+      LDInt.TryRemove(I, 7000 + I);
+    end;
+end;
+
+procedure LDRTCollector(AArg: Pointer);
+begin
+  while _AtomicAddInt32(@LDRTStop, 0) = 0 do
+    EpochCollect();
+end;
+
+procedure LDRTReader(AArg: Pointer);
+var
+  V, G, I: Int;
+begin
+  while _AtomicAddInt32(@LDRTStop, 0) = 0 do
+  begin
+    for I := 0 to LD_RT_KEYS - 1 do
+    begin
+      { Values never change (only removed): a visible value is the
+        pre-remove one, and GetItem sees it or the default. }
+      if LDInt.TryGet(I, V) then
+      begin
+        if V <> 7000 + I then
+        begin
+          _AtomicAddInt32(@LDFails, 1);
+          Exit;
+        end;
+      end;
+      G := LDInt.GetItem(I);
+      if (G <> 7000 + I) and (G <> 0) then
+      begin
+        _AtomicAddInt32(@LDFails, 1);
+        Exit;
+      end;
+    end;
+    if (MonotonicNowNs() - LDRTT0) div 1000000 > LD_DEADLINE_MS then
+    begin
+      _AtomicAddInt32(@LDFails, 1);
+      Exit;
+    end;
+  end;
+end;
+
+procedure TLockFreeDictNewTests.TestRemoveThenTraverseAfterEpochAdvance;
+var
+  I, V: Int;
+  TP: array[0..3] of Int64;
+begin
+  AssertEquals('drain leaves nothing', 0, LFDrain());
+  LDSetup(True);
+  LDRTStop := 0;
+  LDRTT0 := MonotonicNowNs();
+  TP[0] := 0;
+  TP[1] := 0;
+  TP[2] := 0;
+  TP[3] := 0;
+  pthread_create(@TP[0], nil, Pointer(@LDRTRWWorker), nil);
+  pthread_create(@TP[1], nil, Pointer(@LDRTRWWorker), nil);
+  pthread_create(@TP[2], nil, Pointer(@LDRTCollector), nil);
+  pthread_create(@TP[3], nil, Pointer(@LDRTReader), nil);
+  pthread_join(TP[0], nil);
+  pthread_join(TP[1], nil);
+  _AtomicAddInt32(@LDRTStop, 1);
+  pthread_join(TP[2], nil);
+  pthread_join(TP[3], nil);
+  { Quiescent: a traversal (which unlinks and retires any marked-but-still-
+    linked leftover) then removal of what is present. }
+  for I := 0 to LD_RT_KEYS - 1 do
+    if LDInt.TryGet(I, V) then
+      if not LDInt.TryRemove(I, V) then
+        _AtomicAddInt32(@LDFails, 1);
+  AssertEquals('empty again', 0, LDInt.Count);
+  AssertEquals('no expectation failed', 0, LDFails);
+  { The chain settles: reinsert and read back every key. }
+  for I := 0 to LD_RT_KEYS - 1 do
+    if not LDInt.PutIfAbsent(I, 8000 + I) then
+      _AtomicAddInt32(@LDFails, 1);
+  for I := 0 to LD_RT_KEYS - 1 do
+  begin
+    if not LDInt.TryGet(I, V) then
+      _AtomicAddInt32(@LDFails, 1)
+    else if V <> 8000 + I then
+      _AtomicAddInt32(@LDFails, 1);
+  end;
+  for I := 0 to LD_RT_KEYS - 1 do
+    if not LDInt.TryRemove(I, 8000 + I) then
+      _AtomicAddInt32(@LDFails, 1);
+  AssertEquals('no expectation failed', 0, LDFails);
+  LDTakedown();
+  AssertEquals('nothing pending', 0, LFDrain());
+end;
+
+{ --- NEW (G5b2): replace racing with concurrent remove ----------------------- }
+
+{ Gap-2 regression.  A replacer and a remover race on one boxed value:
+  when the cell CAS wins on an already-marked node, the new cell is
+  node-owned (freed by FreeNode) while the detached old cell is retired
+  exactly once.  Retiring the new cell as well would free it twice, which
+  destroys its box twice: the live count catches that even when the heap
+  survives, and a torn chain would fail the quiescent checks. }
+
+const
+  LD_RR_ITERS = 300;  { race rounds per worker }
+
+procedure LDRRReplacer(AArg: Pointer);
+var
+  J: Int;
+  Cur, NewB: TLFBox;
+begin
+  for J := 0 to LD_RR_ITERS - 1 do
+  begin
+    if LDBox.TryGet(1, Cur) then
+    begin
+      NewB := TLFBox.Create(100000 + J);
+      LDBox.TryReplace(1, Cur, NewB);
+      NewB := nil;
+      Cur := nil;
+    end;
+  end;
+end;
+
+procedure LDRRRemover(AArg: Pointer);
+var
+  J: Int;
+  Cur, Fresh: TLFBox;
+begin
+  for J := 0 to LD_RR_ITERS - 1 do
+  begin
+    if LDBox.TryGet(1, Cur) then
+    begin
+      LDBox.TryRemove(1, Cur);
+      Cur := nil;
+    end;
+    Fresh := TLFBox.Create(J);
+    LDBox.PutIfAbsent(1, Fresh);
+    Fresh := nil;
+  end;
+end;
+
+procedure TLockFreeDictNewTests.TestReplaceRaceWithConcurrentRemove;
+var
+  TP: array[0..1] of Int64;
+  V: TLFBox;
+  LB: Int32;
+begin
+  AssertEquals('drain leaves nothing', 0, LFDrain());
+  LDSetup(True);
+  LB := _AtomicAddInt32(@GLFProbeLive, 0);
+  if not LDBox.PutIfAbsent(1, TLFBox.Create(-1)) then
+    _AtomicAddInt32(@LDFails, 1);
+  TP[0] := 0;
+  TP[1] := 0;
+  pthread_create(@TP[0], nil, Pointer(@LDRRReplacer), nil);
+  pthread_create(@TP[1], nil, Pointer(@LDRRRemover), nil);
+  pthread_join(TP[0], nil);
+  pthread_join(TP[1], nil);
+  { Quiescent: whatever box survives is live, the key removes cleanly,
+    and every destroyed box was destroyed exactly once. }
+  V := LDBox.GetItem(1);
+  if V <> nil then
+  begin
+    if not LDBox.TryRemove(1, V) then
+      _AtomicAddInt32(@LDFails, 1);
+    V := nil;
+  end;
+  AssertEquals('empty again', 0, LDBox.Count);
+  AssertEquals('no expectation failed', 0, LDFails);
+  LDTakedown();
+  AssertEquals('nothing pending', 0, LFDrain());
+  if _AtomicAddInt32(@GLFProbeLive, 0) <> LB then
+    AssertEquals('every box destroyed exactly once', LB,
+      _AtomicAddInt32(@GLFProbeLive, 0));
 end;
 
 initialization
