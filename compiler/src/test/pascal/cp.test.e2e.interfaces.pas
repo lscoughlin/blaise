@@ -22,6 +22,7 @@ type
   protected
     procedure SetUp; override;
   published
+    procedure TestRun_InterfaceResultAcrossLargeFrame;
     { a property that shares its name with an inherited parameterless method
       hides it for a bare read, on an interface and on a class receiver --
       the method stays reachable as X.Size().  The interface read called the
@@ -3459,6 +3460,23 @@ begin
   if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit end;
   AssertRunsOnAll(Src, 'GA' + LE + 'GBase' + LE, 0);
 end;
+procedure TE2EInterfaceTests.TestRun_InterfaceResultAcrossLargeFrame;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertRunsOnAll('''
+    program P;
+    type
+      TBlock = record Data: array[0..319] of Byte; end;
+      IValue = interface function Value: Int; end;
+      TItem = class(IValue) function Value: Int; end;
+    function TItem.Value: Int; begin Result := 17 end;
+    function Make(const Block: TBlock): IValue;
+    begin if Block.Data[319] = 9 then Result := TItem.Create() else Result := nil end;
+    var Block: TBlock; Item: IValue;
+    begin Block.Data[319] := 9; Item := Make(Block); WriteLn(Item.Value()) end.
+    ''', '17' + LE, 0);
+end;
+
 
 initialization
   RegisterTest(TE2EInterfaceTests);
