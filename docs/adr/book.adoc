@@ -146,6 +146,8 @@ include::0137-a-set-of-an-explicitly-numbered-enum-is-sized-by-its-highest.adoc[
 
 include::0143-enumeration-names.adoc[leveloffset=+2]
 
+include::0152-unrelated-enumerations-are-incompatible.adoc[leveloffset=+2]
+
 == Constants and variables
 
 include::0062-typed-constants.adoc[leveloffset=+2]
@@ -182,6 +184,8 @@ include::0136-an-explicitly-numbered-enum-indexes-an-array-over-its.adoc[levelof
 
 include::0144-static-and-open-array-indices-are-always-bounds-checked.adoc[leveloffset=+2]
 
+include::0151-an-array-constant-converts-to-a-dynamic-array.adoc[leveloffset=+2]
+
 == Records
 
 include::0011-packed-records.adoc[leveloffset=+2]
@@ -209,6 +213,8 @@ include::0120-an-implementation-repeats-its-declaration.adoc[leveloffset=+2]
 include::0131-types-and-generic-routines-declared-inside-a-routine.adoc[leveloffset=+2]
 
 include::0138-inline-procedural-types.adoc[leveloffset=+2]
+
+include::0150-const-parameters-are-read-only.adoc[leveloffset=+2]
 
 == Classes
 
