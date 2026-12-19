@@ -71,6 +71,10 @@ type
     SymRef:   TSymRef;
     MemSym:   string;    { mem: [xN, sym@PAGEOFF] }
     MemSymRef: TSymRef;
+    IsQ:      Boolean;   { a 128-bit SIMD&FP register qN (ldr/str) }
+    IsVec:    Boolean;   { a vector register vN.<T> or element vN.<T>[i] }
+    VArr:     string;    { vector arrangement: '16b', '1d', '2d', '1q', 'd' }
+    VLane:    Int32;     { element index of vN.<T>[i], else -1 }
   end;
 
   TLineKind = (alBlank, alLabel, alDirective, alInstr);
@@ -319,6 +323,64 @@ begin
   end;
 end;
 
+{ A SIMD&FP operand the scalar parser does not know: a 128-bit register
+  qN (as ldr/str take it), a vector vN.<T> (v3.16b, v0.1d, v1.2d, v2.1q) or
+  a vector element vN.<T>[i] (v2.d[1]).  Fills AOp and returns True on a
+  match; leaves AOp untouched otherwise. }
+function TryParseVecReg(const S: string; var AOp: TA64Op): Boolean;
+var
+  P, Q, N, Lane: Int;
+  Arr: string;
+begin
+  Result := False;
+  if Length(S) < 2 then Exit;
+  if StrAt(S, 0) = Ord('q') then
+  begin
+    N := StrToIntDef(Copy(S, 1, Length(S) - 1), -1);
+    if (N < 0) or (N > 31) then Exit;
+    AOp.Kind := okReg;
+    AOp.Reg := N;
+    AOp.Is64 := True;
+    AOp.IsFP := True;
+    AOp.IsQ := True;
+    Result := True;
+    Exit;
+  end;
+  if StrAt(S, 0) <> Ord('v') then Exit;
+  P := Pos('.', S);
+  if P < 2 then Exit;
+  N := StrToIntDef(Copy(S, 1, P - 1), -1);
+  if (N < 0) or (N > 31) then Exit;
+  Arr := Copy(S, P + 1, Length(S) - P - 1);
+  Lane := -1;
+  Q := Pos('[', Arr);
+  if Q >= 0 then
+  begin
+    if StrAt(Arr, Length(Arr) - 1) <> Ord(']') then Exit;
+    Lane := StrToIntDef(Copy(Arr, Q + 1, Length(Arr) - Q - 2), -1);
+    if Lane < 0 then Exit;
+    Arr := Copy(Arr, 0, Q);
+  end;
+  if (Arr <> '16b') and (Arr <> '8b') and (Arr <> '1d') and (Arr <> '2d')
+     and (Arr <> '1q') and (Arr <> 'd') then
+    Exit;
+  AOp.Kind := okReg;
+  AOp.Reg := N;
+  AOp.Is64 := True;
+  AOp.IsFP := True;
+  AOp.IsVec := True;
+  AOp.VArr := Arr;
+  AOp.VLane := Lane;
+  Result := True;
+end;
+
+{ True when AOp is the vector register vN.<AArr> (no element index). }
+function IsVecArr(const AOp: TA64Op; const AArr: string): Boolean;
+begin
+  Result := (AOp.Kind = okReg) and AOp.IsVec and (AOp.VLane < 0)
+    and (AOp.VArr = AArr);
+end;
+
 function ParseOperand(const S: string): TA64Op;
 var
   R: Int32;
@@ -333,8 +395,15 @@ begin
   Result.PreIdx := False;
   Result.PostIdx := False;
   Result.MemImm := 0;
+  Result.IsQ := False;
+  Result.IsVec := False;
+  Result.VArr := '';
+  Result.VLane := -1;
   if S = '' then Exit;
   C0 := StrAt(S, 0);
+
+  if TryParseVecReg(LowerS(S), Result) then
+    Exit;
 
   if TryParseReg(LowerS(S), R, Is64, IsFP, IsSP) then
   begin
@@ -1193,6 +1262,62 @@ procedure TArm64Assembler.HandleDirective;
     LineError('unknown directive: ' + FL.Mnemonic);
   end;
 
+{ The 32-bit encoding of an LSE atomic mnemonic (ldadd, ldclr, ldeor,
+  ldset, swp, cas, each with an optional a, l or al ordering suffix), or 0 when
+  AMnem is not one.  The caller sets bit 30 for the 64-bit form. }
+function LseAtomicBase(const AMnem: string): Int32;
+var
+  Stem, Suffix: string;
+  Base, AcqBit, RelBit: Int32;
+  N: Int;
+begin
+  Result := 0;
+  if Copy(AMnem, 0, 3) = 'cas' then
+  begin
+    Stem := 'cas';
+    Base := Int32($88A07C00);
+    AcqBit := Int32($00400000);
+    RelBit := Int32($00008000);
+  end
+  else if Copy(AMnem, 0, 3) = 'swp' then
+  begin
+    Stem := 'swp';
+    Base := Int32($B8208000);
+    AcqBit := Int32($00800000);
+    RelBit := Int32($00400000);
+  end
+  else
+  begin
+    Stem := Copy(AMnem, 0, 5);
+    if Stem = 'ldadd' then Base := Int32($B8200000)
+    else if Stem = 'ldclr' then Base := Int32($B8201000)
+    else if Stem = 'ldeor' then Base := Int32($B8202000)
+    else if Stem = 'ldset' then Base := Int32($B8203000)
+    else Exit;
+    AcqBit := Int32($00800000);
+    RelBit := Int32($00400000);
+  end;
+  N := Length(Stem);
+  Suffix := Copy(AMnem, N, Length(AMnem) - N);
+  if Suffix = '' then Result := Base
+  else if Suffix = 'a' then Result := Base or AcqBit
+  else if Suffix = 'l' then Result := Base or RelBit
+  else if Suffix = 'al' then Result := Base or AcqBit or RelBit;
+end;
+
+{ The CRm value of a DMB option, or -1 for one this assembler does not
+  accept. }
+function DmbOption(const AOpt: string): Int32;
+begin
+  if AOpt = 'sy' then Result := 15
+  else if AOpt = 'st' then Result := 14
+  else if AOpt = 'ld' then Result := 13
+  else if AOpt = 'ish' then Result := 11
+  else if AOpt = 'ishst' then Result := 10
+  else if AOpt = 'ishld' then Result := 9
+  else Result := -1;
+end;
+
 procedure TArm64Assembler.EncodeInstr;
   var
     Delta: Int;
@@ -1203,10 +1328,104 @@ procedure TArm64Assembler.EncodeInstr;
     WidthM1: Int32;
     LN, LImmR, LImmS: Int32;
     HashPos: Int;
+    Arr: string;
   begin
     { zero-operand }
     if FL.Mnemonic = 'nop' then begin EmitW(Int32($D503201F)); Exit; end;
     if FL.Mnemonic = 'ret' then begin EmitW(Int32($D65F03C0)); Exit; end;
+
+    { The cryptographic extension (FEAT_AES): aese and aesd are one AES
+      round's AddRoundKey, (Inv)ShiftRows and (Inv)SubBytes; aesmc and
+      aesimc are (Inv)MixColumns.  Both operands are vN.16b. }
+    if (FL.Mnemonic = 'aese') or (FL.Mnemonic = 'aesd')
+       or (FL.Mnemonic = 'aesmc') or (FL.Mnemonic = 'aesimc') then
+    begin
+      NeedOps(2);
+      if not IsVecArr(FA[0], '16b') or not IsVecArr(FA[1], '16b') then
+        LineError(FL.Mnemonic + ' takes two vN.16b registers');
+      if FL.Mnemonic = 'aese' then Wd := Int32($4E284800)
+      else if FL.Mnemonic = 'aesd' then Wd := Int32($4E285800)
+      else if FL.Mnemonic = 'aesmc' then Wd := Int32($4E286800)
+      else Wd := Int32($4E287800);
+      EmitW(Wd or (FA[1].Reg shl 5) or FA[0].Reg);
+      Exit;
+    end;
+
+    { Polynomial (carry-less) multiply long, FEAT_PMULL: pmull multiplies
+      the low 64-bit elements (vD.1q, vN.1d, vM.1d), pmull2 the high ones
+      (vD.1q, vN.2d, vM.2d), into a 128-bit product. }
+    if (FL.Mnemonic = 'pmull') or (FL.Mnemonic = 'pmull2') then
+    begin
+      NeedOps(3);
+      if FL.Mnemonic = 'pmull' then
+      begin
+        Arr := '1d';
+        Wd := Int32($0EE0E000);
+      end
+      else
+      begin
+        Arr := '2d';
+        Wd := Int32($4EE0E000);
+      end;
+      if not IsVecArr(FA[0], '1q') or not IsVecArr(FA[1], Arr)
+         or not IsVecArr(FA[2], Arr) then
+        LineError(FL.Mnemonic + ' takes vD.1q, vN.' + Arr + ', vM.' + Arr);
+      EmitW(Wd or (FA[2].Reg shl 16) or (FA[1].Reg shl 5) or FA[0].Reg);
+      Exit;
+    end;
+
+    { Vector bitwise logic on all 128 bits: and/orr/eor vD.16b, vN.16b, vM.16b. }
+    if ((FL.Mnemonic = 'eor') or (FL.Mnemonic = 'and') or (FL.Mnemonic = 'orr'))
+       and (FNOps > 0) and FA[0].IsVec then
+    begin
+      NeedOps(3);
+      if not IsVecArr(FA[0], '16b') or not IsVecArr(FA[1], '16b')
+         or not IsVecArr(FA[2], '16b') then
+        LineError(FL.Mnemonic + ' takes three vN.16b registers');
+      if FL.Mnemonic = 'eor' then Wd := Int32($6E201C00)
+      else if FL.Mnemonic = 'and' then Wd := Int32($4E201C00)
+      else Wd := Int32($4EA01C00);
+      EmitW(Wd or (FA[2].Reg shl 16) or (FA[1].Reg shl 5) or FA[0].Reg);
+      Exit;
+    end;
+
+    { The 64-bit element moves between a general register and a vector:
+      umov (alias mov) xD, vN.d[i] and ins (alias mov) vD.d[i], xN. }
+    if ((FL.Mnemonic = 'mov') or (FL.Mnemonic = 'umov') or (FL.Mnemonic = 'ins'))
+       and (FNOps = 2) and (FA[0].IsVec or FA[1].IsVec) then
+    begin
+      if FA[1].IsVec and (FL.Mnemonic <> 'ins') then
+      begin
+        if (FA[1].VArr <> 'd') or (FA[1].VLane < 0) or (FA[1].VLane > 1)
+           or FA[0].IsVec or FA[0].IsFP or not FA[0].Is64 then
+          LineError(FL.Mnemonic + ' takes xD, vN.d[0] or vN.d[1]');
+        EmitW(Int32($4E083C00) or (FA[1].VLane shl 20) or (FA[1].Reg shl 5)
+          or FA[0].Reg);
+        Exit;
+      end;
+      if FA[0].IsVec and (FL.Mnemonic <> 'umov') then
+      begin
+        if (FA[0].VArr <> 'd') or (FA[0].VLane < 0) or (FA[0].VLane > 1)
+           or FA[1].IsVec or FA[1].IsFP or not FA[1].Is64 then
+          LineError(FL.Mnemonic + ' takes vD.d[0] or vD.d[1], xN');
+        EmitW(Int32($4E081C00) or (FA[0].VLane shl 20) or (FA[1].Reg shl 5)
+          or FA[0].Reg);
+        Exit;
+      end;
+      LineError(FL.Mnemonic + ': unsupported vector operands');
+    end;
+
+    { rev: reverse the bytes of a general register (byte-swap). }
+    if FL.Mnemonic = 'rev' then
+    begin
+      NeedOps(2);
+      if (FA[0].Kind <> okReg) or (FA[1].Kind <> okReg) or FA[0].IsFP
+         or FA[1].IsFP or (FA[0].Is64 <> FA[1].Is64) then
+        LineError('rev takes two general registers of one width');
+      if FA[0].Is64 then Wd := Int32($DAC00C00) else Wd := Int32($5AC00800);
+      EmitW(Wd or (FA[1].Reg shl 5) or FA[0].Reg);
+      Exit;
+    end;
 
     if FL.Mnemonic = 'brk' then
     begin
@@ -1530,6 +1749,33 @@ procedure TArm64Assembler.EncodeInstr;
       NeedOps(2);
       if FA[1].Kind <> okMem then
         LineError('memory operand expected');
+      { the 128-bit SIMD&FP register qN: size 00 with opc 11 (load) or 10
+        (store); the scaled offset counts 16-byte units }
+      if FA[0].IsQ then
+      begin
+        if (FL.Mnemonic <> 'ldr') and (FL.Mnemonic <> 'str')
+           and (FL.Mnemonic <> 'ldur') and (FL.Mnemonic <> 'stur') then
+          LineError(FL.Mnemonic + ' does not take a q register');
+        if FA[1].MemSymRef <> srNone then
+          LineError('a q register load or store takes no symbol offset');
+        if StrAt(FL.Mnemonic, 0) = Ord('l') then Opc := 3 else Opc := 2;
+        if FA[1].PreIdx or FA[1].PostIdx then
+          EmitW(EncodeLdStPrePost(0, True, Opc, FA[1].PreIdx, FA[0].Reg,
+            FA[1].Base, FA[1].MemImm))
+        else if (FL.Mnemonic = 'ldur') or (FL.Mnemonic = 'stur')
+                or (FA[1].MemImm < 0) or ((FA[1].MemImm mod 16) <> 0) then
+          EmitW(EncLdStUnscaled(0, True, Opc, FA[0].Reg, FA[1].Base,
+            FA[1].MemImm))
+        else
+        begin
+          if FA[1].MemImm div 16 > 4095 then
+            LineError('load-store offset out of range');
+          EmitW(Int32($3D000000) or (Opc shl 22)
+            or (Int32(FA[1].MemImm div 16) shl 10) or (FA[1].Base shl 5)
+            or FA[0].Reg);
+        end;
+        Exit;
+      end;
       { pre/post-index single-register forms ([sp, #-16]! / [sp], #16) —
         the backend's 16-byte stack brackets. }
       if FA[1].PreIdx or FA[1].PostIdx then
@@ -1609,30 +1855,50 @@ procedure TArm64Assembler.EncodeInstr;
       Exit;
     end;
 
-    { LSE atomics (acquire+release variants) — runtime.atomic.arm64.
-      LDADDAL Rs, Rt, [Xn]: Rt := [Xn]; [Xn] += Rs (atomic fetch-add).
-      SWPAL   Rs, Rt, [Xn]: Rt := [Xn]; [Xn] := Rs (atomic exchange).
-      CASAL   Rs, Rt, [Xn]: if [Xn] = Rs then [Xn] := Rt; Rs := old. }
-    if (FL.Mnemonic = 'ldaddal') or (FL.Mnemonic = 'swpal')
-       or (FL.Mnemonic = 'casal') then
+    { LSE atomics (ARMv8.1), in every ordering suffix: none (relaxed), A
+      (acquire), L (release), AL (acquire+release).  runtime.atomic uses the
+      AL forms; Sync.Atomics uses all four.
+      LDADD Rs, Rt, [Xn]: Rt := [Xn]; [Xn] += Rs (atomic fetch-add); LDCLR
+      (and-not), LDEOR (xor) and LDSET (or) likewise.
+      SWP   Rs, Rt, [Xn]: Rt := [Xn]; [Xn] := Rs (atomic exchange).
+      CAS   Rs, Rt, [Xn]: if [Xn] = Rs then [Xn] := Rt; Rs := old. }
+    Wd := LseAtomicBase(FL.Mnemonic);
+    if Wd <> 0 then
     begin
       NeedOps(3);
       if FA[2].Kind <> okMem then
         LineError('memory operand expected');
       if FA[2].MemImm <> 0 then
         LineError('LSE atomics take a plain [Xn] operand');
-      if FL.Mnemonic = 'casal' then
-      begin
-        if FA[0].Is64 then Wd := Int32($C8E0FC00)
-        else Wd := Int32($88E0FC00);
-      end
-      else
-      begin
-        if FA[0].Is64 then Wd := Int32($F8E00000)
-        else Wd := Int32($B8E00000);
-        if FL.Mnemonic = 'swpal' then Wd := Wd or $8000;
-      end;
+      if FA[0].Is64 <> FA[1].Is64 then
+        LineError('LSE atomic registers must be the same width');
+      if FA[0].Is64 then Wd := Wd or $40000000;
       EmitW(Wd or (FA[0].Reg shl 16) or (FA[2].Base shl 5) or FA[1].Reg);
+      Exit;
+    end;
+
+    { LDAR Rt, [Xn] (load-acquire) and STLR Rt, [Xn] (store-release). }
+    if (FL.Mnemonic = 'ldar') or (FL.Mnemonic = 'stlr') then
+    begin
+      NeedOps(2);
+      if FA[1].Kind <> okMem then
+        LineError('memory operand expected');
+      if FA[1].MemImm <> 0 then
+        LineError(FL.Mnemonic + ' takes a plain [Xn] operand');
+      if FL.Mnemonic = 'ldar' then Wd := Int32($88DFFC00)
+      else Wd := Int32($889FFC00);
+      if FA[0].Is64 then Wd := Wd or $40000000;
+      EmitW(Wd or (FA[1].Base shl 5) or FA[0].Reg);
+      Exit;
+    end;
+
+    { DMB <option>: the option is CRm (bits 11:8). }
+    if FL.Mnemonic = 'dmb' then
+    begin
+      Wd := DmbOption(TrimS(FL.Args));
+      if Wd < 0 then
+        LineError('unsupported dmb option: ' + TrimS(FL.Args));
+      EmitW(Int32($D50330BF) or (Wd shl 8));
       Exit;
     end;
 
