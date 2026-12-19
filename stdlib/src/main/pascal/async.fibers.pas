@@ -38,7 +38,7 @@ interface
 
 uses
   SysUtils, generics.collections, async.fibers.context,
-  async.deque;
+  async.deque, Sync.Atomics;
 
 type
   { Raised at a suspension point inside a fiber that has been cancelled via
@@ -70,9 +70,11 @@ type
   TFiberFailedHook = reference to procedure(ATask: TFiberTask);
 
   { Control block of one scheduled fiber.  Returned by SpawnFiber as the
-    fiber's handle; remains valid (queryable) after the fiber completes,
-    until ResetScheduler.  NextReady and HeapIndex are the intrusive run-
-    queue link and timer-heap slot. }
+    fiber's handle; a handle the program keeps stays valid (queryable) after
+    the fiber completes.  The scheduler keeps its own reference only until
+    then, so a program that runs for ever does not collect finished tasks.
+    NextReady and HeapIndex are the intrusive run-queue link and timer-heap
+    slot. }
   TFiberTask = class
   public
     Fib: PFiber;             { L0 control block; nil once the fiber is done }
@@ -92,14 +94,12 @@ type
     [Unretained] NextReady: TFiberTask;
     Deadline: Int64;         { absolute CLOCK_MONOTONIC ns, when fsSleeping }
     HeapIndex: Int32;      { slot in the timer heap; -1 when not queued }
+    OwnerIndex: Int;       { slot in the scheduler's list of live tasks }
     Cancelled: Boolean;
     FailMessage: string;     { set by the root frame on fsFailed/fsCancelled }
     { Park handshake word (async.sync park/resume): PK_RUNNING/PK_PARKING/
-      PK_PARKED/PK_NOTIFIED.  POINTER-WIDTH (Int64) because the atomic CAS on it
-      goes through _AtomicCASPtr, which operates on a full 64-bit word — a
-      32-bit field would let the adjacent field's bytes into the comparison and
-      the CAS would never match (a real bug that caused a hot-spin livelock). }
-    ParkState: Int64;
+      PK_PARKED/PK_NOTIFIED.  Every access is seq_cst. }
+    ParkState: TAtomicInt64;
     constructor Create;
   end;
 
@@ -140,7 +140,7 @@ type
     { Raw heap-array access (unordered) — used by the multicore worker loop to
       scan for cancelled sleepers.  0 <= AIdx < Count. }
     function HeapItem(AIdx: Int): TFiberTask;
-    property Count: Int32 read GetCount;
+    property Count: Int read GetCount;
   end;
 
   { Per-worker scheduler state.  L1 has exactly one worker, driven by
@@ -153,7 +153,7 @@ type
     Timers: TTimerHeap;
     SchedFib: PFiber;         { the scheduler loop's own L0 context }
     Current: TFiberTask;      { task executing on this worker; nil in the loop }
-    Tasks: TList<TFiberTask>; { every spawned task; keeps handles valid }
+    Tasks: TList<TFiberTask>; { the unfinished tasks; keeps them alive }
     LiveCount: Int32;       { spawned and not yet finished }
     Running: Boolean;         { re-entrancy guard for RunScheduler }
 
@@ -161,15 +161,18 @@ type
     Id: Int32;              { index into GWorkers }
     Deque: TWorkStealDeque;   { per-worker Chase-Lev run queue (owner = this) }
     Handoff: TFiberTask;      { LIFO hand-off slot for a just-woken fiber }
-    ParkWord: Int32;        { futex word: 0 = may sleep, 1 = wake pending }
+    Tick: Int64;              { scheduling rounds, for FAIR_TICKS }
+    NextPoll: Int64;          { the round in which a busy worker polls next }
+    ParkWord: TAtomicInt32; { futex word: 0 = may sleep, 1 = wake pending;
+                              its address is the futex address }
     constructor Create;
   end;
 
 { Spawn AProc(AArg) as a scheduled fiber on the current worker.  The fiber
   runs when RunScheduler drives the run queue (spawning never switches).
   AStackSize is the usable stack in bytes (0 = FiberDefaultStackSize).  The
-  returned handle stays valid after completion — State/FailMessage remain
-  queryable until ResetScheduler. }
+  returned handle stays valid for as long as the caller keeps it: State and
+  FailMessage remain queryable after completion. }
 function SpawnFiber(AProc: TFiberProc; AArg: Pointer;
   AStackSize: Int64 = 0): TFiberTask; overload;
 
@@ -234,8 +237,7 @@ function MonotonicNowNs: Int64;
   fibers whose I/O is ready included, each to its next suspension.  Never
   blocks; a fiber made ready meanwhile (one that yields, one spawned)
   waits for the next call.  Returns the number run.  Inside a fiber, or
-  while RunScheduler runs, it does nothing and returns 0.  Finished fibers
-  are dropped from the scheduler; a handle the program kept stays valid. }
+  while RunScheduler runs, it does nothing and returns 0. }
 function FiberRunReady: Int;
 
 { The number of fibers ready to run. }
@@ -340,8 +342,18 @@ function CurrentFiberTask: TFiberTask;
   lock, so a concurrent FiberResume can find it.  Off-scheduler it is a
   no-op (returns immediately) — callers must handle the non-fiber path
   themselves (e.g. a blocking OS wait).  Observes cancellation on resume:
-  raises EFiberCancelled if the task was cancelled while parked. }
+  raises EFiberCancelled if the task was cancelled while parked.
+
+  It MAY RETURN WITHOUT CAUSE: a resume left over from an earlier wait (an
+  event delivered twice, a deadline that fired late) ends the next park.  So
+  the caller must keep the condition it waits for in its own state, and park
+  again until that condition holds. }
 procedure FiberParkCurrent;
+
+{ FiberParkCurrent without the cancellation check: it returns, and the caller
+  decides.  For a primitive that has bookkeeping to undo first, and for
+  cleaning up that must wait even in a cancelled fiber. }
+procedure FiberParkShielded;
 
 { Make a parked (fsBlocked) fiber runnable again: push it to a run queue and
   wake a worker.  Safe to call from any worker thread or the main thread.  A
@@ -351,7 +363,7 @@ procedure FiberResume(ATask: TFiberTask);
 implementation
 
 uses
-  runtime.atomic, runtime.thread, async.reactor,
+  runtime.thread, async.reactor,
   { The project's ONE target-driven conditional: pull in the reactor adapter
     for the RESOLVED --target (OS defines follow --target, not the build
     host, so cross-compilation picks the right adapter in both directions).
@@ -411,6 +423,20 @@ const
   PK_PARKED   = 2;
   PK_NOTIFIED = 3;
 
+{ A worker that always has a ready fiber still looks at what it takes last
+  once in this many rounds: the global injector and the reactor.  Prime, so it
+  does not fall in step with a regular pattern of fibers. }
+  FAIR_TICKS = 61;
+
+{ One park-handshake transition: ParkState AFrom -> ATo, seq_cst. }
+function ParkCas(ATask: TFiberTask; AFrom, ATo: Int64): Boolean;
+var
+  Expected: Int64;
+begin
+  Expected := AFrom;
+  Result := ATask.ParkState.CompareExchange(Expected, ATo);
+end;
+
 type
   TTimeSpec = record
     Sec: Int64;
@@ -435,7 +461,7 @@ constructor TFiberTask.Create;
 begin
   Self.HeapIndex := -1;
   Self.State := fsReady;
-  Self.ParkState := 0;
+  Self.ParkState.Store(0);
 end;
 
 { ---------------------------------------------------------------------------
@@ -602,7 +628,7 @@ begin
   Self.Id := 0;
   Self.Deque := nil;         { created lazily by the multicore path }
   Self.Handoff := nil;
-  Self.ParkWord := 0;
+  Self.ParkWord.Store(0);
 end;
 
 type
@@ -615,11 +641,11 @@ var
   GMulticore: Boolean;
   GWorkers: TWorkerArray;
   GNumWorkers: Int;
-  GGlobalLive: Int;        { atomic: fibers spawned and not yet finished }
-  GStop: Int;              { atomic: 1 = current BATCH drained (worker 0's
+  GGlobalLive: TAtomicInt64; { fibers spawned and not yet finished }
+  GStop: TAtomicInt64;     { 1 = current BATCH drained (worker 0's
                                  drive loop returns; peers PARK, they do NOT
                                  exit unless GPoolShutdown is also set) }
-  GPoolShutdown: Int;      { atomic: 1 tells parked peer threads to actually
+  GPoolShutdown: TAtomicInt64; { 1 tells parked peer threads to actually
                                  LEAVE their loop so they can be pthread_join'd.
                                  Only FiberPoolShutdown sets it. }
   GPoolActive: Boolean;        { a pool is live (FiberPoolStart..Shutdown) }
@@ -627,16 +653,24 @@ var
   GPoolPrevLeak: Boolean;      { leak-tracker state to restore at shutdown }
   { Global injector FIFO head/tail.  RAW Pointer, not TFiberTask — like the
     Chase-Lev deque's slots, the injector is a NON-OWNING intrusive work list;
-    the sole owner of every task is GAllTasks.  ARC-typed head/tail globals here
+    the owner of every unfinished task is GAllTasks.  ARC-typed head/tail globals here
     would each hold a retain while a task is queued and, interacting with the
     intrusive NextReady chain, leak a net +1 per task that never balances — the
     task is never freed and the arena registry creeps across pool batches. }
   GInjectorHead: Pointer;
   GInjectorTail: Pointer;
+  GInjectorCount: Int;
   GInjectorMtx: array[0..7] of Int64;  { guards the injector FIFO }
-  GAllTasks: TList<TFiberTask>;{ keeps every handle alive; guarded by GTaskMtx }
+  GAllTasks: TList<TFiberTask>;{ keeps every unfinished task alive; guarded
+                                 by GTaskMtx }
+  { A reactor event names its fiber by a raw pointer.  A poll under way may
+    have taken an event for a fiber that has since unregistered its fd and
+    finished, so tasks that finish during a poll wait in GRetired until the
+    poll has been served.  Both guarded by GTaskMtx. }
+  GPollActive: Boolean;
+  GRetired: TList<TFiberTask>;
   GTaskMtx: array[0..7] of Int64;   { pthread_mutex_t buffer }
-  GCancelGen: Int;         { atomic: bumped on every FiberCancel }
+  GCancelGen: TAtomicInt64; { bumped on every FiberCancel }
 
 var
   { Multicore reactor-poller flag (atomic, 0/1).  At most ONE worker blocks in
@@ -644,10 +678,8 @@ var
     poller avoids the epoll thundering-herd and the ambiguity of the same
     edge-triggered event being observed by several workers.  A cross-thread
     wake (a spawn/resume) additionally calls GReactor.Wake so the poller
-    returns and re-derives its work.  POINTER-WIDTH (Int64): _AtomicCASPtr
-    operates on a full 64-bit word, so a 32-bit field would drag the adjacent
-    variable's bytes into the compare (the ParkState-width gotcha). }
-  GReactorPolling: Int64;
+    returns and re-derives its work. }
+  GReactorPolling: TAtomicInt64;
 
 threadvar
   { The worker whose scheduler loop is running on THIS OS thread.  Set by each
@@ -740,6 +772,26 @@ begin
     GReadyHook();
 end;
 
+{ Add ATask to a scheduler's list of unfinished tasks. }
+procedure KeepTask(AList: TList<TFiberTask>; ATask: TFiberTask);
+begin
+  ATask.OwnerIndex := AList.Count;
+  AList.Add(ATask);
+end;
+
+{ Drop the finished ATask from that list: the last entry takes its place. }
+procedure DropTask(AList: TList<TFiberTask>; ATask: TFiberTask);
+var
+  LastIdx: Int;
+  Last: TFiberTask;
+begin
+  LastIdx := AList.Count - 1;
+  Last := AList[LastIdx];
+  AList[ATask.OwnerIndex] := Last;
+  Last.OwnerIndex := ATask.OwnerIndex;
+  AList.Delete(LastIdx);
+end;
+
 procedure SchedFiberEntry(AArg: Pointer);
 var
   W: TWorker;
@@ -798,10 +850,9 @@ begin
 
   if GMulticore then
   begin
-    { Multicore: the task belongs to the whole run, not one worker.  Keep the
-      handle alive on the owning worker's Tasks list (the spawning worker, or
-      worker 0 for an off-worker spawn), bump the global live count, and hand
-      the ready task to the current worker's deque or the global injector. }
+    { Multicore: the task belongs to the whole run, not one worker.  Keep it
+      alive on the global list, bump the global live count, and hand the ready
+      task to the current worker's deque or the global injector. }
     W := GTLWorker;
     McRegisterTask(W, T);
     McSubmitReady(W, T);
@@ -809,7 +860,7 @@ begin
   end;
 
   W := NeedWorker();
-  W.Tasks.Add(T);
+  KeepTask(W.Tasks, T);
   W.LiveCount := W.LiveCount + 1;
   W.RunQ.Push(T);
   Result := T;
@@ -825,6 +876,17 @@ end;
 function SpawnFiber(AProc: TFiberClosure; AStackSize: Int64): TFiberTask;
 begin
   Result := SpawnTask(nil, nil, AProc, AStackSize);
+end;
+
+{ A busy worker has polled the reactor, and AReady fibers now wait to run:
+  poll again once they have had their turn, and not more often than every
+  FAIR_TICKS rounds.  Polling sooner only makes the queue longer, and a
+  server's accept loop then comes too late for a burst of connections. }
+procedure PlanNextPoll(AW: TWorker; AReady: Int);
+begin
+  if AReady < FAIR_TICKS then
+    AReady := FAIR_TICKS;
+  AW.NextPoll := AW.Tick + AReady;
 end;
 
 { Move every sleeper due by now to the run queue. }
@@ -843,12 +905,10 @@ begin
 end;
 
 { Switch to ATask on the single worker until it suspends or finishes, then
-  settle it: a finished fiber's stack goes back to the pool (and, with
-  ADrop, the task leaves the worker's list); a parked one stays off every
-  queue unless a resume raced in during the switch. }
-procedure RunTask(AW: TWorker; ATask: TFiberTask; ADrop: Boolean);
-var
-  I: Int;
+  settle it: a finished fiber's stack goes back to the pool and the task
+  leaves the worker's list; a parked one stays off every queue unless a
+  resume raced in during the switch. }
+procedure RunTask(AW: TWorker; ATask: TFiberTask);
 begin
   ATask.State := fsRunning;
   AW.Current := ATask;
@@ -859,23 +919,18 @@ begin
     AW.LiveCount := AW.LiveCount - 1;
     FiberFree(ATask.Fib);       { stack back to the pool }
     ATask.Fib := nil;
-    if ADrop then
-    begin
-      I := AW.Tasks.IndexOf(ATask);
-      if I >= 0 then
-        AW.Tasks.Delete(I);
-    end;
+    DropTask(AW.Tasks, ATask);
   end
   else if ATask.State = fsBlocked then
   begin
     { The fiber parked on a sync primitive.  Settle the handshake: if a
       resume fired during the switch (PK_NOTIFIED), re-enqueue; else it stays
       cleanly parked (PK_PARKED) until a later FiberResume. }
-    if _AtomicCASPtr(@ATask.ParkState, Pointer(PK_PARKING), Pointer(PK_PARKED)) then
+    if ParkCas(ATask, PK_PARKING, PK_PARKED) then
       { cleanly parked, off queue }
     else
     begin
-      ATask.ParkState := PK_RUNNING;
+      ATask.ParkState.Store(PK_RUNNING);
       ATask.State := fsReady;
       AW.RunQ.Push(ATask);
     end;
@@ -909,6 +964,15 @@ begin
   while W.LiveCount > 0 do
   begin
     MoveDueTimers(W);
+    { Fibers that keep each other ready must not shut out those waiting for
+      I/O. }
+    W.Tick := W.Tick + 1;
+    if W.Tick >= W.NextPoll then
+    begin
+      if ReactorFdCount() > 0 then
+        ServiceReactor(0);
+      PlanNextPoll(W, W.RunQ.Count);
+    end;
     T := W.RunQ.Pop();
     if T = nil then
     begin
@@ -941,7 +1005,7 @@ begin
       OsSleepNs(W.Timers.PeekMin().Deadline - MonotonicNowNs());
       Continue;
     end;
-    RunTask(W, T, False);
+    RunTask(W, T);
   end;
   W.Running := False;
   GTLSingleRunner := False;
@@ -968,7 +1032,7 @@ begin
     MoveDueTimers(W);
     { Also with no fd registered: a wake left pending must be taken, or a
       helper thread in WaitPending would be told of it for ever. }
-    if GReactor <> nil then
+    if ExistingReactor() <> nil then
       ServiceReactor(0);
     { Only those ready now: a fiber that yields or is spawned meanwhile
       waits for the next call, so the host loop gets its turn. }
@@ -978,7 +1042,7 @@ begin
       T := W.RunQ.Pop();
       if T = nil then
         Break;
-      RunTask(W, T, True);
+      RunTask(W, T);
       Result := Result + 1;
       if (T.State = fsFailed) and (GFailedHook <> nil) then
         GFailedHook(T);
@@ -1055,6 +1119,8 @@ end;
   single worker's FIFO.  Used by FiberResume and, in multicore, from any
   thread. }
 procedure ScheduleRunnable(ATask: TFiberTask);
+var
+  R: TReactor;
 begin
   ATask.State := fsReady;
   if GMulticore then
@@ -1068,8 +1134,9 @@ begin
     { A worker may be blocked in the reactor poll rather than the futex; wake it
       too so it returns and drains the injector.  Harmless when no reactor
       exists or no worker is polling (a one-shot eventfd post). }
-    if GReactor <> nil then
-      GReactor.Wake();
+    R := ExistingReactor();
+    if R <> nil then
+      R.Wake();
   end
   else if GWorker <> nil then
   begin
@@ -1078,7 +1145,7 @@ begin
   end;
 end;
 
-procedure FiberParkCurrent;
+procedure FiberParkShielded;
 var
   W: TWorker;
   T: TFiberTask;
@@ -1093,19 +1160,25 @@ begin
   { Commit to parking.  If a waker already published NOTIFIED (raced in between
     the caller registering on its wait list and here), do NOT park — reset and
     carry on. }
-  if not _AtomicCASPtr(@T.ParkState, Pointer(PK_RUNNING), Pointer(PK_PARKING)) then
+  if not ParkCas(T, PK_RUNNING, PK_PARKING) then
   begin
-    T.ParkState := PK_RUNNING;
-    if T.Cancelled then
-      raise EFiberCancelled.Create('fiber cancelled');
+    T.ParkState.Store(PK_RUNNING);
     Exit;
   end;
 
   T.State := fsBlocked;
   FiberSwitch(T.Fib, W.SchedFib);
   { Resumed on some worker: reset for the next park. }
-  T.ParkState := PK_RUNNING;
-  if T.Cancelled then
+  T.ParkState.Store(PK_RUNNING);
+end;
+
+procedure FiberParkCurrent;
+var
+  T: TFiberTask;
+begin
+  FiberParkShielded();
+  T := CurrentFiberTask();
+  if (T <> nil) and T.Cancelled then
     raise EFiberCancelled.Create('fiber cancelled');
 end;
 
@@ -1116,11 +1189,11 @@ end;
   Returns True if the task was (re)made runnable and should NOT stay parked. }
 function McSettlePark(AW: TWorker; ATask: TFiberTask): Boolean;
 begin
-  if _AtomicCASPtr(@ATask.ParkState, Pointer(PK_PARKING), Pointer(PK_PARKED)) then
+  if ParkCas(ATask, PK_PARKING, PK_PARKED) then
     Exit(False);              { cleanly parked, still off-queue }
   { A waker published PK_NOTIFIED while we were switching: take ownership of the
     wake and enqueue on THIS worker's deque (context is saved; we are owner). }
-  ATask.ParkState := PK_RUNNING;
+  ATask.ParkState.Store(PK_RUNNING);
   ATask.State := fsReady;
   AW.Deque.PushBottom(Pointer(ATask));
   Result := True;
@@ -1134,21 +1207,21 @@ begin
   begin
     { PARKED -> RUNNING + enqueue: the fiber is stably parked off every queue;
       we own the wake and schedule it. }
-    if _AtomicCASPtr(@ATask.ParkState, Pointer(PK_PARKED), Pointer(PK_RUNNING)) then
+    if ParkCas(ATask, PK_PARKED, PK_RUNNING) then
     begin
       ScheduleRunnable(ATask);
       Exit;
     end;
     { PARKING -> NOTIFIED: the fiber is mid-switch; its owning worker will see
       NOTIFIED in McSettlePark and enqueue it.  We are done. }
-    if _AtomicCASPtr(@ATask.ParkState, Pointer(PK_PARKING), Pointer(PK_NOTIFIED)) then
+    if ParkCas(ATask, PK_PARKING, PK_NOTIFIED) then
       Exit;
     { RUNNING -> NOTIFIED: the fiber has not parked yet; it will see NOTIFIED in
       FiberParkCurrent and skip the park entirely. }
-    if _AtomicCASPtr(@ATask.ParkState, Pointer(PK_RUNNING), Pointer(PK_NOTIFIED)) then
+    if ParkCas(ATask, PK_RUNNING, PK_NOTIFIED) then
       Exit;
     { Already NOTIFIED (a concurrent resume won): idempotent, nothing to do. }
-    if _AtomicAddInt64(@ATask.ParkState, 0) = PK_NOTIFIED then
+    if ATask.ParkState.Load() = PK_NOTIFIED then
       Exit;
     { Otherwise the state changed under us (e.g. PARKING just became PARKED);
       loop and retry. }
@@ -1167,7 +1240,7 @@ var
   N, I, TimeoutMs: Int;
   R: TReactor;
 begin
-  R := GReactor;
+  R := ExistingReactor();
   if R = nil then
     Exit(0);
   if AMaxWaitNs <= 0 then
@@ -1231,15 +1304,12 @@ begin
     Exit;
   ATask.Cancelled := True;
 
-  { A fiber parked on a sync primitive (fsBlocked) must be woken so it observes
-    the cancellation at its suspension point.  FiberResume is thread-safe and
-    idempotent via the park handshake. }
-  if ATask.State = fsBlocked then
-  begin
-    FiberResume(ATask);
-    if not GMulticore then
-      Exit;
-  end;
+  { Whatever the fiber is doing, leave it a resume.  Parked, it wakes and
+    observes the cancellation.  Running, or ready to run, it finds the resume
+    when it next parks; asking first whether it was parked missed the fiber
+    that parked a moment later, and it then waited for ever.  A sleeping one
+    ignores it and is taken out of its timer heap below. }
+  FiberResume(ATask);
 
   if GMulticore then
   begin
@@ -1274,7 +1344,7 @@ end;
 function SchedulerLiveCount: Int;
 begin
   if GMulticore then
-    Exit(_AtomicAddInt32(@GGlobalLive, 0));
+    Exit(GGlobalLive.Load());
   if GWorker = nil then
     Exit(0);
   Result := GWorker.LiveCount;
@@ -1323,8 +1393,8 @@ end;
 procedure WakeWorker(AW: TWorker);
 begin
   if AW = nil then Exit;
-  _AtomicAddInt32(@AW.ParkWord, 0);    { fence }
-  AW.ParkWord := 1;
+  AtomicFence(moSeqCst);
+  AW.ParkWord.Store(1);
   FutexWake(@AW.ParkWord, 1);
 end;
 
@@ -1353,6 +1423,7 @@ begin
   else
     TFiberTask(GInjectorTail).NextReady := ATask;
   GInjectorTail := Pointer(ATask);
+  GInjectorCount := GInjectorCount + 1;
   pthread_mutex_unlock(@GInjectorMtx[0]);
 end;
 
@@ -1367,6 +1438,7 @@ begin
     GInjectorHead := Pointer(T.NextReady);
     if GInjectorHead = nil then
       GInjectorTail := nil;
+    GInjectorCount := GInjectorCount - 1;
     T.NextReady := nil;
   end;
   pthread_mutex_unlock(@GInjectorMtx[0]);
@@ -1375,14 +1447,24 @@ end;
 
 { --- task registration + ready submission ---------------------------------- }
 
-{ Record a freshly spawned task so its handle stays alive and count it in the
-  global live total.  Thread-safe (multiple workers spawn concurrently). }
+{ Record a freshly spawned task so it stays alive and count it in the global
+  live total.  Thread-safe (multiple workers spawn concurrently). }
 procedure McRegisterTask(AW: TWorker; ATask: TFiberTask);
 begin
   pthread_mutex_lock(@GTaskMtx[0]);
-  GAllTasks.Add(ATask);
+  KeepTask(GAllTasks, ATask);
   pthread_mutex_unlock(@GTaskMtx[0]);
-  _AtomicAddInt32(@GGlobalLive, 1);
+  GGlobalLive.FetchAdd(1);
+end;
+
+{ Let go of a finished task: at once, or after the reactor poll under way. }
+procedure McReleaseTask(ATask: TFiberTask);
+begin
+  pthread_mutex_lock(@GTaskMtx[0]);
+  if GPollActive then
+    GRetired.Add(ATask);
+  DropTask(GAllTasks, ATask);
+  pthread_mutex_unlock(@GTaskMtx[0]);
 end;
 
 { Hand a ready task to a run queue: the spawning worker's own deque (hot in
@@ -1404,7 +1486,7 @@ end;
   heap and pulls the flagged sleeper (see McSweepCancelled). }
 procedure McRequestCancelWake(ATask: TFiberTask);
 begin
-  _AtomicAddInt32(@GCancelGen, 1);
+  GCancelGen.FetchAdd(1);
   WakeAllWorkers();
 end;
 
@@ -1474,6 +1556,7 @@ begin
     GInjectorHead := Pointer(T.NextReady);
     if GInjectorHead = nil then
       GInjectorTail := nil;
+    GInjectorCount := GInjectorCount - 1;
     T.NextReady := nil;
   end;
   Result := Pointer(T);
@@ -1489,6 +1572,14 @@ var
   P: Pointer;
   Tries, Victim: Int;
 begin
+  { 0. Now and then the global injector goes first: a deque whose fibers keep
+    spawning others would otherwise keep it waiting for ever. }
+  if AW.Tick mod FAIR_TICKS = 0 then
+  begin
+    P := InjectorPopRaw();
+    if P <> nil then
+      Exit(P);
+  end;
   { 1. LIFO hand-off slot (the just-woken fiber, kept hot on the waker). }
   if AW.Handoff <> nil then
   begin
@@ -1522,6 +1613,42 @@ begin
 end;
 
 { The scheduler loop each worker OS thread runs. }
+{ Become the single reactor poller: GReactorPolling 0 -> 1. }
+function ReactorPollingClaim: Boolean;
+var
+  Expected: Int64;
+begin
+  Expected := 0;
+  Result := GReactorPolling.CompareExchange(Expected, 1);
+end;
+
+{ Service the reactor as the single poller, blocking up to AMaxWaitNs (0
+  polls).  False when no fd is registered or another worker is the poller. }
+function McPollReactor(AMaxWaitNs: Int64): Boolean;
+var
+  Finished: TList<TFiberTask>;
+begin
+  if (ReactorFdCount() = 0) or not ReactorPollingClaim() then
+    Exit(False);
+  pthread_mutex_lock(@GTaskMtx[0]);
+  GPollActive := True;
+  pthread_mutex_unlock(@GTaskMtx[0]);
+  ServiceReactor(AMaxWaitNs);
+  { No event is held any more: the tasks that finished meanwhile can go, the
+    lock released first (Finished drops them on return). }
+  Finished := nil;
+  pthread_mutex_lock(@GTaskMtx[0]);
+  GPollActive := False;
+  if GRetired.Count > 0 then
+  begin
+    Finished := GRetired;
+    GRetired := TList<TFiberTask>.Create();
+  end;
+  pthread_mutex_unlock(@GTaskMtx[0]);
+  GReactorPolling.Exchange(0);
+  Result := True;
+end;
+
 procedure McWorkerLoop(AW: TWorker);
 var
   T: TFiberTask;
@@ -1535,17 +1662,24 @@ begin
   if AW.SchedFib = nil then
     AW.SchedFib := FiberCreateMain();
   LastCancelGen := 0;
-  while _AtomicAddInt32(@GStop, 0) = 0 do
+  while GStop.Load() = 0 do
   begin
     NowNs := MonotonicNowNs();
     McDrainDueTimers(AW, NowNs);
 
     { Rescan for cancelled sleepers only when a cancel happened. }
-    Gen := _AtomicAddInt32(@GCancelGen, 0);
+    Gen := GCancelGen.Load();
     if Gen <> LastCancelGen then
     begin
       LastCancelGen := Gen;
       McSweepCancelled(AW);
+    end;
+
+    AW.Tick := AW.Tick + 1;
+    if AW.Tick >= AW.NextPoll then
+    begin
+      McPollReactor(0);
+      PlanNextPoll(AW, GInjectorCount);
     end;
 
     { Cast the raw work-list pointer into the loop's single typed local; its
@@ -1558,7 +1692,7 @@ begin
         (theoretically) lost wake self-heals within one cap rather than
         hanging.  A zero/negative wait means there is due work now — do not
         park, just re-loop. }
-      if _AtomicAddInt32(@GStop, 0) <> 0 then
+      if GStop.Load() <> 0 then
         Break;
       if AW.Timers.Count > 0 then
         WaitNs := AW.Timers.PeekMin().Deadline - MonotonicNowNs()
@@ -1568,7 +1702,7 @@ begin
         WaitNs := Int64(10) * Int64(1000000);    { cap all parks at 10 ms }
       if WaitNs <= 0 then
       begin
-        AW.ParkWord := 0;
+        AW.ParkWord.Store(0);
         Continue;                { due timer now: re-loop without parking }
       end;
       { If fds are registered, exactly ONE worker becomes the reactor poller
@@ -1577,20 +1711,17 @@ begin
         The poller flag is released before re-looping.  A pending local wake
         (ParkWord<>0) skips the reactor so this worker re-checks its queues
         promptly. }
-      if (ReactorFdCount() > 0) and (AW.ParkWord = 0) and
-         _AtomicCASPtr(@GReactorPolling, Pointer(0), Pointer(1)) then
+      if (AW.ParkWord.Load() = 0) and McPollReactor(WaitNs) then
       begin
-        ServiceReactor(WaitNs);
-        _AtomicXchgPtr(@GReactorPolling, Pointer(0));
-        AW.ParkWord := 0;
+        AW.ParkWord.Store(0);
         Continue;
       end;
       { Consume any pending wake without sleeping; else futex-wait on 0. }
-      if AW.ParkWord <> 0 then
-        AW.ParkWord := 0
+      if AW.ParkWord.Load() <> 0 then
+        AW.ParkWord.Store(0)
       else
         FutexWait(@AW.ParkWord, 0, WaitNs);
-      AW.ParkWord := 0;
+      AW.ParkWord.Store(0);
       Continue;
     end;
 
@@ -1602,20 +1733,22 @@ begin
     begin
       FiberFree(T.Fib);
       T.Fib := nil;
-      if _AtomicSubInt32(@GGlobalLive, 1) = 1 then
+      McReleaseTask(T);
+      if GGlobalLive.FetchSub(1) = 1 then
       begin
         { That was the last live fiber (Sub returns the PREVIOUS value). }
-        GStop := 1;
-        _AtomicAddInt32(@GStop, 0);   { fence the publish }
+        GStop.Store(1);
         WakeAllWorkers();
       end;
     end
     else if T.State = fsReady then
       { The fiber yielded (FiberYield).  The context is now safely saved off
-        the fiber's stack, so it is safe to make it stealable: re-enqueue it on
-        THIS worker's deque.  (fsSleeping is handled by the timer heap; the
-        fiber parked itself there before switching.) }
-      AW.Deque.PushBottom(Pointer(T))
+        the fiber's stack, so it is safe to make it stealable.  It goes to the
+        BACK of the global queue: this worker takes the newest entry of its own
+        deque first, so a yielder put there ran again at once, and the fibers
+        it yielded for never did.  (fsSleeping is handled by the timer heap;
+        the fiber parked itself there before switching.) }
+      InjectorPush(T)
     else if T.State = fsBlocked then
       { The fiber parked on a sync primitive (FiberParkCurrent).  Settle the
         park handshake now that the context is saved: either it stays off-queue
@@ -1638,24 +1771,24 @@ end;
 procedure McPeerLoop(AW: TWorker);
 begin
   { First batch: SchedFib is created inside McWorkerLoop's prologue. }
-  while _AtomicAddInt32(@GPoolShutdown, 0) = 0 do
+  while GPoolShutdown.Load() = 0 do
   begin
     { Drive one batch.  Returns when GStop = 1 (batch drained) — or immediately
       if GStop is already 1 (we are parked between batches). }
-    if _AtomicAddInt32(@GStop, 0) = 0 then
+    if GStop.Load() = 0 then
       McWorkerLoop(AW);
 
-    if _AtomicAddInt32(@GPoolShutdown, 0) <> 0 then
+    if GPoolShutdown.Load() <> 0 then
       Break;
 
     { Batch drained, pool still alive: PARK until the next batch or shutdown.
       Consume any pending wake without sleeping; else futex-wait on 0 with the
       finite safety cap so a lost wake self-heals. }
-    if AW.ParkWord <> 0 then
-      AW.ParkWord := 0
+    if AW.ParkWord.Load() <> 0 then
+      AW.ParkWord.Store(0)
     else
       FutexWait(@AW.ParkWord, 0, Int64(10) * Int64(1000000));   { 10 ms cap }
-    AW.ParkWord := 0;
+    AW.ParkWord.Store(0);
     { Loop: re-check GPoolShutdown, then GStop.  A next-batch wake has cleared
       GStop, so McWorkerLoop runs; a shutdown wake sets GPoolShutdown, so we
       exit. }
@@ -1689,7 +1822,7 @@ begin
       each and makes migrating many pre-spawned tasks O(n^2). }
     for MigI := 0 to GWorker.Tasks.Count - 1 do
     begin
-      GAllTasks.Add(GWorker.Tasks[MigI]);
+      KeepTask(GAllTasks, GWorker.Tasks[MigI]);
       InjectorPush(GWorker.Tasks[MigI]);
       Moved := Moved + 1;
     end;
@@ -1724,17 +1857,20 @@ begin
     N := 1;
 
   GAllTasks := TList<TFiberTask>.Create();
+  GRetired := TList<TFiberTask>.Create();
+  GPollActive := False;
   GInjectorHead := nil;
   GInjectorTail := nil;
+  GInjectorCount := 0;
   pthread_mutex_init(@GInjectorMtx[0], nil);
   pthread_mutex_init(@GTaskMtx[0], nil);
-  GGlobalLive := 0;
+  GGlobalLive.Store(0);
   { Start with GStop = 1 so freshly-launched peers see "batch drained" and PARK
     immediately in McPeerLoop, waiting for the first FiberPoolRun.  GPoolShutdown
     = 0 keeps them alive. }
-  GStop := 1;
-  GPoolShutdown := 0;
-  GCancelGen := 0;
+  GStop.Store(1);
+  GPoolShutdown.Store(0);
+  GCancelGen.Store(0);
   GNumWorkers := N;
   SetLength(GWorkers, N);
   for I := 0 to N - 1 do
@@ -1777,17 +1913,16 @@ begin
         McRegisterTask.
     So ADD the migrated count to the already-published live total; never
     overwrite it (overwriting would drop the pool-path injector spawns). }
-  _AtomicAddInt32(@GGlobalLive, McMigratePending());
+  GGlobalLive.FetchAdd(McMigratePending());
 
-  if _AtomicAddInt32(@GGlobalLive, 0) = 0 then
+  if GGlobalLive.Load() = 0 then
     { Nothing to run this batch — return without touching the peers. }
     Exit;
 
   { Open the batch: clear GStop so McWorkerLoop runs, THEN wake every peer.  The
     ordering is the wake-race guard — a peer woken here re-checks GStop = 0 in
     McPeerLoop and re-enters McWorkerLoop for this batch. }
-  GStop := 0;
-  _AtomicAddInt32(@GStop, 0);        { fence the publish before the wakes }
+  GStop.Store(0);                    { seq_cst: published before the wakes }
   WakeAllWorkers();
 
   { Drive worker 0 on THIS (the calling) thread until the batch drains.  The
@@ -1797,19 +1932,6 @@ begin
   McWorkerLoop(GWorkers[0]);
   GTLWorker := nil;
   { GStop is now 1; peers have parked in McPeerLoop for the next batch. }
-
-  { Release this batch's task handles.  GAllTasks is only a keep-alive safety
-    net (each SpawnFiber returns the handle, so a caller that still wants to
-    query State/FailMessage holds its own ARC reference); every fiber of the
-    batch has finished, so dropping the net here lets the completed TFiberTask
-    objects (and their fiber stacks) be reclaimed.  Without this the handles
-    accrete for the pool's whole lifetime and the arena registry creeps ~one
-    arena per few-thousand-fiber batch — the SAME retained-handle growth the
-    per-call RunSchedulerMC hides by tearing everything down each call.  A
-    PERSISTENT pool must free per batch, not per pool. }
-  pthread_mutex_lock(@GTaskMtx[0]);
-  GAllTasks.Clear();
-  pthread_mutex_unlock(@GTaskMtx[0]);
 end;
 
 procedure FiberPoolShutdown;
@@ -1820,10 +1942,8 @@ begin
     raise Exception.Create('FiberPoolShutdown: no pool started');
 
   { Tell the peers to LEAVE their loop, then wake them out of their park. }
-  GPoolShutdown := 1;
-  _AtomicAddInt32(@GPoolShutdown, 0);      { fence }
-  GStop := 1;                              { ensure they do not re-drive a batch }
-  _AtomicAddInt32(@GStop, 0);
+  GPoolShutdown.Store(1);
+  GStop.Store(1);                          { ensure they do not re-drive a batch }
   WakeAllWorkers();
 
   for I := 1 to GNumWorkers - 1 do
@@ -1844,7 +1964,8 @@ begin
   SetLength(GWorkers, 0);
   SetLength(GPoolThreads, 0);
   GNumWorkers := 0;
-  GAllTasks := nil;   { ARC cascades the handles }
+  GAllTasks := nil;
+  GRetired := nil;
 end;
 
 { The per-call multicore run: create the pool, drive one batch, tear it down.

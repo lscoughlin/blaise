@@ -318,7 +318,7 @@ IntSubrange
     ;
 
 EnumSubrange
-    = IDENT DOTDOT IDENT
+    = QualifiedConst DOTDOT QualifiedConst    (* TEnum.Member..TEnum.Member too *)
     ;
 
 (* A named integer subrange is an alias to the narrowest STANDARD integer type
@@ -613,6 +613,9 @@ ExternalDirective
  *   class operator TFoo.Add(const A, B: TFoo): TFoo; begin ... end;
  * It is matched to its in-type declaration by full signature, exactly as an
  * overloaded static method is. *)
+(* The implementation of a method, a forward routine or a unit-interface
+ * routine repeats the declaration's parameter types, modes and names, and its
+ * result type (checked semantically; ADR-0120). *)
 StandaloneDecl
     = ClassOperatorDecl
     | [ STATIC ]
@@ -674,6 +677,7 @@ PropertyDecl
  *   property Items[Index: Integer]: Pointer read Get write Put;
  * Indexed reads emit a getter call with one extra argument (the index).
  * Indexed writes emit a setter call with two extra arguments (index, value).
+ * The index is a value of the declared index type, checked as an argument is.
  * Only a single index parameter is supported; multiple-index properties
  * (as in Delphi) are not.
  *
@@ -681,6 +685,11 @@ PropertyDecl
  * marks it as the class's default array property, enabling the Obj[I] sugar:
  *   property Items[I: Integer]: T read Get write Put; default;
  * Obj[I] then lowers to Obj.Items[I] (getter on read, setter on write). *)
+
+(* An accessor is a field or a method of the type or an ancestor, of the
+ * property's own types: the field's type and the getter's result type are the
+ * property's, and the parameters are the index, if any, and for a setter the
+ * value.  None is a var parameter.  An overloaded method is not accepted. *)
 
 (* "property", "read", "write" are contextual soft keywords; they may be used
  * as identifiers outside a class body. *)
@@ -704,8 +713,11 @@ DefaultValue
     | FloatLiteral
     | StrLiteral
     | NIL
-    | IDENT                                  (* must resolve to a named constant *)
-    | MINUS ( IntLiteral | FloatLiteral | IDENT )   (* a negated number: -1, -0.5, -K *)
+    | QualifiedConst                         (* must resolve to a constant; an
+                                                enum member that several
+                                                enumerations share follows the
+                                                parameter's type *)
+    | MINUS ( IntLiteral | FloatLiteral | QualifiedConst )   (* a negated number: -1, -0.5, -K *)
     ;
 
 (* VAR marks a by-reference parameter; OUT marks a write-only by-reference
@@ -791,8 +803,16 @@ ConstArrayRange
 ConstRhs
     = ConstExpr                                           (* scalar value *)
     | ConstArrayValue                                     (* array value list *)
-    | LBRACKET [ IDENT { COMMA IDENT } ] RBRACKET         (* set value: [a, b] or [] *)
+    | LBRACKET [ SetConstMember { COMMA SetConstMember } ] RBRACKET  (* set value: [a, b..c] or [] *)
     | RecordValue                                         (* record constant *)
+    ;
+
+SetConstMember
+    = SetConstBound [ DOTDOT SetConstBound ]
+    ;
+
+SetConstBound
+    = IntLit | QualifiedConst
     ;
 
 (* Record value: the fields of a record type, named, in declaration order.
@@ -858,9 +878,19 @@ ConstArrayValue
  * declared in the same block is folded after the block's types. *)
 ConstExpr
     = ConstArithExpr
-    | ( StrLit | IDENT ) { PLUS ( StrLit | IDENT ) }
+    | ( StrLit | QualifiedConst ) { PLUS ( StrLit | QualifiedConst ) }
                                (* string constant, with concatenation *)
-    | IDENT                    (* named constant / enum member, e.g. True *)
+    | QualifiedConst           (* named constant / enum member, e.g. True *)
+    ;
+
+(* A constant or enum member, optionally qualified by its type and its unit:
+ * Max, eB, TEnum.eB, TFoo.Max, Unit.Max, Unit.TEnum.eB.  Accepted wherever a
+ * constant is written: scalar and array constants, set constants, array
+ * bounds, subranges, initialisers and default parameter values.  A bare enum
+ * member that several enumerations declare takes the enumeration of the
+ * declared type; where no type settles it, it must be qualified. *)
+QualifiedConst
+    = { IDENT DOT } IDENT
     ;
 
 (* Arithmetic constant expression — covers both integer and float.  The
@@ -878,7 +908,7 @@ ConstArithTerm
 ConstArithFactor
     = IntLit
     | FloatLit
-    | IDENT                        (* named integer or float constant, or an
+    | QualifiedConst               (* named integer or float constant, or an
                                       enum member *)
     | IDENT LPAREN ConstArithExpr RPAREN
                                    (* Ord(X), an ordinal typecast T(X), or
@@ -1016,6 +1046,9 @@ ArrayIndex
  *     array[lo..hi] of T).  The subrange supplies only the index range; the
  *     values it yields remain ordinary unchecked integers of the subrange's
  *     underlying storage type.
+ * An array whose index type, or whose two bounds, are of an enumeration is
+ * indexed by a value of that enumeration or by an integer, not by a value of
+ * another enumeration; bounds of two enumerations are an error (ADR-0152).
  * See language-rationale.adoc "Array index types". *)
 
 ArrayBound
@@ -1038,7 +1071,11 @@ EnumMember
  * ordinal plus one (or zero for the first member).  When EQUALS is present,
  * the specified integer (optionally negated by MINUS) becomes the ordinal;
  * subsequent members without EQUALS continue incrementing from that value.
- * This matches Delphi and FPC semantics. *)
+ * This matches Delphi and FPC semantics.
+ *
+ * Values of two different enumerations are not compatible (ADR-0152); a
+ * subrange is compatible with its enumeration, and an enumeration with an
+ * integer. *)
 
 (* The enum ... end form (ADR-0143): members numbered from 0, each of which
  * may give its display name, the name TEnum.NameOf, TryFromName and FromName
@@ -1067,7 +1104,7 @@ EnumFormMember
  * The anonymous enum form synthesises an enum type whose members become
  * ordinary enum constants in scope. *)
 SetType
-    = SET OF ( IDENT | EnumDef | Subrange )
+    = SET OF ( QualIdent | EnumDef | Subrange )
     ;
 
 Subrange
