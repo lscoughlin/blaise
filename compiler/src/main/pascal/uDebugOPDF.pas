@@ -99,6 +99,7 @@ type
     function ClassOwnerUnit(AType: TTypeDesc): string;
     function MangledClassSym(AType: TTypeDesc): string;
     function MethodOwnerSym(AType: TTypeDesc): string;
+    function AccessorSym(AClass: TRecordTypeDesc; const AMethod: string): string;
     procedure EmitFactsTypes;
     procedure EmitFunctionScopesFromFacts;
     procedure EmitFactParameter(AVar: TDbgVar; var ADeclIdx: Int);
@@ -704,6 +705,30 @@ begin
   Result := MangleUnitPrefix(ClassOwnerUnit(AType)) + CodegenMangle(AType.Name);
 end;
 
+{ The symbol of the property accessor AMethod of AClass, as its DEFINITION is
+  named.  A class may redeclare a property whose accessors belong to an
+  ancestor (Classes.TThread's Finished reads TThreadHandle.GetFinished, which
+  lives in another unit), so '<AClass>_<AMethod>' can name a symbol nobody
+  defines.  Climb the descriptor chain to the nearest class that records the
+  method's emitted symbol (AddMethodSym), as the backends' interface-method
+  lookup does; fall back to the property owner's own name. }
+function TOPDFEmitter.AccessorSym(AClass: TRecordTypeDesc;
+  const AMethod: string): string;
+var
+  Anc: TRecordTypeDesc;
+  Sym: string;
+begin
+  Anc := AClass;
+  while Anc <> nil do
+  begin
+    Sym := Anc.FindMethodSym(AMethod);
+    if Sym <> '' then
+      Exit(CodegenMangle(Sym));
+    Anc := Anc.Parent;
+  end;
+  Result := MethodOwnerSym(AClass) + '_' + AMethod;
+end;
+
 procedure TOPDFEmitter.EmitClass(AType: TRecordTypeDesc);
 var
   CName: string;
@@ -1265,11 +1290,11 @@ begin
       recFunctionScope name = the mangled symbol) and inject the call.  The
       symbol is the same one written as ReadAddr/WriteAddr below. }
     if ReadType = PAT_METHOD then
-      ReadMethSym := MethodOwnerSym(AClass) + '_' + PI.ReadMethod
+      ReadMethSym := AccessorSym(AClass, PI.ReadMethod)
     else
       ReadMethSym := '';
     if WriteType = PAT_METHOD then
-      WriteMethSym := MethodOwnerSym(AClass) + '_' + PI.WriteMethod
+      WriteMethSym := AccessorSym(AClass, PI.WriteMethod)
     else
       WriteMethSym := '';
 
