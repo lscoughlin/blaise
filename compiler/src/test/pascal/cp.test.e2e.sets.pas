@@ -34,6 +34,20 @@ type
     { the compiler rejects WriteLn of a set with a diagnostic and exit 1
       (x86-64 used to print the raw bitmask; arm64 failed in codegen) }
     procedure TestCompile_WriteOfSet_Rejected;
+    { 'set of Unit.TEnum', named and inline, beside an enum of the program
+      and one of another unit with that name; cold and from the cache. }
+    procedure TestRun_SetOfQualifiedEnum_ColdAndWarm;
+    { A set of an enumeration subrange (TSub = eB..eD) takes members and
+      values of the enumeration and of the subrange, also where another enum
+      has a member of that name; cold and from the cache. }
+    procedure TestRun_SetOfEnumSubrange_ColdAndWarm;
+    procedure TestCompile_SetOfEnumSubrange_OutsideMember_Rejected;
+    { A range literal over an enum with explicit ordinals, against the set
+      constant of the same range; it crashed the compiler. }
+    procedure TestRun_RangeOverExplicitOrdinals;
+    { A bare member two enums declare is the one of the set it goes into: a
+      typed set constant, a variable's initialiser, Include, Exclude. }
+    procedure TestRun_SharedMemberName_FollowsSetType;
     procedure TestRun_Sets_Combined;
     { I in [1, 2] with an integer left operand: constants, ranges and a
       variable element; values outside the literal -- negative, above 255,
@@ -1424,6 +1438,231 @@ begin
   AssertEquals('compiler exit code (out: ' + ToolOut + ')', 1, Rc);
   AssertTrue('diagnostic names the set type: ' + ToolOut,
     Pos('Cannot pass a value of type ''TS'' to ''WriteLn''', ToolOut) >= 0);
+end;
+
+procedure TE2ESetOpsTests.TestRun_SetOfQualifiedEnum_ColdAndWarm;
+const
+  BaseSrc = '''
+    unit setbase;
+    interface
+    type
+      TEn = (eA, eB, eC);
+    implementation
+    end.
+    ''';
+  UserSrc = '''
+    unit setuser;
+    interface
+    uses setbase;
+    type
+      TEn = (uA);
+      TSet = set of setbase.TEn;
+    function All(): TSet;
+    implementation
+    function All(): TSet;
+    begin Result := [eA, eB, eC] end;
+    end.
+    ''';
+  Prog = '''
+    program P;
+    uses setbase, setuser;
+    type
+      TEn = (pA, pB);
+      TUnitSet = set of setbase.TEn;
+      TOwnSet = set of TEn;
+      TRec = record F: set of setbase.TEn; end;
+    var
+      U: TUnitSet;
+      O: TOwnSet;
+      V: set of setbase.TEn;
+      R: TRec;
+      E: setbase.TEn;
+    procedure Show(const S: TUnitSet);
+    var X: setbase.TEn;
+    begin
+      for X in S do Write(Ord(X), ' ');
+      WriteLn()
+    end;
+    begin
+      U := [eA, eC];
+      O := [pB];
+      V := U + [eB];
+      R.F := [eC];
+      E := eC;
+      Show(U);
+      Show(V);
+      Show(All());
+      WriteLn(E in U, ' ', eB in U, ' ', pB in O, ' ', eC in R.F)
+    end.
+    ''';
+  Expected = '0 2 ' + LE + '0 1 2 ' + LE + '0 1 2 ' + LE +
+    'True False True True' + LE;
+var Output: string; RCode: Int;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertTrue('cold: ' + Output,
+    CompileAndRunWithUnits(BaseSrc, UserSrc, Prog, Output, RCode));
+  AssertEquals('cold', Expected, Output);
+  AssertTrue('warm: ' + Output, CompileAndRunInScratch(Prog, Output, RCode));
+  AssertEquals('warm', Expected, Output);
+end;
+
+procedure TE2ESetOpsTests.TestRun_SetOfEnumSubrange_ColdAndWarm;
+const
+  USrc = '''
+    unit esu;
+    interface
+    type TEn = (eA, eB, eC, eD, eE);
+      TSub = eB..eD;
+      TUS = set of TSub;
+    var Cached: TUS = [eC, eD];
+    implementation
+    end.
+    ''';
+  Prog = '''
+    program P;
+    uses esu;
+    type
+      TOther = (xA, eC);
+      TSet = set of TSub;
+    var
+      S, T: TSet;
+      U: TSub;
+      E: TEn;
+      Host: set of TEn;
+    procedure F(X: TSub); begin Write('F', Ord(X), ' ') end;
+    procedure Show(const X: TSet);
+    var M: TEn;
+    begin
+      for M in X do Write(Ord(M), ' ');
+      WriteLn('.')
+    end;
+    begin
+      U := eC;
+      E := eD;
+      F(eC); F(U); F(E);
+      WriteLn();
+      S := [eC]; Show(S);
+      S := [U, E]; Show(S);
+      Show([eB, eD]); Show([eB..eD]); Show([]);
+      for U in Cached do Write(Ord(U), ';');
+      WriteLn();
+      Include(S, eB); Exclude(S, E);
+      T := S + [eD] - [eB];
+      Show(T);
+      U := eC;
+      E := eA;
+      WriteLn(U in S, ' ', eB in S, ' ', E in S, ' ', U in [eA, TEn.eC], ' ',
+        S = [eB, U]);
+      Host := [eA]; Include(Host, U);
+      WriteLn(U in Host, ' ', TEn.eB in Host);
+      case U of
+        eB: WriteLn('b');
+        eC: WriteLn('c')
+      end;
+      for U := eB to eD do Write(Ord(U), ' ');
+      WriteLn(TSub.NameOf(eC))
+    end.
+    ''';
+  Expected = 'F2 F2 F3 ' + LE + '2 .' + LE + '2 3 .' + LE + '1 3 .' + LE +
+    '1 2 3 .' + LE + '.' + LE + '2;3;' + LE + '2 3 .' + LE +
+    'True True False True True' + LE + 'True False' + LE + 'c' + LE +
+    '1 2 3 eC' + LE;
+var Output: string; RCode: Int;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertTrue('cold: ' + Output,
+    CompileAndRunWithUnit('esu', USrc, Prog, Output, RCode));
+  AssertEquals('cold', Expected, Output);
+  AssertTrue('warm: ' + Output, CompileAndRunInScratch(Prog, Output, RCode));
+  AssertEquals('warm', Expected, Output);
+end;
+
+procedure TE2ESetOpsTests.TestCompile_SetOfEnumSubrange_OutsideMember_Rejected;
+const
+  Head = '''
+    program P;
+    type
+      TEn = (eA, eB, eC);
+      TSub = eB..eC;
+      TS = set of TSub;
+    var S: TS;
+    procedure F(const X: TS); begin end;
+
+    ''';
+  Bad: array[0..4] of string = ('begin S := [eA] end.',
+    'begin S := [eA..eB] end.', 'begin F([eA]) end.',
+    'begin Include(S, eA) end.', 'const K: TS = [eA]; begin end.');
+var
+  BinFile, ToolOut: string;
+  I: Int;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  for I := 0 to 4 do
+  begin
+    AssertEquals(Bad[I] + ': exit code (out: ' + ToolOut + ')', 1,
+      CompileNativeCLI(Head + Bad[I], False, '', BinFile, ToolOut));
+    AssertTrue(Bad[I] + ': ' + ToolOut,
+      Pos('Constant 0 is out of range for ''TSub''', ToolOut) >= 0)
+  end
+end;
+
+procedure TE2ESetOpsTests.TestRun_RangeOverExplicitOrdinals;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertRunsOnAll('''
+    program P;
+    type
+      TEn = (eP = 5, eQ = 7, eR = 70);
+      TS = set of TEn;
+    const K: TS = [eP..eQ];
+    var
+      S: TS;
+      E: TEn;
+    begin
+      S := [eP..eQ];
+      for E in S do Write(Ord(E), ' ');
+      S := [eQ..eR];
+      E := eQ;
+      WriteLn(K = [eP..eQ], ' ', eP in S, ' ', eR in S, ' ',
+        E in [eP..eQ], ' ', E in [eR..eR])
+    end.
+    ''', '5 6 7 True False True True False' + LE, 0);
+end;
+
+procedure TE2ESetOpsTests.TestRun_SharedMemberName_FollowsSetType;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertRunsOnAll('''
+    program P;
+    type
+      TEn = (eA, eB, eC, eD);
+      TOther = (xA, eD, eC);
+      TOS = set of TOther;
+      TS = set of TEn;
+    const
+      K: TS = [eC, eA];
+      R: TS = [eC..eD];
+      O: TOS = [eC..eC];
+    var
+      S: TS = [eD];
+      E: TEn;
+    procedure Show(const X: TS);
+    begin
+      for E in X do Write(Ord(E), ' ');
+      WriteLn('.')
+    end;
+    begin
+      Show(K);
+      Show(R);
+      Show(S);
+      Include(S, eC);
+      Exclude(S, eD);
+      Show(S);
+      WriteLn(TOther.eC in O, ' ', TOther.eD in O)
+    end.
+    ''', '0 2 .' + LE + '2 3 .' + LE + '3 .' + LE + '2 .' + LE +
+    'True False' + LE, 0);
 end;
 
 initialization
