@@ -161,6 +161,38 @@ type
       units, so a later unit's global and local of that spelling are one
       type (Classes.JoinParkedThreads, built after such a unit). }
     procedure TestRun_ImplSectionAnonArrayType_SharedWithLaterUnits;
+    { A class or record of the program and one of a used unit share a name:
+      each receiver reaches the methods of its own type, in every call form. }
+    procedure TestRun_SameNamedTypes_MethodsOfOwnType;
+    { ... and the static vars, constants and nested types of its own type. }
+    procedure TestRun_SameNamedTypes_MembersOfOwnType;
+    { Two classes of ONE program each with a static var of a name: a method
+      reaches its own class's by the bare name, also inherited, in a nested
+      routine, in a closure and in a generic class. }
+    procedure TestRun_StaticVarsOfOneName_BareInMethods;
+    { Two used units export one name: a variable's fields, elements and
+      methods, and a type's static members, are those of the unit written
+      before it, in a statement as in an expression. }
+    procedure TestRun_QualifiedReceiver_KeepsItsUnit;
+    { Same-named types of two units each with a member array constant: one
+      data label each, reached bare, qualified and through an instance, cold
+      and from the unit cache. }
+    procedure TestRun_MemberArrayConst_TwoUnits_ColdAndWarm;
+    { constants, subranges, defaults and array elements written with a
+      qualified or shared enum member, declared in a unit and read by its
+      importer, built from source and from the cached interface }
+    procedure TestRun_QualifiedConstNames_ColdAndWarm;
+    { an array indexed by an enumeration, in every place an array is held or
+      indexed, with a member name that two enumerations share; arrays that
+      differ only in the index type stay interchangeable, also as the
+      argument of a generic (ADR-0152) }
+    procedure TestRun_EnumIndexedArrays_ColdAndWarm;
+    { an untyped set constant and one of more than 64 members keep their type
+      and value when read from the cached interface }
+    procedure TestRun_ImportedSetConst_ColdAndWarm;
+    { Generic methods of one name in same-named types of two units and the
+      program: each call runs, and each instance is, its own type's. }
+    procedure TestRun_GenericMethod_SameNamedTypes_ColdAndWarm;
   end;
 
 implementation
@@ -2221,6 +2253,731 @@ begin
     CompileAndRunWithUnits(UFirst, ULater, Prog, Output, RCode));
   AssertEquals('exit 0', 0, RCode);
   AssertEquals('2' + LE + '9223372036854775807' + LE, Output);
+end;
+
+procedure TE2EUsesChainTests.TestRun_SameNamedTypes_MethodsOfOwnType;
+const
+  UnitSrc = '''
+    unit samemeth;
+    interface
+    type
+      TA = class
+        procedure M(A: Int);
+        procedure O(A: Int); overload;
+        procedure O(const A: string); overload;
+        function F(): Int;
+        static function S(): Int;
+        function GetI(I: Int): Int;
+        property Items[I: Int]: Int read GetI; default;
+      end;
+      TD = class(TA)
+        procedure M(A: Int);
+      end;
+      TR = record
+        V: Int;
+        procedure Show();
+        function Sum(): Int;
+      end;
+    implementation
+    procedure TA.M(A: Int); begin WriteLn('u.M ', A) end;
+    procedure TA.O(A: Int); begin WriteLn('u.O int') end;
+    procedure TA.O(const A: string); begin WriteLn('u.O str') end;
+    function TA.F(): Int; begin Result := 11 end;
+    static function TA.S(): Int; begin Result := 12 end;
+    function TA.GetI(I: Int): Int; begin Result := 100 + I end;
+    procedure TD.M(A: Int); begin Write('u.TD '); inherited M(A) end;
+    procedure TR.Show(); begin WriteLn('u.Show ', V) end;
+    function TR.Sum(): Int; begin Result := V + 1000 end;
+    end.
+    ''';
+  Prog = '''
+    program P;
+    uses samemeth;
+    type
+      TA = class
+        procedure M(A: Int);
+        procedure O(A: Int); overload;
+        procedure O(const A: string); overload;
+        function F(): Int;
+        static function S(): Int;
+        function GetI(I: Int): Int;
+        property Items[I: Int]: Int read GetI; default;
+      end;
+      TD = class(TA)
+        procedure M(A: Int);
+      end;
+      TE = class(samemeth.TA)
+        procedure M(A: Int);
+        procedure K();
+      end;
+      TR = record
+        W, V: Int;
+        procedure Show();
+        function Sum(): Int;
+      end;
+    procedure TA.M(A: Int); begin WriteLn('p.M ', A) end;
+    procedure TA.O(A: Int); begin WriteLn('p.O int') end;
+    procedure TA.O(const A: string); begin WriteLn('p.O str') end;
+    function TA.F(): Int; begin Result := 21 end;
+    static function TA.S(): Int; begin Result := 22 end;
+    function TA.GetI(I: Int): Int; begin Result := 200 + I end;
+    procedure TD.M(A: Int); begin Write('p.TD '); inherited M(A) end;
+    procedure TE.M(A: Int); begin Write('p.TE '); inherited M(A) end;
+    procedure TE.K();
+    begin
+      O(1);
+      Self.O('a');
+      WriteLn(F(), ' ', S(), ' ', Self[4])
+    end;
+    procedure TR.Show(); begin WriteLn('p.Show ', V) end;
+    function TR.Sum(): Int; begin Result := V + 2000 end;
+    procedure Run();
+    var
+      A: TA; D: TD; R: TR;
+      UA: samemeth.TA; UD: samemeth.TD; UR: samemeth.TR;
+      E: TE;
+    begin
+      A := TA.Create(); A.M(1); A.O(1); A.O('a');
+      WriteLn(A.F(), ' ', TA.S(), ' ', A[3]);
+      D := TD.Create(); D.M(2); D.O(2);
+      R.V := 3; R.Show(); WriteLn(R.Sum());
+      UA := samemeth.TA.Create(); UA.M(1); UA.O(1); UA.O('a');
+      WriteLn(UA.F(), ' ', samemeth.TA.S(), ' ', UA[3]);
+      UD := samemeth.TD.Create(); UD.M(2); UD.O(2);
+      UR.V := 3; UR.Show(); WriteLn(UR.Sum());
+      E := TE.Create(); E.M(4); E.K()
+    end;
+    begin
+      Run()
+    end.
+    ''';
+var Output: string; RCode: Int;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertTrue('compile+run: ' + Output,
+    CompileAndRunWithUnit('samemeth', UnitSrc, Prog, Output, RCode));
+  AssertEquals('exit 0', 0, RCode);
+  AssertEquals(
+    'p.M 1' + LE + 'p.O int' + LE + 'p.O str' + LE + '21 22 203' + LE +
+    'p.TD p.M 2' + LE + 'p.O int' + LE + 'p.Show 3' + LE + '2003' + LE +
+    'u.M 1' + LE + 'u.O int' + LE + 'u.O str' + LE + '11 12 103' + LE +
+    'u.TD u.M 2' + LE + 'u.O int' + LE + 'u.Show 3' + LE + '1003' + LE +
+    'p.TE u.M 4' + LE + 'u.O int' + LE + 'u.O str' + LE + '11 12 104' + LE,
+    Output);
+end;
+
+procedure TE2EUsesChainTests.TestRun_SameNamedTypes_MembersOfOwnType;
+const
+  UnitSrc = '''
+    unit samememb;
+    interface
+    type
+      TA = class
+        static var Cnt: Int;
+        public const Lim = 10;
+        type TIn = record X: Int; end;
+        static procedure Show();
+      end;
+    implementation
+    static procedure TA.Show(); begin Cnt := Cnt + 1; WriteLn('u ', Cnt, ' ', Lim, ' ', SizeOf(TIn)) end;
+    end.
+    ''';
+  Prog = '''
+    program P;
+    uses samememb;
+    type
+      TA = class
+        static var Cnt: Int;
+        public const Lim = 20;
+        type TIn = record X, Y, Z: Int; end;
+        static procedure Show();
+      end;
+      TE = class(samememb.TA)
+        static procedure K();
+      end;
+    static procedure TA.Show(); begin WriteLn('p ', Cnt, ' ', Lim, ' ', SizeOf(TIn)) end;
+    static procedure TE.K();
+    begin
+      Cnt := Cnt + 100;
+      WriteLn('e ', Cnt, ' ', Lim, ' ', SizeOf(TIn))
+    end;
+    begin
+      TA.Cnt := 5;
+      TA.Show();
+      TE.K();
+      TE.Show();
+      WriteLn(TA.Cnt, ' ', samememb.TA.Cnt, ' ', TA.Lim, ' ', samememb.TA.Lim)
+    end.
+    ''';
+var Output: string; RCode: Int;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertTrue('compile+run: ' + Output,
+    CompileAndRunWithUnit('samememb', UnitSrc, Prog, Output, RCode));
+  AssertEquals('exit 0', 0, RCode);
+  AssertEquals('p 5 20 ' + IntToStr(3 * SizeOf(Int)) + LE +
+    'e 100 10 ' + IntToStr(SizeOf(Int)) + LE +
+    'u 101 10 ' + IntToStr(SizeOf(Int)) + LE +
+    '5 101 20 10' + LE, Output);
+end;
+
+procedure TE2EUsesChainTests.TestRun_StaticVarsOfOneName_BareInMethods;
+const
+  Plain = '''
+    program P;
+    type
+      TA = class
+        static var Cnt: Int;
+        static var Sa: array[0..1] of Int;
+        static procedure Show();
+      end;
+      TB = class
+        static var Cnt: Int;
+        static var Sa: array[0..1] of Int;
+        static procedure Show();
+        procedure I();
+      end;
+    static procedure TA.Show(); begin Cnt := 1; Sa[0] := 3; WriteLn('A ', Cnt, ' ', Sa[0]) end;
+    static procedure TB.Show(); begin Cnt := 2; Sa[0] := 4; Inc(Cnt); WriteLn('B ', Cnt, ' ', Sa[0]) end;
+    procedure TB.I(); begin Cnt := Cnt + 5; Sa[0] := 9; WriteLn('I ', Cnt, ' ', Sa[0]) end;
+    var B: TB;
+    begin
+      TA.Show(); TB.Show(); WriteLn(TA.Cnt, ' ', TB.Cnt, ' ', TA.Sa[0], ' ', TB.Sa[0]);
+      B := TB.Create(); B.I(); WriteLn(TA.Cnt, ' ', TB.Cnt, ' ', TA.Sa[0], ' ', TB.Sa[0])
+    end.
+    ''';
+  Scopes = '''
+    program P;
+    uses generics.collections;
+    type
+      TProc = reference to procedure;
+      TA = class
+        static var N: Int;
+        static var S: string;
+        static procedure Run();
+      end;
+      TB = class(TA)
+        static var N: Int;
+        procedure M(S: string);
+        procedure Nest();
+        procedure Clo();
+        static procedure Par(N: Int);
+      end;
+      TG<T> = class
+        static var N: Int;
+        procedure Bump();
+      end;
+      TGS = class(TG<Int>)
+        procedure K();
+      end;
+      TC = class
+        static var N: Int;
+        static procedure G();
+      end;
+    static procedure TA.Run(); begin N := 1; S := 'a' end;
+    procedure TB.M(S: string); begin N := 2; WriteLn(S, ' ', N, ' ', TA.N, ' ', TA.S) end;
+    procedure TB.Nest();
+      procedure In1();
+      begin N := N + 10; S := S + 'x' end;
+    begin In1(); WriteLn(N, ' ', S) end;
+    procedure TB.Clo();
+    var P: TProc;
+    begin P := procedure begin N := N + 100 end; P(); WriteLn(N) end;
+    static procedure TB.Par(N: Int); begin WriteLn('par ', N, ' ', TB.N) end;
+    procedure TG<T>.Bump(); begin N := N + 1 end;
+    procedure TGS.K(); begin N := N + 5; WriteLn('K ', N) end;
+    static procedure TC.G();
+    var X: TG<string>; L: TList<Int>;
+    begin N := 50; X := TG<string>.Create(); X.Bump(); L := TList<Int>.Create(); L.Add(N); Inc(N); WriteLn(N, ' ', TG<string>.N, ' ', L[0]) end;
+    var B: TB; GS: TGS;
+    begin
+      TA.Run(); B := TB.Create(); B.M('p'); B.Nest(); B.Clo(); TB.Par(7); TC.G();
+      GS := TGS.Create(); GS.Bump(); GS.K();
+      WriteLn(TA.N, ' ', TB.N, ' ', TC.N, ' ', TG<Int>.N, ' ', TA.S)
+    end.
+    ''';
+var Output: string; RCode: Int;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertTrue('compile+run: ' + Output, CompileAndRun(Plain, Output, RCode));
+  AssertEquals('exit 0', 0, RCode);
+  AssertEquals('A 1 3' + LE + 'B 3 4' + LE + '1 3 3 4' + LE + 'I 8 9' + LE +
+    '1 8 3 9' + LE, Output);
+  AssertTrue('compile+run: ' + Output, CompileAndRun(Scopes, Output, RCode));
+  AssertEquals('exit 0', 0, RCode);
+  AssertEquals('p 2 1 a' + LE + '12 ax' + LE + '112' + LE + 'par 7 112' + LE +
+    '51 1 50' + LE + 'K 6' + LE + '1 112 51 6 ax' + LE, Output);
+end;
+
+procedure TE2EUsesChainTests.TestRun_QualifiedReceiver_KeepsItsUnit;
+const
+  UnitA = '''
+    unit qualrecva;
+    interface
+    type
+      TRec = record F: Int; G: Int; A: array[0..2] of Int; procedure Put(X: Int); end;
+      TObj = class F: Int; procedure Say(); end;
+      TA = class
+        static var Cnt: Int;
+        public const Lim = 10;
+        static procedure Show();
+        static property P: Int read Cnt write Cnt;
+      end;
+    var V: TRec; O: TObj; Arr: array[0..2] of Int;
+    implementation
+    procedure TRec.Put(X: Int); begin G := X end;
+    procedure TObj.Say(); begin WriteLn('a ', F) end;
+    static procedure TA.Show(); begin WriteLn('a.TA ', Cnt, ' ', Lim) end;
+    initialization
+      O := TObj.Create()
+    end.
+    ''';
+  UnitB = '''
+    unit qualrecvb;
+    interface
+    type
+      TRec = record F: Int; G: Int; A: array[0..2] of Int; procedure Put(X: Int); end;
+      TObj = class F: Int; procedure Say(); end;
+      TA = class
+        static var Cnt: Int;
+        public const Lim = 20;
+        static procedure Show();
+        static property P: Int read Cnt write Cnt;
+      end;
+    var V: TRec; O: TObj; Arr: array[0..2] of Int;
+    implementation
+    procedure TRec.Put(X: Int); begin G := X end;
+    procedure TObj.Say(); begin WriteLn('b ', F) end;
+    static procedure TA.Show(); begin WriteLn('b.TA ', Cnt, ' ', Lim) end;
+    initialization
+      O := TObj.Create()
+    end.
+    ''';
+  Prog = '''
+    program P;
+    uses qualrecva, qualrecvb;
+    begin
+      qualrecva.V.F := 1; qualrecvb.V.F := 2; qualrecva.O.F := 3; qualrecvb.O.F := 4; qualrecva.V.A[1] := 5; qualrecvb.V.A[1] := 6; qualrecva.Arr[1] := 7; qualrecvb.Arr[1] := 8;
+      qualrecva.V.Put(9); qualrecvb.V.Put(10);
+      WriteLn(qualrecva.V.F, qualrecvb.V.F, ' ', qualrecva.O.F, qualrecvb.O.F, ' ', qualrecva.V.A[1], qualrecvb.V.A[1], ' ', qualrecva.Arr[1], qualrecvb.Arr[1], ' ', qualrecva.V.G, ' ', qualrecvb.V.G);
+      qualrecva.O.Say(); qualrecvb.O.Say(); Inc(qualrecva.V.F, 10); WriteLn(qualrecva.V.F, ' ', qualrecvb.V.F);
+      V.F := 21; O.F := 22; Arr[0] := 23; WriteLn(qualrecvb.V.F, ' ', qualrecvb.O.F, ' ', qualrecvb.Arr[0], ' ', qualrecva.V.F);
+      qualrecva.O.Free(); if qualrecva.O = nil then WriteLn('nil'); qualrecvb.O.Say();
+      qualrecva.Arr[1] := qualrecva.Arr[1] + 1; WriteLn(qualrecva.Arr[1], ' ', qualrecvb.Arr[1]);
+      qualrecva.TA.Cnt := 1; qualrecvb.TA.Cnt := 2;
+      qualrecva.TA.Show(); qualrecvb.TA.Show();
+      qualrecva.TA.P := 7; qualrecvb.TA.P := 8;
+      WriteLn(qualrecva.TA.P, ' ', qualrecvb.TA.P, ' ', TA.P)
+    end.
+    ''';
+var Output: string; RCode: Int;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertTrue('compile+run: ' + Output,
+    CompileAndRunWithUnits(UnitA, UnitB, Prog, Output, RCode));
+  AssertEquals('exit 0', 0, RCode);
+  AssertEquals('12 34 56 78 9 10' + LE + 'a 3' + LE + 'b 4' + LE + '11 2' + LE +
+    '21 22 23 11' + LE + 'nil' + LE + 'b 22' + LE + '8 8' + LE +
+    'a.TA 1 10' + LE + 'b.TA 2 20' + LE + '7 8 8' + LE, Output);
+end;
+
+procedure TE2EUsesChainTests.TestRun_MemberArrayConst_TwoUnits_ColdAndWarm;
+const
+  UnitA = '''
+    unit membarra;
+    interface
+    type
+      TA = class
+        public const Arr: array[0..1] of Int = (1, 2);
+        static function Own(): Int;
+      end;
+      TR = record
+        X: Int;
+        public const Nm: array[0..1] of string = ('a0', 'a1');
+      end;
+    implementation
+    static function TA.Own(): Int; begin Result := Arr[0] * 10 + Arr[1] end;
+    end.
+    ''';
+  UnitB = '''
+    unit membarrb;
+    interface
+    type
+      TA = class
+        public const Arr: array[0..1] of Int = (3, 4);
+        static function Own(): Int;
+      end;
+      TR = record
+        X: Int;
+        public const Nm: array[0..1] of string = ('b0', 'b1');
+      end;
+    implementation
+    static function TA.Own(): Int; begin Result := Arr[0] * 10 + Arr[1] end;
+    end.
+    ''';
+  Prog = '''
+    program P;
+    uses membarra, membarrb;
+    type
+      TE = class(membarra.TA)
+        procedure K(I: Int);
+      end;
+    procedure TE.K(I: Int); begin WriteLn(Arr[0], ' ', Arr[I]) end;
+    var
+      E: TE;
+      T: membarra.TA;
+      R: membarra.TR;
+      I: Int;
+    begin
+      I := 1;
+      WriteLn(membarra.TA.Arr[1], ' ', membarrb.TA.Arr[1], ' ', TA.Arr[I]);
+      WriteLn(membarra.TR.Nm[0], ' ', membarrb.TR.Nm[I], ' ', R.Nm[I]);
+      WriteLn(membarra.TA.Own(), ' ', membarrb.TA.Own());
+      E := TE.Create();
+      E.K(1);
+      T := membarra.TA.Create();
+      WriteLn(T.Arr[I])
+    end.
+    ''';
+  Expected = '2 4 4' + LE + 'a0 b1 a1' + LE + '12 34' + LE + '1 2' + LE +
+    '2' + LE;
+var Output: string; RCode: Int;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertTrue('cold: ' + Output,
+    CompileAndRunWithUnits(UnitA, UnitB, Prog, Output, RCode));
+  AssertEquals('cold', Expected, Output);
+  AssertTrue('warm: ' + Output, CompileAndRunInScratch(Prog, Output, RCode));
+  AssertEquals('warm', Expected, Output);
+end;
+
+procedure TE2EUsesChainTests.TestRun_QualifiedConstNames_ColdAndWarm;
+const
+  UnitA = '''
+    unit qualca;
+    interface
+    type
+      TEn = (eA, eB, dup);
+      TOther = (xA, dup, xC);
+      TSh = TOther.dup..TOther.xC;
+      TQual = TEn.eB..TEn.dup;
+      TLow = dup..xC;
+    const
+      K = TEn.dup;
+      H: TOther = dup;
+      F = 1.5;
+      AC: array[0..2] of TOther = (TOther.xC, dup, xA);
+      AF: array[0..2] of Float64 = (F, 2, -0.5);
+    var
+      GA: array[0..2] of TEn = (eB, TEn.dup, eA);
+      GB: array[0..1] of Boolean = (True, False);
+    type
+      TC = class
+      const
+        M = 7;
+        S = 'str';
+        CA: array[0..2] of Int32 = (M, $10, 3);
+        CE: array[0..1] of TOther = (dup, xC);
+      public
+        static function D(X: TOther = dup; Y: TEn = TEn.dup; Z: Int32 = TC.M): Int32;
+      end;
+    implementation
+    static function TC.D(X: TOther; Y: TEn; Z: Int32): Int32;
+    begin
+      Result := Ord(X) * 100 + Ord(Y) * 10 + Z
+    end;
+    end.
+    ''';
+  UnitB = '''
+    unit qualcb;
+    interface
+    implementation
+    end.
+    ''';
+  Prog = '''
+    program P;
+    uses qualca, qualcb;
+    const
+      Q = qualca.TEn.dup;
+      R = qualca.TC.M;
+      U = qualca.K;
+      S2 = TC.S + '!';
+      A2: array[0..1] of string = (TC.S, 'TC.S');
+      A3: array[0..1] of Int32 = (TC.M, TC.M or 8);
+      A4: array[0..1] of Float64 = (qualca.F, TC.M);
+    var
+      T: TSh;
+      A: array[TOther.xA..TOther.xC] of Int32;
+      B: array[TLow] of Int32;
+    begin
+      WriteLn(Ord(Q), R, Ord(U), S2, ' ', A2[0], A2[1], ' ', A3[0], ' ', A3[1]);
+      WriteLn(A4[0] = 1.5, A4[1] = 7, AF[0] = 1.5, AF[1] = 2, AF[2] = -0.5);
+      WriteLn(Ord(K), Ord(H), ' ', Ord(AC[0]), Ord(AC[1]), Ord(AC[2]));
+      WriteLn(Ord(GA[0]), Ord(GA[1]), Ord(GA[2]), ' ', GB[0], GB[1]);
+      WriteLn(TC.CA[0], ' ', TC.CA[1], ' ', TC.CA[2], ' ', Ord(TC.CE[0]), Ord(TC.CE[1]));
+      WriteLn(TC.D(), ' ', TC.D(xC));
+      WriteLn(Low(A), High(A), ' ', Low(B), High(B), ' ', Ord(High(TQual)));
+      T := TOther.dup;
+      WriteLn(Ord(T))
+    end.
+    ''';
+  Expected = '272str! strTC.S 7 15' + LE + 'TrueTrueTrueTrueTrue' + LE +
+    '21 210' + LE + '120 TrueFalse' + LE + '7 16 3 12' + LE + '127 227' + LE +
+    '02 12 2' + LE + '1' + LE;
+var Output: string; RCode: Int;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertTrue('cold: ' + Output,
+    CompileAndRunWithUnits(UnitA, UnitB, Prog, Output, RCode));
+  AssertEquals('cold', Expected, Output);
+  AssertTrue('warm: ' + Output, CompileAndRunInScratch(Prog, Output, RCode));
+  AssertEquals('warm', Expected, Output);
+end;
+
+procedure TE2EUsesChainTests.TestRun_EnumIndexedArrays_ColdAndWarm;
+const
+  UnitA = '''
+    unit enidxa;
+    interface
+    type
+      TEn = (eA, eB, dup);
+      TOther = (xA, dup, xC);
+      TSub = eB..dup;
+      TAE = array[TEn] of Int32;
+      TAO = array[TOther] of Int32;
+      TPlain = array[0..2] of Int32;
+      TGrid = array[TEn, TOther] of Int32;
+      TRec = record A: TAE; N: array[TSub] of string; G: TGrid; end;
+      PAE = ^TAE;
+      TFn = function(const X: TAE): Int32;
+      TBox<T> = class F: T; procedure Put(const V: T); function Get: T; end;
+      TC = class
+      const
+        CA: array[TEn] of Int32 = (1, 2, 3);
+        CS: array[TOther.dup..TOther.xC] of string = ('p', 'q');
+      public
+        F: array[TEn] of Int32;
+        static var SV: array[TOther] of Int32;
+        procedure Go(O: Int32);
+        function GetA: TAE;
+        property PA: TAE read GetA;
+        property PF: TAE read F write F;
+      end;
+    const
+      KA: array[TEn] of string = ('a', 'b', 'd');
+      KM: array[TEn, 0..1] of Int32 = ((1, 2), (3, 4), (5, 6));
+      KR: array[eA..eB] of Int32 = (7, 8);
+    var
+      V: array[TEn] of Int32;
+      D: array of TAE;
+    function Sum(const X: TAE): Int32;
+    function SumO(X: TAO): Int32;
+    procedure Fill(var X: TPlain);
+    function Ret: TAE;
+    implementation
+    procedure TBox<T>.Put(const V: T); begin F := V end;
+    function TBox<T>.Get: T; begin Result := F end;
+    function TC.GetA: TAE; begin Result := F end;
+    procedure TC.Go(O: Int32); begin F[dup] := O; SV[dup] := F[dup] + CA[dup]; SV[xC] := PA[dup] + PF[eA]; end;
+    function Sum(const X: TAE): Int32; begin Result := X[eA] + X[eB] + X[dup] end;
+    function SumO(X: TAO): Int32; begin Result := X[xA] + X[dup] + X[xC] end;
+    procedure Fill(var X: TPlain); begin X[0] := 1; X[1] := 2; X[2] := 3 end;
+    function Ret: TAE; begin Fill(Result) end;
+    end.
+    ''';
+  UnitB = '''
+    unit enidxb;
+    interface
+    implementation
+    end.
+    ''';
+  Prog = '''
+    program Enidx;
+    uses enidxa, enidxb, Generics.Collections;
+    type TL = array[TEn] of array[Boolean] of Int32;
+    var E: TEn; S: TSub; I: Int32; A: TAE; O: TAO; P: TPlain; R: TRec; G: TGrid; C: TC; Q: PAE; FN: TFn;
+      BX: TBox<TAE>; BP: TBox<TPlain>; L: TList<TAE>; DD: array of array[TEn] of Int32; N: TL;
+      Dt: TDictionary<string, TAE>; EO: TOther;
+    function Loc: Int32;
+    var LA: array[TEn] of Int32;
+      procedure Inner; begin LA[dup] := 9; LA[eA] := LA[dup] end;
+    begin LA[eB] := 1; Inner(); Result := Sum(LA) end;
+    begin
+      Fill(A); O := A; P := O; WriteLn(Sum(A), Sum(O), SumO(A), Sum(P), Sum(Ret()), Ret()[dup]);
+      for E := eA to dup do V[E] := Ord(E) * 2;
+      for EO := xA to xC do O[EO] := Ord(EO); S := dup; I := 1; E := eB;
+      WriteLn(V[dup], V[eB], V[I], V[S], V[1], O[dup], O[xC], ' ', KA[dup], KA[E], KM[dup, 1], KR[eB]);
+      R.A := V; R.N[dup] := 'n'; R.N[S] := R.N[dup] + 'm'; R.G[dup, dup] := 5; R.G[eA][xC] := 6; G := R.G;
+      WriteLn(R.A[dup], R.N[dup], G[dup, dup], G[dup][dup], G[eA, xC], Length(G), High(R.N), SizeOf(TGrid));
+      C := TC.Create(); C.Go(4); C.F[eB] := 8; C.PF[eA] := 2;
+      WriteLn(C.F[dup], TC.SV[dup], TC.SV[xC], C.CA[dup], TC.CA[dup], TC.CS[dup], TC.CS[xC], C.PA[eB], C.PF[eA]);
+      Q := @A; Q^[dup] := 11; FN := @Sum; WriteLn(A[dup], Q^[dup], ' ', FN(A));
+      BX := TBox<TAE>.Create(); BX.Put(A); BX.Put(O); BP := TBox<TPlain>.Create(); BP.Put(A);
+      WriteLn(BX.Get()[TEn.dup], ' ', BX.F[TEn.dup], ' ', BP.F[2]);
+      L := TList<TAE>.Create(); L.Add(A); L.Add(V); A := L[1]; WriteLn(A[dup], L[0][TEn.dup]);
+      SetLength(D, 2); D[1][dup] := 3; SetLength(DD, 1); DD[0][dup] := D[1][dup]; DD := D; WriteLn(DD[1][dup], ' ', Loc());
+      N[dup][True] := 4; WriteLn(N[dup, True]);
+      Dt := TDictionary<string, TAE>.Create(); Dt.Add('k', V); WriteLn(Dt['k'][TEn.dup]);
+    end.
+    ''';
+  Expected = '666663' + LE +
+    '4224212 db68' + LE +
+    '4nm5563236' + LE +
+    '47433pq82' + LE +
+    '1111 14' + LE +
+    '2 2 11' + LE +
+    '411' + LE +
+    '3 19' + LE +
+    '4' + LE +
+    '4' + LE;
+var Output: string; RCode: Int;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertTrue('cold: ' + Output,
+    CompileAndRunWithUnits(UnitA, UnitB, Prog, Output, RCode));
+  AssertEquals('cold', Expected, Output);
+  AssertTrue('warm: ' + Output, CompileAndRunInScratch(Prog, Output, RCode));
+  AssertEquals('warm', Expected, Output);
+end;
+
+procedure TE2EUsesChainTests.TestRun_ImportedSetConst_ColdAndWarm;
+const
+  UnitHead = '''
+    unit setca;
+    interface
+    type
+      TEn = (eA, eB, eC);
+      TJ = (
+    ''';
+  UnitTail = '''
+      );
+      TJSet = set of TJ;
+    const
+      SU = [eB..eC];
+      JT: TJSet = [j3, j69];
+      JU = [j2, j65];
+    implementation
+    end.
+    ''';
+  UnitB = '''
+    unit setcb;
+    interface
+    implementation
+    end.
+    ''';
+  Prog = '''
+    program P;
+    uses setca, setcb;
+    var
+      V: set of TEn;
+      J: TJSet;
+    begin
+      V := SU;
+      J := JT;
+      WriteLn(eB in SU, eA in SU, eC in V);
+      WriteLn(j3 in JT, j4 in JT, j69 in J, j2 in JU, j65 in JU, j66 in JU)
+    end.
+    ''';
+  Expected = 'TrueFalseTrue' + LE + 'TrueFalseTrueTrueTrueFalse' + LE;
+var Output, Members: string; RCode, I: Int;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  Members := 'j0';
+  for I := 1 to 69 do
+    Members := Members + ', j' + IntToStr(I);
+  AssertTrue('cold: ' + Output,
+    CompileAndRunWithUnits(UnitHead + Members + #10 + UnitTail, UnitB, Prog,
+      Output, RCode));
+  AssertEquals('cold', Expected, Output);
+  AssertTrue('warm: ' + Output, CompileAndRunInScratch(Prog, Output, RCode));
+  AssertEquals('warm', Expected, Output);
+end;
+
+procedure TE2EUsesChainTests.TestRun_GenericMethod_SameNamedTypes_ColdAndWarm;
+const
+  UnitA = '''
+    unit gma;
+    interface
+    type
+      TA = class
+        Tag: string;
+        function G<T>(const A: T): T;
+        static function S<T>(const A: T): string;
+      end;
+      TR = record
+        X: Int;
+        function G<T>(const A: T): string;
+      end;
+    function UseA(): string;
+    implementation
+    function TA.G<T>(const A: T): T; begin Tag := Tag + 'a'; Result := A end;
+    static function TA.S<T>(const A: T): string; begin Result := 'S' + 'a' end;
+    function TR.G<T>(const A: T): string; begin Result := 'R' + 'a' end;
+    function UseA(): string;
+    var O: TA;
+    begin O := TA.Create(); O.G<Int>(1); Result := O.Tag + TA.S<Int>(1) end;
+    end.
+    ''';
+  UnitB = '''
+    unit gmb;
+    interface
+    type
+      TA = class
+        Tag: string;
+        function G<T>(const A: T): T;
+        static function S<T>(const A: T): string;
+      end;
+      TR = record
+        X: Int;
+        function G<T>(const A: T): string;
+      end;
+    function UseB(): string;
+    implementation
+    function TA.G<T>(const A: T): T; begin Tag := Tag + 'b'; Result := A end;
+    static function TA.S<T>(const A: T): string; begin Result := 'S' + 'b' end;
+    function TR.G<T>(const A: T): string; begin Result := 'R' + 'b' end;
+    function UseB(): string;
+    var O: TA;
+    begin O := TA.Create(); O.G<Int>(1); Result := O.Tag + TA.S<Int>(1) end;
+    end.
+    ''';
+  Prog = '''
+    program P;
+    uses gma, gmb;
+    type
+      TA = class
+        Tag: string;
+        function G<T>(const A: T): T;
+      end;
+      TSub = class(gma.TA) end;
+    function TA.G<T>(const A: T): T; begin Tag := Tag + 'p'; Result := A end;
+    var
+      O: TA;
+      A: gma.TA;
+      B: gmb.TA;
+      S: TSub;
+      RA: gma.TR;
+      RB: gmb.TR;
+    begin
+      O := TA.Create(); A := gma.TA.Create(); B := gmb.TA.Create(); S := TSub.Create();
+      WriteLn(O.G<Int>(1) + A.G<Int>(2) + B.G<Int>(3));
+      S.G<Int>(4); S.G<string>('x');
+      WriteLn(O.Tag, ' ', A.Tag, ' ', B.Tag, ' ', S.Tag);
+      WriteLn(RA.G<Int>(1), ' ', RB.G<Int>(1));
+      WriteLn(gma.TA.S<Int>(1), ' ', gmb.TA.S<Int>(1));
+      WriteLn(UseA(), ' ', UseB())
+    end.
+    ''';
+  Expected = '6' + LE + 'p a b aa' + LE + 'Ra Rb' + LE + 'Sa Sb' + LE +
+    'aSa bSb' + LE;
+var Output: string; RCode: Int;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertTrue('cold: ' + Output,
+    CompileAndRunWithUnits(UnitA, UnitB, Prog, Output, RCode));
+  AssertEquals('cold', Expected, Output);
+  AssertTrue('warm: ' + Output, CompileAndRunInScratch(Prog, Output, RCode));
+  AssertEquals('warm', Expected, Output);
 end;
 
 initialization
