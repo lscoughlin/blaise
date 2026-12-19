@@ -185,6 +185,9 @@ type
       cached .o exactly as editing the source does. }
     FEmbedded:     TStringList;
     FDiscoverEmbedsOnly: Boolean;
+    { Outcome of every IFDEF/IFNDEF evaluated while lexing, in order, as
+      'SYM=1;' or 'SYM=0;'.  See ConditionalTrace. }
+    FCondTrace:    string;
     FSourceProvider: ISourceProvider;
     FToolingMode: Boolean;
     FTrivia: TList<TLexTrivia>;
@@ -218,6 +221,7 @@ type
     procedure ExpandEmbedStr(const AText: string; ALine, ACol,
                              AByteStart, AByteEnd: Int);
     function IsDefined(const ASym: string): Boolean;
+    function TestCondition(const ASym: string): Boolean;
     procedure DefineSymbol(const ASym: string);
     procedure UndefSymbol(const ASym: string);
     procedure SeedPredefines;
@@ -245,6 +249,14 @@ type
       check dominate no-change builds.  The token stream is then not
       parseable; use it only to walk the unit to its end. }
     property DiscoverEmbedsOnly: Boolean read FDiscoverEmbedsOnly write FDiscoverEmbedsOnly;
+    { The outcome of each IFDEF/IFNDEF test evaluated while lexing, in
+      encounter order ('SYM=1;SYM=0;...'), read after a full lex.  Two lexes
+      of the same text with the same trace take the same branches and so
+      yield the same tokens, whatever else the define sets hold, which makes
+      the trace exactly the part of the define set that belongs in the
+      unit-cache staleness key (BUG-20261216-unit-cache-defines).  Empty for
+      a unit with no conditionals. }
+    property ConditionalTrace: string read FCondTrace;
     { Define a conditional-compilation symbol before lexing (e.g. from the
       -d command-line flag).  Case-insensitive. }
     procedure AddDefine(const ASym: string);
@@ -394,6 +406,17 @@ end;
 function TLexer.IsDefined(const ASym: string): Boolean;
 begin
   Result := FDefines.IndexOf(ASym) >= 0;
+end;
+
+{ IsDefined for an IFDEF/IFNDEF the lexer is evaluating: the answer is
+  recorded in the conditional trace. }
+function TLexer.TestCondition(const ASym: string): Boolean;
+begin
+  Result := Self.IsDefined(ASym);
+  if Result then
+    FCondTrace := FCondTrace + ASym + '=1;'
+  else
+    FCondTrace := FCondTrace + ASym + '=0;';
 end;
 
 procedure TLexer.DefineSymbol(const ASym: string);
@@ -1516,13 +1539,13 @@ begin
       begin
         { Keep the body when the symbol is defined; otherwise skip to the
           matching ELSE/ENDIF. }
-        if not Self.IsDefined(DirectiveArg(text)) then
+        if not Self.TestCondition(DirectiveArg(text)) then
           SkipToElseOrEndif();
       end
       else if dname = 'IFNDEF' then
       begin
         { Keep the body when the symbol is NOT defined. }
-        if Self.IsDefined(DirectiveArg(text)) then
+        if Self.TestCondition(DirectiveArg(text)) then
           SkipToElseOrEndif();
       end
       else if dname = 'ELSE' then

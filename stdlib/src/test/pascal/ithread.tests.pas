@@ -235,18 +235,21 @@ begin
   GFlag2 := 0;
   P := TSchedPool.Create();
   P.Start(2, True);
-  GTarget := NewFiberThread(@SleepyBody, nil, P);
-  GH2 := NewDedicatedThread(@DedicatedJoiner, nil);
-  GH2.Start();
-  GTarget.Start();
-  GH2.WaitFor();
-  AssertTrue('the dedicated thread finished', GH2.Finished);
-  AssertEquals('the joiner ran to the end', 1, GFlag2);
-  AssertEquals('the joiner saw the target finished and the workload ran',
-    2, GFlag);
-  GTarget := nil;
-  GH2 := nil;
-  P.Shutdown();
+  try
+    GTarget := NewFiberThread(@SleepyBody, nil, P);
+    GH2 := NewDedicatedThread(@DedicatedJoiner, nil);
+    GTarget.Start();
+    GH2.Start();
+    GH2.WaitFor();
+    AssertTrue('the dedicated thread finished', GH2.Finished);
+    AssertEquals('the joiner ran to the end', 1, GFlag2);
+    AssertEquals('the joiner saw the target finished and the workload ran',
+      2, GFlag);
+  finally
+    GTarget := nil;
+    GH2 := nil;
+    P.Shutdown();
+  end;
 end;
 
 { --- Terminate interrupts a dedicated context's OS wait --------------------------- }

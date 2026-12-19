@@ -26,9 +26,13 @@ uses
   async.fibers, async.wait, async.errors;
 
 type
-  TNoopThread = class(TThread)
+  TJoinProbeThread = class(TThread)
+  private
+    FExpectedBlockCount: Int64;
   protected
     procedure Execute; override;
+  public
+    constructor Create(AExpectedBlockCount: Int64);
   end;
 
   TSharedWorkerTests = class(TTestCase)
@@ -61,8 +65,22 @@ var
   GOwnMarked: Int32;
   GOwnUnmarked: Int32;
 
-procedure TNoopThread.Execute;
+constructor TJoinProbeThread.Create(AExpectedBlockCount: Int64);
 begin
+  inherited Create(False);
+  FExpectedBlockCount := AExpectedBlockCount;
+end;
+
+procedure TJoinProbeThread.Execute;
+var
+  I: Int;
+begin
+  for I := 1 to 5000 do
+  begin
+    if Terminated or (SharedWorkerBlockCount() >= FExpectedBlockCount) then
+      Exit;
+    Sleep(1);
+  end;
 end;
 
 { Records whether the thread running this fibre is marked. }
@@ -353,17 +371,17 @@ begin
 end;
 
 { TThread.WaitFor (the join) on a marked thread: raise in raise mode, count and
-  join in release mode.  The thread ends at once, so the join is short. }
+  join in release mode. The thread waits until the release-side wait counts. }
 procedure TSharedWorkerTests.TestThreadWaitOnMarkedThread;
 var
-  T: TNoopThread;
+  T: TJoinProbeThread;
   Saved, Raised: Boolean;
   Before, After: Int64;
 begin
   Saved := SharedWorkerRaises();
-  T := TNoopThread.Create(False);
+  Before := SharedWorkerBlockCount();
+  T := TJoinProbeThread.Create(Before + 1);
   Raised := False;
-  Before := 0;
   After := 0;
   SetSharedWorkerThread(True);
   try
@@ -375,7 +393,6 @@ begin
         Raised := True;
     end;
     SetSharedWorkerRaises(False);
-    Before := SharedWorkerBlockCount();
     T.WaitFor();
     After := SharedWorkerBlockCount();
   finally

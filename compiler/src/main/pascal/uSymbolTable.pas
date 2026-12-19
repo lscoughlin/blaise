@@ -70,6 +70,8 @@ type
     tyInt8       { Int8 — 8-bit signed (appended: existing ordinals stay put) }
   );
 
+  TSymbol = class;
+
   TTypeDesc = class
   public
     Kind: TTypeKind;
@@ -80,6 +82,19 @@ type
       vtable, _FieldCleanup, itab) with this owner so two used units exporting a
       same-named type emit distinct, non-colliding symbols. }
     OwningUnit: string;
+    { The program-wide name of a type declared inside a routine ('TRec$1'),
+      which TypeKeyName returns; empty for any other type.  Two routines may
+      declare different types of one name, so the bare name does not identify
+      a local type.  Set by TSymbolTable.KeyLocalType. }
+    LocalKey: string;
+    { A type that contains a static array indexed by an enumeration: the key it
+      is registered under, 'array[0..2:TEn] of T', which TypeKeyName returns,
+      and the same type without the enumeration, 'array[0..2] of T'.  Name is
+      the plain type's.  '' and nil for any other type.  The two, and two that
+      differ only in the enumeration, are one type everywhere but in an index
+      (PlainType, SameType; ADR-0152). }
+    IndexKey: string;
+    [Unretained] Plain: TTypeDesc;
     { True when this descriptor was created for a NAMED integer subrange
       (type TIdx = lo..hi;).  Layout/Kind/RawSize remain those of the narrowest
       fitting standard integer type — the value behaves as an ordinary unchecked
@@ -168,6 +183,8 @@ type
     [Unretained] ElementType: TTypeDesc;  { not owned }
     LowBound:    Int;
     HighBound:   Int;
+    [Unretained] IndexEnum: TTypeDesc;    { the enumeration that indexes it, or
+                                            nil; the host of a subrange }
   end;
 
   { Enum type descriptor.  Members are ordered; ordinal values are 0..N-1.
@@ -185,6 +202,8 @@ type
     { Owned — display names parallel to Members, '' where a member has none
       (ADR-0143). }
     DisplayNames: TStringList;
+    { The enumeration a subrange (eB..eC) is of; nil for an enumeration. }
+    [Unretained] HostEnum: TEnumTypeDesc;
     constructor Create(const AName: string);
     destructor  Destroy; override;
     { Append a member with its ordinal.  Use this in preference to
@@ -203,6 +222,10 @@ type
     { The name TEnum.NameOf gives the member at AIndex: its display name, or
       else its own name. }
     function    NameAt(AIndex: Int): string;
+    { The member of ordinal AOrdinal; '' where explicit ordinals leave a gap. }
+    function    MemberAtOrdinal(AOrdinal: Int): string;
+    { The enumeration whose values this type has: HostEnum or itself. }
+    function    Host: TEnumTypeDesc;
   end;
 
   { Set type descriptor.  BaseType is the element type (enum or ordinal such
@@ -306,6 +329,10 @@ type
     MethName:   string;   { unqualified method name }
     ImplName:   string;   { fully-qualified label, e.g. TDog_Speak }
     IsAbstract: Boolean;  { True = slot has no implementation; codegen emits abort stub }
+    { The result type of the slot's methods (nil for a procedure, or when not
+      recorded).  An itab thunk that dispatches through the slot needs it on a
+      target whose hidden result buffer moves Self to another register. }
+    [Unretained] RetType: TTypeDesc;
   end;
 
   { Property descriptor — one per declared property on a class. }
@@ -343,6 +370,9 @@ type
       value, else nil: a call that leaves the parameter out takes the
       default from it, as a direct call takes it from the declaration. }
     DefaultParam: TObject;
+    { The unit that declared the method, whose uses the default's names
+      resolve in; '' for the program. }
+    DeclUnit: string;
     function Clone: TIntfParamInfo;
   end;
 
@@ -414,6 +444,10 @@ type
                                        Carries the full mangled form (unit prefix,
                                        declaring-class casing, overload '$sig' suffix),
                                        so no call site has to reconstruct it. }
+    FMembers: TOrderedDictionary<string, TSymbol>; { static vars, member constants and
+                                       nested types this type declares, by
+                                       lower-case bare name }
+    FGenericMethods: TStringList; { name -> template; nil until one is recorded }
     FHasAbstractMethods:    Boolean; { True when any vtable slot is abstract (no impl) }
     FClassAttributes:       TStringList; { resolved attribute type names e.g. 'ThreadedAttribute' }
     FIsPacked:              Boolean; { True for `packed record` — skip per-field
@@ -438,9 +472,22 @@ type
     procedure AddMethodSym(const AName, AEmitName: string);
     function  FindMethodSym(const AName: string): string;
     function  InterfaceImpl(AIntf: TInterfaceTypeDesc; AIndex: Int): string;
+    { Record / find a static var, member constant or nested type this type
+      itself declares; nil when it declares none of the name. }
+    procedure AddMember(const AName: string; ASym: TSymbol);
+    function  FindMember(const AName: string): TSymbol;
+    property Members: TOrderedDictionary<string, TSymbol> read FMembers;
+    { Record / find the template (a TMethodDecl, not owned) of a generic
+      method this type itself declares, by its name without '<T>'.  The first
+      one recorded under a name stays. }
+    procedure AddGenericMethod(const AName: string; ATemplate: TObject);
+    function  FindGenericMethod(const AName: string): TObject;
     function  FindVTableSlot(const AMethodName: string): Int;
     function  AddVTableSlot(const AMethodName, AImplName: string): Int;
     procedure OverrideVTableSlot(ASlot: Int; const AImplName: string);
+    { Record the result type of the methods occupying ASlot (see
+      TVTableEntry.RetType); a no-op for an invalid slot. }
+    procedure SetVTableRetType(ASlot: Int; AType: TTypeDesc);
     { Place a method at an explicit slot index, growing the table with
       placeholder entries if necessary.  Used by the cached-unit importer,
       which knows each method's authoritative slot from the .bif rather than
@@ -543,6 +590,14 @@ type
                                 defines the variable.  OwningUnit stays empty so
                                 a backend uses the name verbatim, while this
                                 tells it the storage belongs to that unit. }
+    IsConstParam: Boolean;    { a 'const' parameter: its slot BORROWS the
+                                caller's value (no reference of its own), so
+                                nothing may replace or release what it holds
+                                (BUG-20261217-const-string-byte-addr) }
+    IsCapturedConstParam: Boolean; { an anonymous method's copy of an
+                                enclosing const parameter: it owns its value
+                                (not borrowed), but stays read-only
+                                (ADR-0150) }
     IsTypedConst: Boolean;    { a record constant: a read-only global variable
                                 with an initialiser.  The semantic pass rejects
                                 every write to its storage. }
@@ -779,6 +834,8 @@ type
       through ShadowedBuiltin.  FShadowedBuiltinsKeep owns the symbols. }
     FShadowedBuiltins: TStringList;
     FShadowedBuiltinsKeep: TObjectList;
+    { owns the members that gave up their flat slot (DefineMember) }
+    FDisplacedMembers: TObjectList;
     { the names of System's routines (RegisterBuiltins), which a unit's or
       program's own routine may shadow (ADR-0147) }
     FBuiltinRoutines: TStringList;
@@ -800,6 +857,7 @@ type
                                        garbage.  Set by the native
                                        backends around Generate/GenerateUnit. }
 
+    FLocalTypeCount: Int;            { numbers the keys of KeyLocalType }
     FDefineOwningUnit: string;       { auto-applied to Sym.OwningUnit on Define
                                        when the symbol has no explicit value;
                                        set by AnalyseUnit/AnalyseUnitForExport
@@ -840,6 +898,13 @@ type
 
     { Symbol management — owns ASymbol on success; caller must free on False }
     function Define(ASymbol: TSymbol): Boolean;
+    { Define static var, member constant or nested type ASym ('TFoo.Name') of
+      AOwner, whose member AName it becomes.  Another unit's symbol of that
+      qualified name -- its type shares AOwner's name -- gives up the flat
+      slot, and stays reachable through its own type.  False when AOwner's
+      unit defined the name already: the caller frees ASym. }
+    function DefineMember(AOwner: TRecordTypeDesc; const AName: string;
+      ASym: TSymbol): Boolean;
     { Define in global (outermost) scope regardless of current push depth. }
     function DefineGlobal(ASymbol: TSymbol): Boolean;
     { Detach a symbol from the current scope without freeing it (see
@@ -969,6 +1034,9 @@ type
     function NewPointerType(const AName: string; ABase: TTypeDesc): TPointerTypeDesc;
     function NewMetaClassType(const AName: string; ABase: TTypeDesc): TMetaClassTypeDesc;
     function NewEnumType(const AName: string): TEnumTypeDesc;
+    { The subrange of ABase's values with ordinals ALow..AHigh. }
+    function NewEnumSubrangeType(const AName: string; ABase: TEnumTypeDesc;
+      ALow, AHigh: Int64): TEnumTypeDesc;
     function NewSetType(const AName: string; ABase: TEnumTypeDesc): TSetTypeDesc;
     function NewOrdinalSetType(const AName: string; ABase: TTypeDesc;
       ABitCount: Int): TSetTypeDesc;
@@ -990,6 +1058,38 @@ type
     function NewStaticArrayType(AElementType: TTypeDesc;
       ALow, AHigh: Int): TStaticArrayTypeDesc;
 
+    procedure KeyByIndex(AType, APlain: TTypeDesc; const AKey: string);
+
+    { The one type 'array[ALow..AHigh] of AElementType': created on first use
+      and registered globally under its canonical spelling, so every mention
+      of the shape -- a variable, a type alias, a constant, an imported
+      unit's declaration -- is the same descriptor.  Types are compared by
+      identity: a site that made its own copy got "expected 'array[0..1] of
+      string' but got 'array[0..1] of string'" (GH #287). }
+    function StaticArrayTypeFor(AElementType: TTypeDesc;
+      ALow, AHigh: Int; AIndexEnum: TTypeDesc = nil): TStaticArrayTypeDesc;
+    { The one types 'array of AElementType', '^ABase' and 'set of ABase' (ABase
+      an enum, Byte or Boolean), found or created as for StaticArrayTypeFor.
+      The importer of a cached unit uses them too: a 'TPcm = array of Int16'
+      it built for itself was another type than the 'array of Int16' of a
+      TDictionary<string, TPcm> (GH #258). }
+    function DynArrayTypeFor(AElementType: TTypeDesc): TDynArrayTypeDesc;
+    function PointerTypeFor(ABase: TTypeDesc): TPointerTypeDesc;
+    function SetTypeFor(ABase: TTypeDesc): TSetTypeDesc;
+    { The types named in the scopes inside the global one, innermost first
+      and without the names an inner scope hides: names to ANames, their
+      descriptors to ATypes. }
+    procedure CollectLocalTypes(ANames: TStringList; ATypes: TObjectList);
+    { True when a scope inside the global one declares AType under its name. }
+    function IsLocalTypeInScope(AType: TTypeDesc): Boolean;
+    { ASymbol names a type declared inside a routine of unit AUnit: give its
+      descriptor a LocalKey, and register it globally under that key.  The
+      key makes the types built from it ('array of TRec$1', 'TList<TRec$1>')
+      distinct from those built from another routine's TRec, and lets code
+      analysed outside the routine -- a generic instance's body -- find the
+      type by name.  '$' keeps the key out of reach of source text. }
+    procedure KeyLocalType(ASymbol: TSymbol; const AUnit: string);
+
     { Creates a dynamic array type descriptor. Registered in FAllTypes. }
     function NewDynArrayType(AElementType: TTypeDesc): TDynArrayTypeDesc;
 
@@ -1009,6 +1109,9 @@ type
     function  GenericDeclUnit(const AName: string): string;
     function  RegisterGenericRoutine(const AName: string; ATempl: TObject;
                                      const ADeclUnit: string): string;
+    { ATempl, the body of a 'forward' generic routine, takes the place of the
+      declaration registered under AName. }
+    procedure ReplaceGenericRoutine(const AName: string; ATempl: TObject);
     function  FindGenericRoutine(const AName: string): TObject;
     { Declaring unit of generic routine AName as registered ('' if unknown). }
     function  GenericRoutineDeclUnit(const AName: string): string;
@@ -1044,11 +1147,31 @@ type
   (generic instances, dynamic and static arrays, pointers, sets).  A record,
   class, interface or enum declared in a unit is qualified with the unit
   (ua.TOutcome), so two units' same-named types make distinct instances and
-  every spelling and scope names the same one; any other type is its Name.
+  every spelling and scope names the same one; a type declared inside a
+  routine is its LocalKey, for the same reason; any other type is its Name.
   BUG-20261103-generic-arg-same-name-cross-unit. }
 function TypeKeyName(AType: TTypeDesc): string;
 function InterfaceParamKey(const AName: string; AType: TTypeDesc;
   AVar, AConst, AOpen: Boolean): string;
+
+{ AText, a diagnostic, with each local type's key written as its name:
+  'array of TRec$1' reads 'array of TRec'. }
+function WithoutLocalKeys(const AText: string): string;
+
+{ AType without the enumerations that index its arrays (TTypeDesc.Plain). }
+function PlainType(AType: TTypeDesc): TTypeDesc;
+{ A and B are one type, whatever enumerations index their arrays. }
+function SameType(A, B: TTypeDesc): Boolean;
+
+{ Do two procedural-signature params have the same type?  Identity, or one
+  of the STRUCTURAL equivalences that a fresh descriptor per declaration
+  site would otherwise defeat:
+    * pointers -- PSuite and ^TSuite share a BaseType;
+    * open arrays -- every 'array of T' param gets its own TOpenArrayTypeDesc,
+      so two are the same type when their element types are
+      (BUG-20260923-addr-of-openarray-proc; 'array of const' is an open
+      array of TVarRec and follows the same rule). }
+function ProcParamTypesMatch(A, B: TTypeDesc): Boolean;
 
 var
   { The program being compiled: its own types are not qualified by
@@ -1291,10 +1414,13 @@ begin
   FProperties := TObjectList.Create(True);   { owned TPropertyInfo }
   FClassAttributes := TStringList.Create();
   FMethodSyms := TDictionary<string, string>.Create();
+  FMembers := TOrderedDictionary<string, TSymbol>.Create();
 end;
 
 destructor TRecordTypeDesc.Destroy;
 begin
+  FMembers.Free();
+  FGenericMethods.Free();
   FMethodSyms.Free();
   FClassAttributes.Free();
   FProperties.Free();
@@ -1431,6 +1557,11 @@ begin
     Result := TVTableEntry(FVTable.Items[ASlot]);
 end;
 
+{ The NEWEST slot of that name: a method declared 'reintroduce; virtual;'
+  appends a slot that hides the ancestor's, and from this class down the name
+  means the new one (an override fills it, a call through this type reaches
+  it).  The ancestor's slot stays reachable through the ancestor's own
+  descriptor, which never sees the newer entry. }
 function TRecordTypeDesc.FindVTableSlot(const AMethodName: string): Int;
 var
   I: Int;
@@ -1438,7 +1569,7 @@ var
 begin
   Result := -1;
   if FVTable = nil then Exit;
-  for I := 0 to FVTable.Count - 1 do
+  for I := FVTable.Count - 1 downto 0 do
   begin
     E := TVTableEntry(FVTable.Items[I]);
     if SameText(E.MethName, AMethodName) then
@@ -1466,6 +1597,12 @@ procedure TRecordTypeDesc.OverrideVTableSlot(ASlot: Int; const AImplName: string
 begin
   if (FVTable <> nil) and (ASlot >= 0) and (ASlot < FVTable.Count) then
     TVTableEntry(FVTable.Items[ASlot]).ImplName := AImplName;
+end;
+
+procedure TRecordTypeDesc.SetVTableRetType(ASlot: Int; AType: TTypeDesc);
+begin
+  if (FVTable <> nil) and (ASlot >= 0) and (ASlot < FVTable.Count) then
+    TVTableEntry(FVTable.Items[ASlot]).RetType := AType;
 end;
 
 procedure TRecordTypeDesc.AddImplements(AIntf: TInterfaceTypeDesc);
@@ -1543,6 +1680,40 @@ begin
   Result := '';
 end;
 
+procedure TRecordTypeDesc.AddMember(const AName: string; ASym: TSymbol);
+begin
+  FMembers.SetItem(LowerCase(AName), ASym);
+end;
+
+procedure TRecordTypeDesc.AddGenericMethod(const AName: string;
+  ATemplate: TObject);
+begin
+  if FGenericMethods = nil then
+  begin
+    FGenericMethods := TStringList.Create();
+    FGenericMethods.CaseSensitive := False;
+  end;
+  if FGenericMethods.IndexOf(AName) < 0 then
+    FGenericMethods.AddObject(AName, ATemplate);
+end;
+
+function TRecordTypeDesc.FindGenericMethod(const AName: string): TObject;
+var
+  I: Int;
+begin
+  Result := nil;
+  if FGenericMethods = nil then Exit;
+  I := FGenericMethods.IndexOf(AName);
+  if I >= 0 then
+    Result := FGenericMethods.Objects[I];
+end;
+
+function TRecordTypeDesc.FindMember(const AName: string): TSymbol;
+begin
+  if not FMembers.TryGetValue(LowerCase(AName), Result) then
+    Result := nil;
+end;
+
 procedure TRecordTypeDesc.CopyVTableFrom(AParent: TRecordTypeDesc);
 var
   I: Int;
@@ -1559,6 +1730,7 @@ begin
     Dst.MethName   := Src.MethName;
     Dst.ImplName   := Src.ImplName;
     Dst.IsAbstract := Src.IsAbstract;
+    Dst.RetType    := Src.RetType;
     FVTable.Add(Dst);
   end;
 end;
@@ -1718,6 +1890,7 @@ begin
   Result.IsOpenArray := IsOpenArray;
   Result.TypeDesc := TypeDesc;
   Result.DefaultParam := DefaultParam;
+  Result.DeclUnit := DeclUnit;
 end;
 
 procedure TInterfaceTypeDesc.AddMethod(const AName: string;
@@ -2020,6 +2193,23 @@ begin
     Result := Members.Strings[AIndex];
 end;
 
+function TEnumTypeDesc.MemberAtOrdinal(AOrdinal: Int): string;
+var
+  I: Int;
+begin
+  Result := '';
+  for I := 0 to Members.Count - 1 do
+    if Self.OrdinalAt(I) = AOrdinal then
+      Exit(Members.Strings[I]);
+end;
+
+function TEnumTypeDesc.Host: TEnumTypeDesc;
+begin
+  Result := HostEnum;
+  if Result = nil then
+    Result := Self;
+end;
+
 function TEnumTypeDesc.OrdinalAt(AIndex: Int): Int;
 begin
   Result := Int(UInt(Pointer(Members.Objects[AIndex])));
@@ -2082,21 +2272,26 @@ begin
   inherited Destroy();
 end;
 
-{ Do two procedural-signature params have the same type?  Identity, or one
-  of the STRUCTURAL equivalences that a fresh descriptor per declaration
-  site would otherwise defeat:
-    * pointers -- PSuite and ^TSuite share a BaseType;
-    * open arrays -- every 'array of T' param gets its own TOpenArrayTypeDesc,
-      so two are the same type when their element types are
-      (BUG-20260923-addr-of-openarray-proc; 'array of const' is an open
-      array of TVarRec and follows the same rule). }
+function PlainType(AType: TTypeDesc): TTypeDesc;
+begin
+  Result := AType;
+  if (AType <> nil) and (AType.Plain <> nil) then
+    Result := AType.Plain;
+end;
+
+function SameType(A, B: TTypeDesc): Boolean;
+begin
+  Result := PlainType(A) = PlainType(B);
+end;
+
 function ProcParamTypesMatch(A, B: TTypeDesc): Boolean;
 begin
-  if A = B then Exit(True);
+  if SameType(A, B) then Exit(True);
   Result := False;
   if (A = nil) or (B = nil) then Exit;
   if (A.Kind = tyPointer) and (B.Kind = tyPointer) then
-    Result := TPointerTypeDesc(A).BaseType = TPointerTypeDesc(B).BaseType
+    Result := SameType(TPointerTypeDesc(A).BaseType,
+      TPointerTypeDesc(B).BaseType)
   else if (A.Kind = tyOpenArray) and (B.Kind = tyOpenArray) then
     Result := ProcParamTypesMatch(TOpenArrayTypeDesc(A).ElementType,
       TOpenArrayTypeDesc(B).ElementType);
@@ -2112,7 +2307,7 @@ begin
   if IsMethodPtr <> AOther.IsMethodPtr then Exit;
   if IsReference <> AOther.IsReference then Exit;
   if (ReturnType = nil) <> (AOther.ReturnType = nil) then Exit;
-  if (ReturnType <> nil) and (ReturnType <> AOther.ReturnType) then Exit;
+  if (ReturnType <> nil) and not SameType(ReturnType, AOther.ReturnType) then Exit;
   if Params.Count <> AOther.Params.Count then Exit;
   for I := 0 to Params.Count - 1 do
   begin
@@ -2138,7 +2333,7 @@ begin
   Result := False;
   if AOther = nil then Exit;
   if (ReturnType = nil) <> (AOther.ReturnType = nil) then Exit;
-  if (ReturnType <> nil) and (ReturnType <> AOther.ReturnType) then Exit;
+  if (ReturnType <> nil) and not SameType(ReturnType, AOther.ReturnType) then Exit;
   if Params.Count <> AOther.Params.Count then Exit;
   for I := 0 to Params.Count - 1 do
   begin
@@ -2199,6 +2394,7 @@ begin
   FShadowedBuiltins.Sorted := True;
   FShadowedBuiltins.CaseSensitive := False;
   FShadowedBuiltinsKeep := TObjectList.Create(True);
+  FDisplacedMembers := TObjectList.Create(True);
   FBuiltinRoutines := TStringList.Create();
   FBuiltinRoutines.Sorted := True;
   FBuiltinRoutines.CaseSensitive := False;
@@ -2219,6 +2415,7 @@ destructor TSymbolTable.Destroy;
 begin
   FShadowedBuiltins.Free();
   FShadowedBuiltinsKeep.Free();
+  FDisplacedMembers.Free();
   FBuiltinRoutines.Free();
   FLeakedDeps.Free();
   FImportedDecls.Free();
@@ -2281,6 +2478,22 @@ begin
   FAllTypes.Add(Result);
 end;
 
+function TSymbolTable.NewEnumSubrangeType(const AName: string;
+  ABase: TEnumTypeDesc; ALow, AHigh: Int64): TEnumTypeDesc;
+var
+  I: Int;
+begin
+  Result := Self.NewEnumType(AName);
+  Result.HostEnum := ABase.Host();
+  { the members are copied, so every reader of an enumeration's works }
+  for I := 0 to ABase.Members.Count - 1 do
+    Result.AddMember(ABase.Members.Strings[I], ABase.OrdinalAt(I));
+  Result.DisplayNames.AddStrings(ABase.DisplayNames);
+  Result.IsSubrange   := True;
+  Result.SubrangeLow  := ALow;
+  Result.SubrangeHigh := AHigh;
+end;
+
 function TSymbolTable.NewEnumType(const AName: string): TEnumTypeDesc;
 begin
   Result := TEnumTypeDesc.Create(AName);
@@ -2324,7 +2537,7 @@ function TSymbolTable.NewOpenArrayType(AElementType: TTypeDesc): TOpenArrayTypeD
 begin
   Result             := TOpenArrayTypeDesc.Create();
   Result.Kind        := tyOpenArray;
-  Result.Name        := 'array of ' + TypeKeyName(AElementType);
+  Result.Name        := 'array of ' + TypeKeyName(PlainType(AElementType));
   Result.ElementType := AElementType;
   FAllTypes.Add(Result);
 end;
@@ -2348,6 +2561,157 @@ begin
   Result.LowBound    := ALow;
   Result.HighBound   := AHigh;
   FAllTypes.Add(Result);
+end;
+
+{ AType, registered as AKey, is APlain with the enumerations of its arrays. }
+procedure TSymbolTable.KeyByIndex(AType, APlain: TTypeDesc; const AKey: string);
+begin
+  AType.IndexKey := AKey;
+  AType.Plain := APlain;
+  AType.Name := APlain.Name;
+  Self.DefineGlobal(TSymbol.Create(AType.IndexKey, skType, AType));
+end;
+
+function TSymbolTable.StaticArrayTypeFor(AElementType: TTypeDesc;
+  ALow, AHigh: Int; AIndexEnum: TTypeDesc): TStaticArrayTypeDesc;
+var
+  Found: TTypeDesc;
+  Key: string;
+begin
+  if (AIndexEnum <> nil) or (AElementType.IndexKey <> '') then
+  begin
+    Key := Format('array[%d..%d', [ALow, AHigh]);
+    if AIndexEnum <> nil then
+      Key := Key + ':' + TypeKeyName(AIndexEnum);
+    Key := Key + '] of ' + TypeKeyName(AElementType);
+    Result := TStaticArrayTypeDesc(Self.FindType(Key));
+    if Result = nil then
+    begin
+      Result := Self.NewStaticArrayType(AElementType, ALow, AHigh);
+      Result.IndexEnum := AIndexEnum;
+      Self.KeyByIndex(Result, Self.StaticArrayTypeFor(PlainType(AElementType),
+        ALow, AHigh), Key);
+    end;
+    Exit;
+  end;
+  Found := Self.FindType(Format('array[%d..%d] of %s',
+    [ALow, AHigh, TypeKeyName(AElementType)]));
+  if Found = nil then
+  begin
+    Result := Self.NewStaticArrayType(AElementType, ALow, AHigh);
+    Self.DefineGlobal(TSymbol.Create(Result.Name, skType, Result));
+    Exit;
+  end;
+  Result := TStaticArrayTypeDesc(Found);
+end;
+
+function TSymbolTable.DynArrayTypeFor(AElementType: TTypeDesc): TDynArrayTypeDesc;
+begin
+  Result := TDynArrayTypeDesc(Self.FindType(
+    'array of ' + TypeKeyName(AElementType)));
+  if Result = nil then
+  begin
+    Result := Self.NewDynArrayType(AElementType);
+    if AElementType.IndexKey <> '' then
+      Self.KeyByIndex(Result, Self.DynArrayTypeFor(PlainType(AElementType)),
+        Result.Name)
+    else
+      Self.DefineGlobal(TSymbol.Create(Result.Name, skType, Result));
+  end;
+end;
+
+function TSymbolTable.PointerTypeFor(ABase: TTypeDesc): TPointerTypeDesc;
+var
+  CanonName: string;
+begin
+  CanonName := '^' + TypeKeyName(ABase);
+  Result := TPointerTypeDesc(Self.FindType(CanonName));
+  if Result = nil then
+  begin
+    Result := Self.NewPointerType(CanonName, ABase);
+    if ABase.IndexKey <> '' then
+      Self.KeyByIndex(Result, Self.PointerTypeFor(PlainType(ABase)), CanonName)
+    else
+      Self.DefineGlobal(TSymbol.Create(CanonName, skType, Result));
+  end;
+end;
+
+function TSymbolTable.SetTypeFor(ABase: TTypeDesc): TSetTypeDesc;
+var
+  CanonName: string;
+begin
+  CanonName := 'set of ' + TypeKeyName(ABase);
+  Result := TSetTypeDesc(Self.FindType(CanonName));
+  if Result = nil then
+  begin
+    case ABase.Kind of
+      tyEnum:    Result := Self.NewSetType(CanonName, TEnumTypeDesc(ABase));
+      tyBoolean: Result := Self.NewOrdinalSetType(CanonName, ABase, 2);
+    else
+      Result := Self.NewOrdinalSetType(CanonName, ABase, 256);
+    end;
+    Self.DefineGlobal(TSymbol.Create(CanonName, skType, Result));
+  end;
+end;
+
+procedure TSymbolTable.CollectLocalTypes(ANames: TStringList;
+  ATypes: TObjectList);
+var
+  I, J: Int;
+  Scope: TScope;
+  Sym: TSymbol;
+begin
+  for I := FScopeStack.Count - 1 downto 1 do
+  begin
+    Scope := TScope(FScopeStack.Items[I]);
+    for J := 0 to Scope.SymbolCount() - 1 do
+    begin
+      Sym := Scope.SymbolAt(J);
+      if (Sym.Kind = skType) and (Sym.TypeDesc <> nil) and
+         (ANames.IndexOf(Sym.Name) < 0) then
+      begin
+        ANames.Add(Sym.Name);
+        ATypes.Add(Sym.TypeDesc);
+      end;
+    end;
+  end;
+end;
+
+function TSymbolTable.IsLocalTypeInScope(AType: TTypeDesc): Boolean;
+var
+  I: Int;
+  Sym: TSymbol;
+begin
+  for I := FScopeStack.Count - 1 downto 1 do
+  begin
+    Sym := TScope(FScopeStack.Items[I]).LookupLocal(AType.Name);
+    if (Sym <> nil) and (Sym.TypeDesc = AType) then
+      Exit(True);
+  end;
+  Result := False;
+end;
+
+procedure TSymbolTable.KeyLocalType(ASymbol: TSymbol; const AUnit: string);
+var
+  I: Int;
+  Key: string;
+begin
+  if ASymbol.TypeDesc.LocalKey <> '' then Exit;
+  { the unit is part of the key: a generic instance over the type is a weak
+    symbol, which another unit's must not match.  Its dots become '$', as a
+    dotted name reads as a qualified one. }
+  Key := ASymbol.Name + '$';
+  for I := 0 to Length(AUnit) - 1 do
+    if StrAt(AUnit, I) = Ord('.') then
+      Key := Key + '$'
+    else
+      Key := Key + Chr(StrAt(AUnit, I));
+  if AUnit <> '' then
+    Key := Key + '$';
+  Inc(FLocalTypeCount);
+  ASymbol.TypeDesc.LocalKey := Key + IntToStr(FLocalTypeCount);
+  Self.DefineGlobal(TSymbol.Create(ASymbol.TypeDesc.LocalKey, skType,
+    ASymbol.TypeDesc));
 end;
 
 function TSymbolTable.NewDynArrayType(AElementType: TTypeDesc): TDynArrayTypeDesc;
@@ -2413,6 +2777,12 @@ begin
   end;
   FGenericRoutines.AddObject(AName, ATempl);
   FGenericRoutineDeclUnits.Add(ADeclUnit);
+end;
+
+procedure TSymbolTable.ReplaceGenericRoutine(const AName: string;
+  ATempl: TObject);
+begin
+  FGenericRoutines.Objects[FGenericRoutines.IndexOf(AName)] := ATempl;
 end;
 
 function GenericCollisionMsg(const AKind, AName, APrevUnit, ANewUnit: string): string;
@@ -3003,6 +3373,25 @@ begin
   Result := CurrentScope.Define(ASymbol);
 end;
 
+function TSymbolTable.DefineMember(AOwner: TRecordTypeDesc;
+  const AName: string; ASym: TSymbol): Boolean;
+var
+  Prev: TSymbol;
+begin
+  if ASym.OwningUnit = '' then
+    ASym.OwningUnit := Self.GetDefineOwningUnit();
+  Prev := CurrentScope.LookupLocal(ASym.Name);
+  if (Prev <> nil) and (Prev.OwningUnit <> '') and
+     not SameText(Prev.OwningUnit, ASym.OwningUnit) then
+  begin
+    CurrentScope.ExtractLocal(ASym.Name);
+    FDisplacedMembers.Add(Prev);
+  end;
+  Result := Self.Define(ASym);
+  if Result then
+    AOwner.AddMember(AName, ASym);
+end;
+
 function ShadowsBuiltin(ASym: TSymbol): Boolean;
 begin
   Result := (ASym <> nil) and ASym.IsBuiltin and (ASym.Kind = skConstant)
@@ -3416,8 +3805,45 @@ begin
   end;
 end;
 
+function IsIdentByte(C: Int): Boolean;
+begin
+  Result := ((C >= Ord('A')) and (C <= Ord('Z'))) or
+    ((C >= Ord('a')) and (C <= Ord('z'))) or
+    ((C >= Ord('0')) and (C <= Ord('9'))) or (C = Ord('_'));
+end;
+
+function WithoutLocalKeys(const AText: string): string;
+var
+  I, Start: Int;
+begin
+  if StrPos('$', AText) < 0 then
+    Exit(AText);
+  Result := '';
+  Start := 0;
+  I := 1;
+  while I < Length(AText) do
+  begin
+    { a key's '$' follows the type's name; any other ('$FF') does not follow
+      an identifier }
+    if (StrAt(AText, I) = Ord('$')) and IsIdentByte(StrAt(AText, I - 1)) then
+    begin
+      Result := Result + Copy(AText, Start, I - Start);
+      while (I < Length(AText)) and
+            ((StrAt(AText, I) = Ord('$')) or IsIdentByte(StrAt(AText, I))) do
+        Inc(I);
+      Start := I;
+    end;
+    Inc(I);
+  end;
+  Result := Result + StrCopyTail(AText, Start);
+end;
+
 function TypeKeyName(AType: TTypeDesc): string;
 begin
+  if AType.LocalKey <> '' then
+    Exit(AType.LocalKey);
+  if AType.IndexKey <> '' then
+    Exit(AType.IndexKey);
   Result := AType.Name;
   if (AType.OwningUnit = '') or SameText(AType.OwningUnit, 'System') or (AType.OwningUnit = '<program>') or
     SameText(AType.OwningUnit, GProgramOwner) then

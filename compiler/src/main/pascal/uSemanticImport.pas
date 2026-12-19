@@ -111,46 +111,27 @@ begin
   Result := ATable.FindType(ATypeName);
 end;
 
-{ An anonymous array type is INTERNED under its canonical spelling
-  ('array of Int16', 'array[0..3] of Int16'), exactly as the source path's
-  TSemanticAnalyser.FindTypeOrInstantiate does: it looks the canonical name up
-  first and, on a miss, defines a global symbol for the descriptor it creates.
-  Array types are compared by descriptor identity (CheckTypesMatch), so every
-  later resolution of the same spelling -- a generic argument re-resolved by
-  name while an instance is built, a parameter, a variable -- must reach this
-  one descriptor.  The importer used to build a fresh, unregistered descriptor
-  instead, so on a warm --unit-cache build a named 'TPcm = array of Int16'
-  from a cached unit and the 'array of Int16' a TDictionary<string, TPcm>
-  instance resolved were two types, and Add rejected a TPcm argument with
-  "expected 'array of Int16' but got 'array of Int16'" (GH #258). }
-function InternArrayType(ATable: TSymbolTable; ADesc: TTypeDesc): TTypeDesc;
+{ The named type that TypeKeyName writes as AKey: 'TEn', or 'Unit.TEn', which
+  the table knows by its last part.  nil when that is another unit's type. }
+function FindKeyedType(const AKey: string; ATable: TSymbolTable): TTypeDesc;
+var
+  Dot: Int;
+  Sym: TSymbol;
 begin
-  ATable.DefineGlobal(TSymbol.Create(ADesc.Name, skType, ADesc));
-  Result := ADesc;
-end;
-
-function InternedDynArrayType(ATable: TSymbolTable;
-                              AElem: TTypeDesc): TTypeDesc;
-begin
-  Result := ATable.FindType('array of ' + AElem.Name);
-  if Result = nil then
-    Result := InternArrayType(ATable, ATable.NewDynArrayType(AElem));
-end;
-
-function InternedStaticArrayType(ATable: TSymbolTable; AElem: TTypeDesc;
-                                 ALo, AHi: Int): TTypeDesc;
-begin
-  Result := ATable.FindType(Format('array[%d..%d] of %s',
-                                   [ALo, AHi, AElem.Name]));
-  if Result = nil then
-    Result := InternArrayType(ATable,
-                              ATable.NewStaticArrayType(AElem, ALo, AHi));
+  Result := nil;
+  Dot := Length(AKey) - 1;
+  while (Dot >= 0) and (StrAt(AKey, Dot) <> Ord('.')) do
+    Dot := Dot - 1;
+  Sym := ATable.Lookup(StrCopyTail(AKey, Dot + 1));
+  if (Sym = nil) or (Sym.Kind <> skType) then Exit;
+  if SameText(TypeKeyName(Sym.TypeDesc), AKey) then
+    Result := Sym.TypeDesc;
 end;
 
 { Resolve an inline type name that is not a registered symbol.
   Handles:
     - '^BaseName'         → pointer to BaseName
-    - 'array[L..H] of E' → static array
+    - 'array[L..H] of E', 'array[L..H:TEnum] of E' → static array
     - 'array of E'        → dynamic array
     - 'class of X'        → metaclass
   Returns nil if the pattern is not recognised. }
@@ -163,6 +144,8 @@ var
   ElemSym: TSymbol;
   BaseSym: TSymbol;
   ElemType: TTypeDesc;
+  IndexEnum: TTypeDesc;
+  Colon: Int;
 begin
   Result := nil;
   if Length(ATypeName) < 2 then Exit;
@@ -185,18 +168,28 @@ begin
     LowStr   := StrCopyTail(StrHead(ATypeName, DotDot), 6);
     HighStr  := StrCopyTail(StrHead(ATypeName, OfPos), DotDot + 2);
     ElemName := StrCopyTail(ATypeName, OfPos + 5);
+    { 'array[0..2:TEn] of T': the enumeration that indexes it }
+    IndexEnum := nil;
+    Colon := StrPos(':', HighStr);
+    if Colon >= 0 then
+    begin
+      IndexEnum := FindKeyedType(StrCopyTail(HighStr, Colon + 1), ATable);
+      if IndexEnum = nil then
+        Exit;                                    { the analyser's to find }
+      HighStr := StrHead(HighStr, Colon);
+    end;
     Lo := StrToInt(LowStr);
     Hi := StrToInt(HighStr);
     ElemSym := ATable.Lookup(ElemName);
     if (ElemSym <> nil) and (ElemSym.Kind = skType) then
-      Result := InternedStaticArrayType(ATable, ElemSym.TypeDesc, Lo, Hi)
+      Result := ATable.StaticArrayTypeFor(ElemSym.TypeDesc, Lo, Hi, IndexEnum)
     else
     begin
       { an array of arrays (array[1..8] of array[0..2] of Integer): the
         element is itself an inline type with no symbol of its own }
       ElemType := ResolveInlineTypeName(ElemName, ATable);
       if ElemType <> nil then
-        Result := InternedStaticArrayType(ATable, ElemType, Lo, Hi);
+        Result := ATable.StaticArrayTypeFor(ElemType, Lo, Hi, IndexEnum);
     end;
     Exit;
   end;
@@ -206,7 +199,7 @@ begin
     ElemName := StrCopyTail(ATypeName, 9);
     ElemSym := ATable.Lookup(ElemName);
     if (ElemSym <> nil) and (ElemSym.Kind = skType) then
-      Result := InternedDynArrayType(ATable, ElemSym.TypeDesc);
+      Result := ATable.DynArrayTypeFor(ElemSym.TypeDesc);
     Exit;
   end;
 
@@ -381,10 +374,11 @@ begin
 end;
 
 procedure RegisterSet(AEntry: TTypeEntry; ATable: TSymbolTable;
-                      const AUnitName: string);
+                      const AUnitName: string;
+                      ASemantic: TSemanticAnalyser);
 var
   SetDef:   TSetTypeDef;
-  BaseSym:  TSymbol;
+  Base:     TTypeDesc;
   SetDesc:  TSetTypeDesc;
   Sym:      TSymbol;
   DDotPos:  Int;
@@ -410,19 +404,19 @@ begin
     DefineImportedType(Sym, ATable, AUnitName);
     Exit;
   end;
-  BaseSym := ATable.Lookup(SetDef.BaseTypeName);
-  if (BaseSym = nil) or (BaseSym.Kind <> skType) then
+  Base := ResolveImportTypeName(SetDef.BaseTypeName, ATable, ASemantic);
+  if Base = nil then
     raise EImportError.CreateFmt(
       'Set %s base ''%s'' is not a known type (import order?)',
       [AEntry.Name, SetDef.BaseTypeName]);
   { An enum base carries its own member count; Byte and Boolean are the
     ordinal bases the language allows (256 and 2 elements respectively). }
-  if BaseSym.TypeDesc is TEnumTypeDesc then
-    SetDesc := ATable.NewSetType(AEntry.Name, TEnumTypeDesc(BaseSym.TypeDesc))
-  else if BaseSym.TypeDesc.Kind = tyByte then
-    SetDesc := ATable.NewOrdinalSetType(AEntry.Name, BaseSym.TypeDesc, 256)
-  else if BaseSym.TypeDesc.Kind = tyBoolean then
-    SetDesc := ATable.NewOrdinalSetType(AEntry.Name, BaseSym.TypeDesc, 2)
+  if Base is TEnumTypeDesc then
+    SetDesc := ATable.NewSetType(AEntry.Name, TEnumTypeDesc(Base))
+  else if Base.Kind = tyByte then
+    SetDesc := ATable.NewOrdinalSetType(AEntry.Name, Base, 256)
+  else if Base.Kind = tyBoolean then
+    SetDesc := ATable.NewOrdinalSetType(AEntry.Name, Base, 2)
   else
     raise EImportError.CreateFmt(
       'Set %s base ''%s'' must be an enumeration, Byte, or Boolean',
@@ -494,26 +488,35 @@ end;
   DECODED value, never recompute it — the importing unit's own prefix
   differs, so re-deriving would produce a label that does not match the data
   slot the exporting unit emitted. }
-procedure RegisterImportedClassVar(const ATypeName, AFieldName,
-                                   AEmitName: string;
+procedure RegisterImportedClassVar(AOwner: TRecordTypeDesc;
+                                   AField: TFieldDecl;
                                    AFieldType: TTypeDesc;
-                                   ATable: TSymbolTable);
+                                   ATable: TSymbolTable;
+                                   const AUnitName: string);
 var
+  FldName: string;
   Sym: TSymbol;
 begin
-  ATable.NoteClassVarEmit(AEmitName);
+  FldName := AField.Names.Strings[0];
+  ATable.NoteClassVarEmit(AField.ClassVarEmitName);
   { Bare name — usable unqualified inside the type's own methods. }
-  Sym := TSymbol.Create(AFieldName, skVariable, AFieldType);
+  Sym := TSymbol.Create(FldName, skVariable, AFieldType);
   Sym.IsGlobal       := True;
   Sym.IsClassVar     := True;
-  Sym.GlobalEmitName := AEmitName;
+  Sym.GlobalEmitName := AField.ClassVarEmitName;
+  Sym.Visibility     := AField.Visibility;
+  Sym.OwnerTypeName  := AOwner.Name;
+  Sym.OwningUnit     := AUnitName;
   if not ATable.Define(Sym) then Sym.Free();
   { Qualified name — usable as TFoo.Name from anywhere. }
-  Sym := TSymbol.Create(ATypeName + '.' + AFieldName, skVariable, AFieldType);
+  Sym := TSymbol.Create(AOwner.Name + '.' + FldName, skVariable, AFieldType);
   Sym.IsGlobal       := True;
   Sym.IsClassVar     := True;
-  Sym.GlobalEmitName := AEmitName;
-  if not ATable.Define(Sym) then Sym.Free();
+  Sym.GlobalEmitName := AField.ClassVarEmitName;
+  Sym.Visibility     := AField.Visibility;
+  Sym.OwnerTypeName  := AOwner.Name;
+  Sym.OwningUnit     := AUnitName;
+  if not ATable.DefineMember(AOwner, FldName, Sym) then Sym.Free();
 end;
 
 { Register class/record-level `static const` declarations imported from a
@@ -521,15 +524,15 @@ end;
   each const is registered under its QUALIFIED name ('TFoo.Tag') carrying the
   member visibility and declaring unit, so private/strict-private are enforced
   identically whether the declaring unit was compiled from source or loaded
-  from a cached interface.  Array consts are out of scope here (the
-  within-unit path supports them, but no cached consumer needs them yet);
-  only scalar int/string consts are imported. }
-procedure RegisterImportedTypeConsts(const ATypeName: string;
+  from a cached interface.  An array const is rebuilt from its resolved type,
+  data label and elements, as RegisterConsts does for a unit-level one. }
+procedure RegisterImportedTypeConsts(AOwner: TRecordTypeDesc;
                                      AConstDecls: TObjectList;
                                      ATable: TSymbolTable;
-                                     const AUnitName: string);
+                                     const AUnitName: string;
+                                     ASemantic: TSemanticAnalyser);
 var
-  J:   Int;
+  J, K: Int;
   CD:  TConstDecl;
   Par: TTypeDesc;
   Sym: TSymbol;
@@ -538,7 +541,24 @@ begin
   for J := 0 to AConstDecls.Count - 1 do
   begin
     CD := TConstDecl(AConstDecls.Items[J]);
-    if CD.IsArrayConst then Continue;  { array static consts not yet imported }
+    if CD.IsArrayConst then
+    begin
+      Par := nil;
+      if CD.ResolvedArrayType <> '' then
+        Par := ResolveImportTypeName(CD.ResolvedArrayType, ATable, ASemantic);
+      if Par = nil then Continue;
+      Sym := TSymbol.Create(AOwner.Name + '.' + CD.Name, skConstant, Par);
+      Sym.IsGlobal := True;
+      Sym.Visibility := CD.Visibility;
+      Sym.OwnerTypeName := AOwner.Name;
+      Sym.OwningUnit := AUnitName;
+      Sym.ConstArrayLabel := CD.ResolvedEmitName;
+      Sym.ConstArray := TStringList.Create();
+      for K := 0 to CD.ArrayElements.Count - 1 do
+        Sym.ConstArray.Add(CD.ArrayElements.Strings[K]);
+      if not ATable.DefineMember(AOwner, CD.Name, Sym) then Sym.Free();
+      Continue;
+    end;
     { The type the cold path folded (recorded in TypeName), else the
       literal kind -- mirroring RegisterConsts for a unit-level const.
       Typing every member const Int32 lost a Float64 one's value (0). }
@@ -564,13 +584,13 @@ begin
       Before GH #175 Stage 0 this path defined both names with no visibility,
       so a warm-cache rebuild silently accepted an access that a cold build
       correctly rejected. }
-    Sym := TSymbol.Create(ATypeName + '.' + CD.Name, skConstant, Par);
+    Sym := TSymbol.Create(AOwner.Name + '.' + CD.Name, skConstant, Par);
     Sym.ConstValue  := CD.IntVal;
     Sym.ConstString := CD.StrVal;
     Sym.Visibility := CD.Visibility;
-    Sym.OwnerTypeName := ATypeName;
+    Sym.OwnerTypeName := AOwner.Name;
     Sym.OwningUnit := AUnitName;
-    if not ATable.Define(Sym) then Sym.Free();
+    if not ATable.DefineMember(AOwner, CD.Name, Sym) then Sym.Free();
   end;
 end;
 
@@ -603,14 +623,7 @@ begin
       FindTypeOrInstantiate does: an anonymous pointer named a generic
       instance over it 'TList<>' (TList<TBox.PNode>). }
     if Base <> nil then
-    begin
-      Result := ATable.FindType('^' + Base.Name);
-      if Result = nil then
-      begin
-        Result := ATable.NewPointerType('^' + Base.Name, Base);
-        ATable.DefineGlobal(TSymbol.Create(Result.Name, skType, Result));
-      end;
-    end;
+      Result := ATable.PointerTypeFor(Base);
     Exit;
   end;
   { Bare first, then the owner's sibling: the cold path's order, so a cold
@@ -622,7 +635,7 @@ begin
     Result := Sym.TypeDesc;
 end;
 
-procedure RegisterImportedNestedTypes(const ATypeName: string;
+procedure RegisterImportedNestedTypes(AOwner: TRecordTypeDesc;
                                       ANested: TObjectList;
                                       ATable: TSymbolTable;
                                       const AUnitName: string);
@@ -646,7 +659,7 @@ begin
   for J := 0 to ANested.Count - 1 do
   begin
     ND    := TTypeDecl(ANested.Items[J]);
-    QName := ATypeName + '.' + ND.Name;
+    QName := AOwner.Name + '.' + ND.Name;
     Desc  := nil;
     if ND.Def is TRecordTypeDef then
       Desc := ATable.NewRecordType(QName)
@@ -664,9 +677,9 @@ begin
     if Desc = nil then Continue;
     Sym := TSymbol.Create(QName, skType, Desc);
     Sym.Visibility := ND.Visibility;
-    Sym.OwnerTypeName := ATypeName;
+    Sym.OwnerTypeName := AOwner.Name;
     Sym.OwningUnit := AUnitName;
-    if not ATable.Define(Sym) then Sym.Free();
+    if not ATable.DefineMember(AOwner, ND.Name, Sym) then Sym.Free();
     ND.ResolvedDesc := Desc;
   end;
   { Phase A2 — plain aliases, mirroring uSemantic.RegisterNestedTypes: the
@@ -681,13 +694,13 @@ begin
         Continue;
       AD := TTypeAliasDef(ND.Def);
       if AD.IsSubrange then Continue;
-      Desc := ResolveNestedAliasTarget(AD.TypeName, ATypeName, ATable);
+      Desc := ResolveNestedAliasTarget(AD.TypeName, AOwner.Name, ATable);
       if Desc = nil then Continue;
-      Sym := TSymbol.Create(ATypeName + '.' + ND.Name, skType, Desc);
+      Sym := TSymbol.Create(AOwner.Name + '.' + ND.Name, skType, Desc);
       Sym.Visibility := ND.Visibility;
-      Sym.OwnerTypeName := ATypeName;
+      Sym.OwnerTypeName := AOwner.Name;
       Sym.OwningUnit := AUnitName;
-      if not ATable.Define(Sym) then Sym.Free();
+      if not ATable.DefineMember(AOwner, ND.Name, Sym) then Sym.Free();
       ND.ResolvedDesc := Desc;
       Progress := True;
     end;
@@ -710,7 +723,7 @@ begin
       else
       begin
         { A sibling nested type is registered qualified only. }
-        FldSym := ATable.Lookup(ATypeName + '.' + FDecl.TypeName);
+        FldSym := ATable.Lookup(AOwner.Name + '.' + FDecl.TypeName);
         if (FldSym <> nil) and (FldSym.Kind = skType) then
           FldType := FldSym.TypeDesc;
       end;
@@ -761,7 +774,7 @@ end;
   TIntfParamInfo): a plain type name resolves against the importing table
   now; an open-array or generic one waits for the first call site. }
 function ImportIntfParamInfos(AMethod: TMethodDecl;
-  ATable: TSymbolTable): TObjectList;
+  ATable: TSymbolTable; const AUnitName: string): TObjectList;
 var
   K: Int;
   P: TMethodParam;
@@ -778,6 +791,7 @@ begin
     Info.IsOpenArray := P.IsOpenArray;
     if (P.DefaultValue <> nil) or P.HasDefault then
       Info.DefaultParam := P;
+    Info.DeclUnit := AUnitName;
     if (not Info.IsOpenArray) and (StrPos('<', Info.TypeName) < 0) then
       Info.TypeDesc := ResolveTypeName(Info.TypeName, ATable);
     Result.Add(Info);
@@ -849,7 +863,8 @@ begin
   begin
     M := TMethodDecl(IntfDef.Methods.Items[I]);
     IntfDesc.AddMethod(M.Name, M.ReturnTypeName, ParamVarFlags(M),
-      ImportIntfParamInfos(M, ATable), ResolveTypeName(M.ReturnTypeName, ATable));
+      ImportIntfParamInfos(M, ATable, AUnitName),
+      ResolveTypeName(M.ReturnTypeName, ATable));
   end;
 
   { Register interface properties.  Accessors are always interface methods
@@ -1060,7 +1075,7 @@ begin
   { Nested `type` section, BEFORE own fields — a field may be declared with
     a nested type, and until GH #175 Stage 3 that raised "field type X
     unresolved" on the warm path for source a cold build accepted. }
-  RegisterImportedNestedTypes(AEntry.Name, ClassDef.NestedTypeDecls,
+  RegisterImportedNestedTypes(RT, ClassDef.NestedTypeDecls,
     ATable, AUnitName);
 
   { Own fields. }
@@ -1083,8 +1098,7 @@ begin
         DECODED emit label.  Multi-name static-var decls are not produced by
         the parser (ClassVarEmitName is only set for single-name decls), so
         the single decoded label applies to FldDecl.Names[0]. }
-      RegisterImportedClassVar(AEntry.Name, FldDecl.Names.Strings[0],
-        FldDecl.ClassVarEmitName, FldType, ATable)
+      RegisterImportedClassVar(RT, FldDecl, FldType, ATable, AUnitName)
     else
       for J := 0 to FldDecl.Names.Count - 1 do
       begin
@@ -1123,6 +1137,9 @@ begin
       MDecl.OwnerTypeName := AEntry.Name;
       if not MDecl.IsStatic then
         RT.AddMethodSym(InterfaceImplSignature(MDecl), MDecl.ResolvedEmitName);
+      { an itab thunk dispatching through the slot needs the result type }
+      if (MDecl.VTableSlot >= 0) and not MDecl.IsConstructor then
+        RT.SetVTableRetType(MDecl.VTableSlot, MDecl.ResolvedReturnType);
       ATable.OwnImportedDecl(MDecl);
       ASemantic.RegisterImportedMethod(AEntry.Name, MDecl);
     end;
@@ -1149,7 +1166,8 @@ begin
     AUnitName, AEntry.Name);
 
   { Class-level `static const` declarations — reachable bare and qualified. }
-  RegisterImportedTypeConsts(AEntry.Name, ClassDef.ConstDecls, ATable, AUnitName);
+  RegisterImportedTypeConsts(RT, ClassDef.ConstDecls, ATable, AUnitName,
+    ASemantic);
 
   { Class attributes.  uSemanticExport currently copies the raw
     attribute names ('Threaded', not 'ThreadedAttribute') — but
@@ -1211,7 +1229,7 @@ begin
   RecDesc.IsPacked := RecDef.IsPacked;
 
   { Nested `type` section, BEFORE own fields — see the class path. }
-  RegisterImportedNestedTypes(AEntry.Name, RecDef.NestedTypeDecls,
+  RegisterImportedNestedTypes(RecDesc, RecDef.NestedTypeDecls,
     ATable, AUnitName);
 
   for I := 0 to RecDef.Fields.Count - 1 do
@@ -1228,8 +1246,7 @@ begin
         [AEntry.Name, FldDecl.TypeName]);
     if FldDecl.IsClassVar then
       { record-level `static var`: shared global, not an instance field. }
-      RegisterImportedClassVar(AEntry.Name, FldDecl.Names.Strings[0],
-        FldDecl.ClassVarEmitName, FldType, ATable)
+      RegisterImportedClassVar(RecDesc, FldDecl, FldType, ATable, AUnitName)
     else
       for J := 0 to FldDecl.Names.Count - 1 do
       begin
@@ -1266,7 +1283,8 @@ begin
     end;
 
   { record-level `static const` declarations — reachable bare and qualified. }
-  RegisterImportedTypeConsts(AEntry.Name, RecDef.ConstDecls, ATable, AUnitName);
+  RegisterImportedTypeConsts(RecDesc, RecDef.ConstDecls, ATable, AUnitName,
+    ASemantic);
 
   finally
     GNestedTypeOwner := SavedOwner;
@@ -1329,7 +1347,6 @@ var
   BaseSym:    TSymbol;
   AliasDesc:  TTypeDesc;
   Sym:        TSymbol;
-  SubEnum:    TEnumTypeDesc;
   K:          Int;
 begin
   AliasDef  := TTypeAliasDef(AEntry.Def);
@@ -1365,16 +1382,8 @@ begin
       case) would then read an empty enum
       (BUG-20260922-enum-subrange-bif-import-fails). }
     if AliasDesc is TEnumTypeDesc then
-    begin
-      SubEnum := ATable.NewEnumType(AEntry.Name);
-      for K := 0 to TEnumTypeDesc(AliasDesc).Members.Count - 1 do
-        SubEnum.AddMember(TEnumTypeDesc(AliasDesc).Members.Strings[K],
-                          TEnumTypeDesc(AliasDesc).OrdinalAt(K));
-      SubEnum.IsSubrange   := True;
-      SubEnum.SubrangeLow  := AliasDef.SubrangeLow;
-      SubEnum.SubrangeHigh := AliasDef.SubrangeHigh;
-      AliasDesc := SubEnum;
-    end
+      AliasDesc := ATable.NewEnumSubrangeType(AEntry.Name,
+        TEnumTypeDesc(AliasDesc), AliasDef.SubrangeLow, AliasDef.SubrangeHigh)
     else
       AliasDesc := ATable.NewSubrangeType(AEntry.Name, AliasDesc,
                                           AliasDef.SubrangeLow,
@@ -1456,7 +1465,7 @@ begin
     if Entry.Def is TEnumTypeDef then
       RegisterEnum(Entry, ATable, AIface.Name, ASemantic)
     else if Entry.Def is TSetTypeDef then
-      RegisterSet(Entry, ATable, AIface.Name)
+      RegisterSet(Entry, ATable, AIface.Name, ASemantic)
     else if Entry.Def is TTypeAliasDef then
       RegisterAlias(Entry, ATable, AIface.Name, ASemantic)
     else if Entry.Def is TInterfaceTypeDef then
@@ -1512,6 +1521,10 @@ begin
       end;
     end;
     TypeDesc := ResolveTypeName(Entry.TypeRef.TypeName, ATable);
+    { 'set of TEnum', the type of an untyped set constant }
+    if (TypeDesc = nil) and (Entry.TypeRef.TypeName <> '') then
+      TypeDesc := ResolveImportTypeName(Entry.TypeRef.TypeName, ATable,
+        ASemantic);
 
     { Untyped const: derive a builtin TTypeDesc from the literal kind.
       Matches the shape AnalyseConstDecls registers — see uSemantic. }
@@ -1529,6 +1542,15 @@ begin
     Sym.ConstValue  := Entry.Decl.IntVal;
     Sym.ConstString := Entry.Decl.StrVal;
     Sym.OwningUnit  := AIface.Name;
+    if Entry.Decl.ConstSetBytes <> nil then
+    begin
+      { a set too large for ConstValue is read from its data }
+      Sym.IsGlobal := True;
+      Sym.ConstSetLabel := Entry.Decl.ResolvedSetEmitName;
+      Sym.ConstSetBytes := TStringList.Create();
+      for J := 0 to Entry.Decl.ConstSetBytes.Count - 1 do
+        Sym.ConstSetBytes.Add(Entry.Decl.ConstSetBytes.Strings[J]);
+    end;
     if not ATable.Define(Sym) then
     begin
       { EXPERIMENT (last-wins): on a duplicate name, detach the slot the

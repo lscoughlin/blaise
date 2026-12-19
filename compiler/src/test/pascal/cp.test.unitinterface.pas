@@ -125,6 +125,10 @@ type
     { Generic free routine → GenericBodies entry with RoutineSig +
       Body, IsType=False. }
     procedure TestGenericRoutine_BodyExported;
+    { the body exported for a generic routine is its own, not that of an
+      ordinary routine or a method of the same name, nor the missing one of
+      its 'forward' declaration }
+    procedure TestGenericRoutine_OwnBodyExported;
 
     { Constraints (e.g. <T: TFoo>) propagate to TGenericBody.Constraints
       parallel-array. }
@@ -1379,6 +1383,53 @@ begin
     AssertTrue('Body present',       G.Body <> nil);
     AssertEquals('type-param count', 1, G.TypeParams.Count);
     AssertEquals('type-param[0]', 'T', G.TypeParams.Strings[0]);
+  finally
+    Iface.Free();
+  end;
+end;
+
+procedure TInlineGenericBodyTests.TestGenericRoutine_OwnBodyExported;
+const
+  Names: array[0..2] of string = ('Pick', 'Pip', 'Pap');
+var
+  Iface: TUnitInterface;
+  G: TGenericBody;
+  I: Int;
+begin
+  Iface := ParseAndExport('''
+    unit TestU;
+    interface
+    type
+      TA = class
+        function Pip<T>(const V: T): T;
+      end;
+    function Pick(V: Int): Int; overload;
+    function Pick<T>(const V: T): T; overload;
+    function Pip<T>(const V: T): T;
+    function Pap<T>(const V: T): T;
+    implementation
+    function Pap<T>(const V: T): T; forward;
+    function TA.Pip<T>(const V: T): T;
+    begin Result := V end;
+    function Pick(V: Int): Int;
+    begin Result := 100 end;
+    function Pick<T>(const V: T): T;
+    begin Result := V end;
+    function Pip<T>(const V: T): T;
+    begin Result := V end;
+    function Pap<T>(const V: T): T;
+    begin Result := V end;
+    end.
+    ''');
+  try
+    for I := 0 to High(Names) do
+    begin
+      G := Iface.FindGeneric(Names[I]);
+      AssertTrue(Names[I] + ' exported', G <> nil);
+      AssertTrue(Names[I] + ' is generic', G.MethodDecl.TypeParams <> nil);
+      AssertEquals(Names[I] + ' owner', '', G.MethodDecl.OwnerTypeName);
+      AssertTrue(Names[I] + ' body', G.Body <> nil);
+    end;
   finally
     Iface.Free();
   end;
@@ -3015,7 +3066,9 @@ begin
   Iface := TUnitInterface.Create('U');
   try
     Buf := WriteUnitInterface(Iface);
-    { Blaise Pos is 0-based; match-at-start returns 0.  Version is 43 since
+    { Blaise Pos is 0-based; match-at-start returns 0.  Version 44 joins
+      the member array constants, large set constants, and enum-indexed
+      arrays with the fork's interface format.  Version 43 added
       an enum entry carries its members' display names (ADR-0143).  It was 42
       since the cached interface carries IMPLROUT/IMPLVAR/IMPLCONST sections,
       so a generic instantiated while the defining unit loads from cache
@@ -3056,7 +3109,7 @@ begin
       integer subranges, v7's LinkLibs, v6's `overload` directive, v5's member
       Visibility, v4's TRoutineSig.IsStatic, and v3's static-member facts). }
     AssertTrue('starts with magic',
-      Pos('BLAISE-IFACE 43', Buf) = 0);
+      Pos('BLAISE-IFACE 44' + #10, Buf) = 0);
   finally
     Iface.Free();
   end;

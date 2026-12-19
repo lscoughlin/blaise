@@ -617,6 +617,8 @@ begin
   Producers.Shutdown();
   AssertTrue('producers drained', Producers.AwaitTermination(GET_MS));
   Producers.Free();
+  GPool := nil;
+  GWork := nil;
   Pool.Free();
 end;
 
@@ -660,6 +662,8 @@ begin
   Producers.Shutdown();
   AssertTrue('producers drained', Producers.AwaitTermination(GET_MS));
   Producers.Free();
+  GPool := nil;
+  GWork := nil;
   Pool.Free();
 end;
 
@@ -937,6 +941,8 @@ begin
   Pool.Shutdown();
   AssertTrue('drained', Pool.AwaitTermination(GET_MS));
   AssertEquals('the cancelled child never ran', 0, Load(GSum));
+  GPool := nil;
+  GChild := nil;
   Pool.Free();
 end;
 
@@ -1165,6 +1171,8 @@ begin
   Producers.Shutdown();
   AssertTrue('producers drained', Producers.AwaitTermination(GET_MS));
   Producers.Free();
+  GFPool := nil;
+  GWork := nil;
   Pool.Free();
 end;
 
@@ -1209,6 +1217,8 @@ begin
   Producers.Shutdown();
   AssertTrue('producers drained', Producers.AwaitTermination(GET_MS));
   Producers.Free();
+  GFPool := nil;
+  GWork := nil;
   Pool.Free();
 end;
 
@@ -1658,6 +1668,8 @@ begin
     Load(GFlag));
   Pool.Shutdown();
   AssertTrue('drained', Pool.AwaitTermination(GET_MS));
+  GFPool := nil;
+  GChild := nil;
   Pool.Free();
 end;
 

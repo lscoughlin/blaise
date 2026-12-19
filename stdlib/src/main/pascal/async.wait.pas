@@ -166,6 +166,7 @@ type
     FNext: TWaiter;           { queue links; owned by the queue, under its lock }
     [Unretained] FPrev: TWaiter;
     FLinked: Boolean;
+    FGrantWins: Boolean;      { a committed transfer completes before cancellation }
     constructor Create(AQueue: TWaitQueue; ATask: TFiberTask;
       AToken: Pointer);
     { Block until woken, timed out (AMs >= 0) or cancelled. }
@@ -193,7 +194,11 @@ type
     constructor Create;
     destructor Destroy; override;
     { Register the caller as the last waiter without waiting yet. }
-    function Enqueue: TWaiter;
+    function Enqueue(AWaiter: TWaiter = nil): TWaiter;
+    { Claim the next live waiter, holding the queue lock on success.
+      FinishWake publishes the transfer and unlocks before signalling. }
+    function ClaimWake: TWaiter;
+    procedure FinishWake(AWaiter: TWaiter);
     { Enqueue, then wait.  AMs < 0: no deadline. }
     function Wait(AMs: Int64): TWaitResult;
     { Wake the first waiter that is not cancelled.  False when none. }
@@ -517,6 +522,8 @@ begin
       try
         if AMs > 0 then
           FiberParkCurrentTimed((Rem + Int64(999999)) div Int64(1000000))
+        else if Self.FGrantWins then
+          FiberParkShielded()
         else
           FiberParkCurrent();
       except
@@ -533,7 +540,7 @@ begin
     S := Self.FState;
     if S = WS_CANCELLED then
       Self.DeliverCancel();
-    if FibreCancelPending(T) then
+    if FibreCancelPending(T) and not (Self.FGrantWins and (S = WS_WOKEN)) then
     begin
       if S = WS_WOKEN then
         Self.FQueue.WakeOne();
@@ -623,7 +630,8 @@ begin
   S := Self.FState;
   if S = WS_CANCELLED then
     Self.DeliverCancel();
-  if (Tok <> nil) and Tok.Pending() then
+  if (Tok <> nil) and Tok.Pending() and
+     not (Self.FGrantWins and (S = WS_WOKEN)) then
   begin
     if S = WS_WOKEN then
       Self.FQueue.WakeOne();
@@ -703,12 +711,14 @@ begin
   Self.FCount := Self.FCount - 1;
 end;
 
-function TWaitQueue.Enqueue: TWaiter;
+function TWaitQueue.Enqueue(AWaiter: TWaiter): TWaiter;
 var
   W: TWaiter;
   Tok: TOsCancelToken;
 begin
-  W := TWaiter.Create(Self, CurrentFiberTask(), nil);
+  W := AWaiter;
+  if W = nil then
+    W := TWaiter.Create(Self, CurrentFiberTask(), nil);
   if W.FTask = nil then
   begin
     { through a local: a call result cast straight to Pointer is never
@@ -737,36 +747,43 @@ begin
   Result := W.Wait(AMs);
 end;
 
-function TWaitQueue.WakeOne: Boolean;
-var
-  W: TWaiter;
-  Skip: Boolean;
+function TWaitQueue.ClaimWake: TWaiter;
 begin
-  Result := False;
   while True do
   begin
     Self.Lock();
-    if Self.FHead = nil then
+    Result := Self.FHead;
+    if Result = nil then
     begin
       Self.Unlock();
       Exit;
     end;
-    W := Self.FHead;
-    Self.RemoveLocked(W);
-    Skip := W.CancelPending();
-    if Skip then
-      W.FState := WS_CANCELLED
-    else
-      W.FState := WS_WOKEN;
-    W.FSignalled := True;
-    Self.Unlock();
-    W.Signal();
-    if not Skip then
-    begin
-      Result := True;
+    Self.RemoveLocked(Result);
+    if not Result.CancelPending() then
       Exit;
-    end;
+    Result.FState := WS_CANCELLED;
+    Result.FSignalled := True;
+    Self.Unlock();
+    Result.Signal();
   end;
+end;
+
+procedure TWaitQueue.FinishWake(AWaiter: TWaiter);
+begin
+  AWaiter.FState := WS_WOKEN;
+  AWaiter.FSignalled := True;
+  Self.Unlock();
+  AWaiter.Signal();
+end;
+
+function TWaitQueue.WakeOne: Boolean;
+var
+  W: TWaiter;
+begin
+  W := Self.ClaimWake();
+  Result := W <> nil;
+  if Result then
+    Self.FinishWake(W);
 end;
 
 function TWaitQueue.WakeAll: Int;

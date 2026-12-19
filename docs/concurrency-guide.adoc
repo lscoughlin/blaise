@@ -172,8 +172,8 @@ Send blocking foreign calls to a `TThreadPool`, not to a fibre pool.
 `TFiberMutex`:: a mutex over `TMutex`, with `Lock` and `Unlock`.
 `TFiberEvent`:: `Create(AAutoReset)`.  `Wait` waits for `Signal`.  With auto-reset, one waiter is released and the event resets; otherwise `Signal` releases all waiters and stays set until `Reset`.
 `TFiberWaitGroup`:: `Add`, `Done` and `Wait`, which returns when the count reaches zero.
-`TChannel<T>`:: `Create(ACapacity)`.  `Send` parks while the buffer is full; `Recv` parks while it is empty; a capacity of `-1` is unbounded.  `Close` wakes every waiter, and `Recv` then drains what is left.
-`TTaskGroup`:: a nursery.  `Spawn` takes a plain procedure with an argument, or a closure.  `Wait` returns `True` when every child finished normally.  The first child failure cancels the others and sets `Failed` and `FailMessage`.  A deadline (constructor argument) cancels the children when it elapses and makes `Wait` return `False`.  `Wait(Ms)` with no deadline cancels the children again at each expiry and keeps waiting.  `Free` joins the children and cancels any that remain.
+`TChannel<T>`:: `Create(ACapacity)`.  `Send` parks while the buffer is full; `Recv` parks while it is empty; a capacity of `-1` is unbounded.  Waiting senders and receivers receive values in queue order.  A transfer goes directly to a waiting receiver, including when the channel has zero capacity.  `Close` wakes every waiter, and `Recv` then drains what is left.
+`TTaskGroup`:: a nursery.  `Spawn` takes a plain procedure with an argument, or a closure.  `Wait` returns `True` when every child finished normally.  The first child failure cancels the others and sets `Failed` and `FailMessage`.  A deadline (constructor argument) starts when the caller waits, cancels the children when it elapses, and makes `Wait` return `False` after the children exit.  `Wait(Ms)` with no deadline cancels the children again at each expiry and keeps waiting.  `Free` joins the children and cancels any that remain.
 
 == Promises [[promises]]
 

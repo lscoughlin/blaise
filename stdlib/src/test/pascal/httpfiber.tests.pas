@@ -42,6 +42,25 @@ type
       non-blocking by design, so every partial write and EAGAIN must be
       carried through to the last byte. }
     procedure TestFiberHttpLargeBody;
+    { GH #280: head and body went out in two writes, and the second waited
+      for the peer's delayed acknowledgement of the first, about 40 ms }
+    procedure TestFiberHttpSequentialRequestsAreFast;
+    { an HTTP/1.0 client reads until the server closes: it was kept waiting
+      on a connection it had not asked to keep }
+    procedure TestFiberHttp10_ClosesUnlessAsked;
+    { the body was not read: it was lost, or taken for the next request }
+    procedure TestFiberHttpBody_ContentLength;
+    procedure TestFiberHttpBody_Chunked;
+    procedure TestFiberHttpBody_LargeArrivesWhole;
+    procedure TestFiberHttpBody_ExpectContinue;
+    procedure TestFiberHttpBody_Refused;
+    { requests sent together, without waiting for the answers }
+    procedure TestFiberHttpPipelined;
+  end;
+
+  { Answers with the method, path, body length and body it was given. }
+  TEchoBodyHandler = class(IRequestHandler)
+    procedure Handle(ARequest: THttpRequest; AResponse: THttpResponse);
   end;
 
   { Serves a fixed body, whatever the request. }
@@ -550,6 +569,214 @@ begin
   ResetScheduler();
   GHttpServer.Free();
   GHandler := nil;
+end;
+
+{ --- one connection, raw requests ------------------------------------------- }
+
+var
+  GRawRequest: string;
+  GRawRounds: Int;
+  GRawElapsedNs: Int64;
+
+{ Sends GRawRequest GRawRounds times on one connection, reading one response
+  after each; then collects whatever is left until the server closes. }
+procedure SequentialClientFiber(AArg: Pointer);
+var
+  Cli: TTcpClient;
+  Conn: TTcpConn;
+  I: Int;
+  Started: Int64;
+begin
+  FiberSleep(2);
+  Cli := TTcpClient.Create();
+  Conn := Cli.Connect('127.0.0.1', GPort);
+  if Conn <> nil then
+  begin
+    Started := MonotonicNowNs();
+    for I := 1 to GRawRounds do
+      GResult := HttpGetOnConn(Conn, '/r' + IntToStr(I), I < GRawRounds);
+    GRawElapsedNs := MonotonicNowNs() - Started;
+    Conn.Free();
+  end;
+  GHttpServer.Stop();
+end;
+
+procedure THttpFiberTests.TestFiberHttpSequentialRequestsAreFast;
+const
+  PORT = 29417;
+begin
+  GHttpServer := THttpFiberServer.Create(PORT);
+  AssertTrue('http server start', GHttpServer.Start());
+  GHandler := TPathHandler.Create();
+  GPort := PORT;
+  GResult := '';
+  GRawRounds := 50;
+  SpawnFiber(@HttpServerFiber, nil);
+  SpawnFiber(@SequentialClientFiber, nil);
+  RunScheduler();
+  ResetScheduler();
+  GHttpServer.Free();
+  GHandler := nil;
+  AssertEquals('the last body', 'path=/r50', GResult);
+  { 50 delayed acknowledgements take 2 s }
+  AssertTrue('50 requests took ' + IntToStr(GRawElapsedNs div 1000000) + ' ms',
+    GRawElapsedNs < Int64(1000000000));
+end;
+
+{ Sends GRawRequest as it stands, then collects what the server sends until
+  it closes, or stays silent for half a second. }
+procedure RawClientFiber(AArg: Pointer);
+var
+  Cli: TTcpClient;
+  Conn: TTcpConn;
+  Chunk: string;
+  Started: Int64;
+begin
+  FiberSleep(2);
+  Cli := TTcpClient.Create();
+  Conn := Cli.Connect('127.0.0.1', GPort);
+  if Conn <> nil then
+  begin
+    Conn.ReadTimeoutMs := 500;
+    Started := MonotonicNowNs();
+    Conn.Write(GRawRequest);
+    repeat
+      Chunk := Conn.Read(65536);
+      GResult := GResult + Chunk;
+    until Chunk = '';
+    GRawElapsedNs := MonotonicNowNs() - Started;
+    Conn.Free();
+  end;
+  GHttpServer.Stop();
+end;
+
+{ Serve AHandler on APort to one RawClientFiber; returns what it received. }
+function RawExchange(APort: UInt16; AHandler: IRequestHandler;
+  const ARequest: string): string;
+begin
+  GHttpServer := THttpFiberServer.Create(APort);
+  if not GHttpServer.Start() then
+    Exit('cannot listen');
+  GHandler := AHandler;
+  GPort := APort;
+  GResult := '';
+  GRawRequest := ARequest;
+  SpawnFiber(@HttpServerFiber, nil);
+  SpawnFiber(@RawClientFiber, nil);
+  RunScheduler();
+  ResetScheduler();
+  GHttpServer.Free();
+  GHandler := nil;
+  Result := GResult;
+end;
+
+procedure THttpFiberTests.TestFiberHttp10_ClosesUnlessAsked;
+var
+  Resp: string;
+begin
+  Resp := RawExchange(29418, TPathHandler.Create(), 'GET /old HTTP/1.0'#13#10#13#10);
+  AssertTrue('served: ' + Resp, ContainsStr(Resp, 'path=/old'));
+  AssertTrue('told of the close: ' + Resp, ContainsStr(Resp, 'Connection: close'));
+  AssertTrue('closed at once', GRawElapsedNs < Int64(400000000));
+  Resp := RawExchange(29419, TPathHandler.Create(),
+    'GET /old HTTP/1.0'#13#10'connection: Keep-Alive'#13#10#13#10);
+  AssertTrue('kept when asked: ' + Resp,
+    ContainsStr(Resp, 'Connection: keep-alive'));
+end;
+
+{ --- request bodies --------------------------------------------------------- }
+
+procedure TEchoBodyHandler.Handle(ARequest: THttpRequest; AResponse: THttpResponse);
+var
+  Shown: string;
+begin
+  Shown := ARequest.Body;
+  if Length(Shown) > 100 then
+    Shown := Copy(Shown, Length(Shown) - 4, 4);
+  AResponse.SetText(200, 'text/plain', '<' + ARequest.Method + ' ' +
+    ARequest.Path + ' ' + IntToStr(Length(ARequest.Body)) + ' ' + Shown + '>');
+end;
+
+procedure THttpFiberTests.TestFiberHttpBody_ContentLength;
+var
+  Resp: string;
+begin
+  Resp := RawExchange(29420, TEchoBodyHandler.Create(),
+    'POST /a HTTP/1.1'#13#10'Content-Length: 11'#13#10#13#10'hello world' +
+    'GET /b HTTP/1.1'#13#10'Connection: close'#13#10#13#10);
+  AssertTrue('the body: ' + Resp, ContainsStr(Resp, '<POST /a 11 hello world>'));
+  AssertTrue('the request after it: ' + Resp, ContainsStr(Resp, '<GET /b 0 >'));
+end;
+
+procedure THttpFiberTests.TestFiberHttpBody_Chunked;
+var
+  Resp: string;
+begin
+  Resp := RawExchange(29421, TEchoBodyHandler.Create(),
+    'POST /c HTTP/1.1'#13#10'Transfer-Encoding: chunked'#13#10#13#10 +
+    '5'#13#10'hello'#13#10'C;x=1'#13#10' wide, world'#13#10 +
+    '0'#13#10'X-Trailer: t'#13#10#13#10 +
+    'GET /b HTTP/1.1'#13#10'Connection: close'#13#10#13#10);
+  AssertTrue('the body: ' + Resp,
+    ContainsStr(Resp, '<POST /c 17 hello wide, world>'));
+  AssertTrue('the request after it: ' + Resp, ContainsStr(Resp, '<GET /b 0 >'));
+end;
+
+procedure THttpFiberTests.TestFiberHttpBody_LargeArrivesWhole;
+const
+  SIZE = 3000000;
+var
+  Resp, Data: string;
+begin
+  Data := 'x';
+  while Length(Data) < SIZE do
+    Data := Data + Data;
+  Resp := RawExchange(29422, TEchoBodyHandler.Create(),
+    'PUT /big HTTP/1.1'#13#10'Connection: close'#13#10 +
+    'Content-Length: ' + IntToStr(SIZE) + #13#10#13#10 +
+    Copy(Data, 0, SIZE - 4) + 'tail');
+  AssertTrue('every byte: ' + Resp,
+    ContainsStr(Resp, '<PUT /big ' + IntToStr(SIZE) + ' tail>'));
+end;
+
+procedure THttpFiberTests.TestFiberHttpBody_ExpectContinue;
+var
+  Resp: string;
+begin
+  { The client waits for the go-ahead; this one never sends the body. }
+  Resp := RawExchange(29423, TEchoBodyHandler.Create(),
+    'POST /e HTTP/1.1'#13#10'Expect: 100-continue'#13#10 +
+    'Content-Length: 5'#13#10#13#10);
+  AssertEquals('told to go on', 'HTTP/1.1 100 Continue'#13#10#13#10, Resp);
+end;
+
+procedure THttpFiberTests.TestFiberHttpBody_Refused;
+var
+  Resp: string;
+begin
+  Resp := RawExchange(29424, TEchoBodyHandler.Create(),
+    'POST /h HTTP/1.1'#13#10'Content-Length: 99999999999999999999'#13#10#13#10);
+  AssertTrue('too large: ' + Resp, StartsStr('HTTP/1.1 413 ', Resp));
+  AssertTrue('closed: ' + Resp, ContainsStr(Resp, 'Connection: close'));
+  Resp := RawExchange(29425, TEchoBodyHandler.Create(),
+    'POST /h HTTP/1.1'#13#10'Content-Length: -5'#13#10#13#10);
+  AssertTrue('not a number: ' + Resp, StartsStr('HTTP/1.1 400 ', Resp));
+  Resp := RawExchange(29426, TEchoBodyHandler.Create(),
+    'POST /h HTTP/1.1'#13#10'Content-Length: 3'#13#10 +
+    'Transfer-Encoding: chunked'#13#10#13#10);
+  AssertTrue('ambiguous: ' + Resp, StartsStr('HTTP/1.1 400 ', Resp));
+end;
+
+procedure THttpFiberTests.TestFiberHttpPipelined;
+var
+  Resp: string;
+begin
+  Resp := RawExchange(29427, TPathHandler.Create(),
+    'GET /one HTTP/1.1'#13#10#13#10'GET /two HTTP/1.1'#13#10#13#10 +
+    'GET /three HTTP/1.1'#13#10'Connection: close'#13#10#13#10);
+  AssertTrue('first: ' + Resp, ContainsStr(Resp, 'path=/one'));
+  AssertTrue('second: ' + Resp, ContainsStr(Resp, 'path=/two'));
+  AssertTrue('third: ' + Resp, ContainsStr(Resp, 'path=/three'));
 end;
 
 initialization

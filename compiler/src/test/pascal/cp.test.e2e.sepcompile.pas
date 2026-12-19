@@ -349,6 +349,9 @@ type
     procedure TestUnitCache_MissingDirectory_IsCreated;
     procedure TestCachedObject_FromAnotherTarget_IsRebuilt;
     procedure TestCachedObject_SameContainerOtherOS_IsRebuilt;
+    { BUG-20261216-unit-cache-defines: a unit cached without a --define was
+      reused after rebuilding with it, so its IFDEF branch never compiled }
+    procedure TestCachedObject_OtherDefines_IsRebuilt;
     { a program named after a unit in the build -- here one it reaches only
       through another unit -- is rejected: the x86-64 link left every
       program global unresolved }
@@ -1255,10 +1258,23 @@ const
       TLib = class
       strict private
         const Hidden = 99;
+        static var Slot: Int;
+      private
+        static var Count: Int;
       public
         const Shown = 1;
       end;
+      TRec = record
+        X: Int;
+      private
+        const Hidden: array[0..1] of Int = (7, 8);
+      end;
+    function Lib(): TLib;
     implementation
+    function Lib(): TLib;
+    begin
+      Result := TLib.Create()
+    end;
     end.
     ''';
   OkSrc =
@@ -1273,14 +1289,25 @@ const
     '''
     program UseHidden;
     uses VisDep;
+    type
+      TSub = class(TLib) end;
+    var
+      O: TLib;
+      S: TSub;
+      R: TRec;
     begin
-      WriteLn(TLib.Hidden)
-    end.
+      O := Lib();
     ''';
+  { by the type's name, through an instance, through an expression }
+  Bad: array[0..10] of string = ('WriteLn(TLib.Hidden)', 'WriteLn(O.Hidden)',
+    'WriteLn(Lib().Hidden)', 'WriteLn(TRec.Hidden[0])',
+    'WriteLn(R.Hidden[1])', 'TLib.Slot := 1', 'TLib.Count := 1',
+    'WriteLn(TLib.Count)', 'WriteLn(TSub.Hidden)', 'WriteLn(S.Hidden)',
+    'TSub.Count := 1');
 var
   DepPas, DepObj, OkPas, OkBin, BadPas, BadBin: string;
   Captured: string;
-  Rc: Int;
+  Rc, I: Int;
 begin
   if not ToolchainAvailable() then
   begin
@@ -1321,13 +1348,16 @@ begin
 
   { Step 4: the strict-private const must STILL be rejected.  Before the fix
     this compiled cleanly and printed 99. }
-  WriteFile(BadPas, BadSrc);
-  Rc := RunBlaise(['--source', BadPas, '--output', BadBin,
-                   '--unit-path', FScratch], Captured);
-  AssertTrue('blaise(use_hidden) must fail (got rc=' + IntToStr(Rc) +
-             ', output: ' + Captured + ')', Rc <> 0);
-  AssertTrue('error names the inaccessible member (got: ' + Captured + ')',
-             Pos('not accessible', Captured) >= 0)
+  for I := 0 to 10 do
+  begin
+    WriteFile(BadPas, BadSrc + Bad[I] + #10 + 'end.' + #10);
+    Rc := RunBlaise(['--source', BadPas, '--output', BadBin,
+                     '--unit-path', FScratch], Captured);
+    AssertTrue(Bad[I] + ' must fail (got rc=' + IntToStr(Rc) +
+               ', output: ' + Captured + ')', Rc <> 0);
+    AssertTrue(Bad[I] + ': error names the inaccessible member (got: ' +
+               Captured + ')', Pos('not accessible', Captured) >= 0)
+  end
 end;
 
 procedure TSepCompileTests.TestGenericClass_RoundTrip_WithoutSource;
@@ -4934,6 +4964,76 @@ begin
   AssertEquals('freebsd rebuild exit code (out: ' + Captured + ')', 0, Rc);
   AssertTrue('the Linux object was reported, not linked',
     Pos('built for another target', Captured) >= 0);
+end;
+
+procedure TSepCompileTests.TestCachedObject_OtherDefines_IsRebuilt;
+const
+  UnitSrc =
+    '''
+    unit dflag.u;
+    interface
+    function Mode(): string;
+    implementation
+    function Mode(): string;
+    begin
+    {$IFDEF RELEASE}
+      Result := 'release'
+    {$ELSE}
+      Result := 'default'
+    {$ENDIF}
+    end;
+    end.
+    ''';
+  ProgSrc =
+    '''
+    program UseDflag;
+    uses dflag.u;
+    begin
+      WriteLn(Mode())
+    end.
+    ''';
+var
+  Dir, ProgPas, CacheDir, Captured: string;
+  Rc: Int;
+begin
+  if not FileExists(BlaisePath()) then
+  begin
+    Fail('blaise binary missing at ' + BlaisePath());
+    Exit
+  end;
+  Dir := FScratch + '/dflag';
+  CacheDir := Dir + '/units';
+  ForceDirectories(CacheDir);
+  WriteFile(Dir + '/dflag.u.pas', UnitSrc);
+  ProgPas := Dir + '/use_dflag.pas';
+  WriteFile(ProgPas, ProgSrc);
+
+  Rc := RunBlaise(['--source', ProgPas, '--output', Dir + '/p1',
+                   '--unit-cache', CacheDir, '--unit-path', Dir], Captured);
+  AssertEquals('build without the define (out: ' + Captured + ')', 0, Rc);
+  Rc := RunBinary(Dir + '/p1', Captured);
+  AssertEquals('build 1 run', 0, Rc);
+  AssertEquals('build 1 takes the ELSE branch', 'default' + #10, Captured);
+
+  { Same cache, now with the define: the cached unit was compiled with the
+    other branch and must not be reused. }
+  Rc := RunBlaise(['--source', ProgPas, '--output', Dir + '/p2',
+                   '--unit-cache', CacheDir, '--unit-path', Dir,
+                   '--define', 'RELEASE'], Captured);
+  AssertEquals('build with the define (out: ' + Captured + ')', 0, Rc);
+  Rc := RunBinary(Dir + '/p2', Captured);
+  AssertEquals('build 2 run', 0, Rc);
+  AssertEquals('build 2 takes the IFDEF branch', 'release' + #10, Captured);
+
+  { And dropping the define again goes back to the ELSE branch. }
+  Rc := RunBlaise(['--source', ProgPas, '--output', Dir + '/p3',
+                   '--unit-cache', CacheDir, '--unit-path', Dir], Captured);
+  AssertEquals('build without the define again (out: ' + Captured + ')',
+    0, Rc);
+  Rc := RunBinary(Dir + '/p3', Captured);
+  AssertEquals('build 3 run', 0, Rc);
+  AssertEquals('build 3 takes the ELSE branch again', 'default' + #10,
+    Captured);
 end;
 
 procedure TSepCompileTests.TestProgramNamedAfterUnitInBuild_IsRejected;

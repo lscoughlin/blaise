@@ -26,15 +26,21 @@
   with a bind retry); it is never printed, so the transcript does not depend on it.
 
   MUST be built with `--backend native --linker external` (Net.Tls.Provider
-  binds libssl/libcrypto).  Cert/key paths are the two command-line arguments. }
+  binds libssl/libcrypto).  Cert/key paths are the two command-line arguments;
+  a third chooses the pure-Blaise TLS provider (Net.Tls.Blaise) for one side
+  or both: 'blaise' for the client (against the OpenSSL server),
+  'blaise-server' for the server (against the OpenSSL client), 'blaise-both'
+  for both. }
 
 program TlsLoopback;
 
 uses
-  SysUtils, async.fibers, Net.Tcp, Net.Tls.Provider, Net.Sockets;
+  SysUtils, async.fibers, Net.Tcp, Net.Tls.Provider, Net.Tls.Blaise, Net.Sockets;
 
 var
-  GProvider: TOpenSSLProvider;
+  GServerProvider: TTlsProvider;  { OpenSSL, or Net.Tls.Blaise }
+  GClientProvider: TTlsProvider;  { OpenSSL, or Net.Tls.Blaise }
+  GMode: string;
   GServer: TTcpServer;
   GPort: UInt16;
   Tries: Int;
@@ -57,7 +63,7 @@ var
   Tls: TTlsConn;
   Msg: string;
 begin
-  Ctx := GProvider.CreateServerContext(GCertPath, GKeyPath);
+  Ctx := GServerProvider.CreateServerContext(GCertPath, GKeyPath);
   if Ctx = nil then
     Exit;
   try
@@ -116,7 +122,7 @@ begin
     GServer.Stop();
     Exit;
   end;
-  Ctx := GProvider.CreateClientContext(False);    { self-signed: verify off }
+  Ctx := GClientProvider.CreateClientContext(False);    { self-signed: verify off }
   try
     Tls := Ctx.NewConn(Conn.Fd, 'localhost');
     try
@@ -151,7 +157,17 @@ begin
   GServerHsOk := False;
   GClientHsOk := False;
 
-  GProvider := TOpenSSLProvider.Create();
+  GMode := '';
+  if ParamCount() >= 3 then
+    GMode := ParamStr(3);
+  if (GMode = 'blaise-server') or (GMode = 'blaise-both') then
+    GServerProvider := TBlaiseTlsProvider.Create()
+  else
+    GServerProvider := TOpenSSLProvider.Create();
+  if (GMode = 'blaise') or (GMode = 'blaise-both') then
+    GClientProvider := TBlaiseTlsProvider.Create()
+  else
+    GClientProvider := TOpenSSLProvider.Create();
   Tries := 0;
   repeat
     GPort := PickPort();

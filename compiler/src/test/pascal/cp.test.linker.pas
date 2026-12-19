@@ -108,6 +108,7 @@ type
       numbers), so this asserts the emitted header shape only — the structural
       check the cross-compile lane relies on. }
     procedure TestLink_FreeBSDTarget_StampsOSABI;
+    procedure TestLink_NoWritableSections_NoEmptyLoadSegment;
     { Step 3: linking the freestanding FreeBSD _start with the FreeBSD target
       yields a static ET_EXEC whose entry point is _start and which has no
       PT_INTERP — the Strategy-B shape a cross-compiled FreeBSD binary needs.
@@ -142,6 +143,7 @@ type
       offset. }
     function FindDynSym(const ABytes, AName: string;
       out AShndx: Int; out AValue: Int64): Boolean;
+    procedure CheckRelroOverPltGotBindsNow(ATarget: TLinkTarget);
   published
     procedure TestDyn_CollectsExternals;
     procedure TestDyn_PieHeaderEmitted;
@@ -175,6 +177,21 @@ type
       no core.  Linux's elf_map uses MAP_FIXED and quietly tolerates the
       overlap, which is why the RELRO/data page sharing went unnoticed. }
     procedure TestDyn_LoadSegments_DoNotSharePages;
+    { BUG-20261214-freebsd15-relro-lazy-pltgot.
+      PT_GNU_RELRO covers .dynamic and .got, and .got is also DT_PLTGOT, the
+      table the lazy binder writes resolved addresses into.  The loader makes
+      the RELRO range read-only once relocation is done, so the image must ask
+      for every PLT slot to be bound first (DT_FLAGS DF_BIND_NOW and
+      DT_FLAGS_1 DF_1_NOW, full RELRO), or the first PLT call faults in
+      reloc_jmpslot.  glibc and FreeBSD 14's rtld round the sub-page RELRO
+      end down and protected nothing; FreeBSD 15's rtld protects the page,
+      and every dynamically linked program died with SIGBUS before main. }
+    procedure TestDyn_RelroOverPltGot_BindsNow_Linux;
+    procedure TestDyn_RelroOverPltGot_BindsNow_FreeBSD;
+    { On FreeBSD dlopen and friends live in libc, so the driver asks for
+      libc.so.7 as an extra library; the linker always names the target's libc
+      first, and must not record it a second time. }
+    procedure TestDyn_FreeBSDTarget_LibcNeededOnce;
     { LkElfHash must be the gABI hash, carry for carry.  The published
       algorithm folds the top nibble back in (h ^= g shr 24; h := h and not g)
       rather than simply discarding it, and the two agree for every name short
@@ -1659,6 +1676,59 @@ begin
   AssertEquals('EI_OSABI = ELFOSABI_FREEBSD (9)', 9, OrdAt(Bytes, 7));
 end;
 
+procedure TLinkerE2ETests.TestLink_NoWritableSections_NoEmptyLoadSegment;
+const
+  { Code and read-only data only: nothing for a writable segment to hold. }
+  FixtureAsm =
+    '.text' + LineEnding +
+    '.globl _start' + LineEnding +
+    '_start:' + LineEnding +
+    '  leaq msg(%rip), %rsi' + LineEnding +
+    '  movq $60, %rax' + LineEnding +
+    '  movq $0, %rdi' + LineEnding +
+    '  .byte 15' + LineEnding + '  .byte 5' + LineEnding +
+    '.section .rodata' + LineEnding +
+    'msg:' + LineEnding +
+    '  .ascii "x"' + LineEnding;
+var
+  Lk: TLinker;
+  Obj: TElfObjectFile;
+  BinPath, Bytes: string;
+  PhOff, PhEntSz, PhCount, J, E, Loads: Int;
+begin
+  BinPath := FScratch + '/no_writable';
+  Lk := TLinker.Create();
+  try
+    Obj := ParseElfObject(AssembleToBytes(FixtureAsm), 'nw.o');
+    Lk.AddOwnedObject(Obj);
+    Lk.Link('_start', BinPath);
+  finally
+    Lk.Free();
+  end;
+
+  AssertTrue('linked binary missing', FileExists(BinPath));
+  Bytes := ReadFile(BinPath);
+  PhOff := Int32(LeAt(Bytes, 32, 8));
+  PhEntSz := Int32(LeAt(Bytes, 54, 2));
+  PhCount := Int32(LeAt(Bytes, 56, 2));
+  Loads := 0;
+  for J := 0 to PhCount - 1 do
+  begin
+    E := PhOff + J * PhEntSz;
+    if LeAt(Bytes, E, 4) = 1 then
+    begin
+      Inc(Loads);
+      { A PT_LOAD of zero size sharing the code page is mapped writable and
+        not executable by some loaders (Rosetta), killing the program. }
+      AssertTrue('PT_LOAD #' + IntToStr(J) + ' has zero memory size',
+        LeAt(Bytes, E + 40, 8) > 0);
+      AssertEquals('PT_LOAD #' + IntToStr(J) + ' is writable', 0,
+        LeAt(Bytes, E + 4, 4) and 2);
+    end;
+  end;
+  AssertEquals('PT_LOAD count', 1, Loads);
+end;
+
 procedure TLinkerE2ETests.TestLink_FreeBSDStart_StaticExecShape;
 const
   { A self-contained FreeBSD _start: capture the stack, then exit(0) via
@@ -2221,6 +2291,134 @@ begin
   finally
     Lk.Free();
   end;
+end;
+
+procedure TDynLinkerTests.CheckRelroOverPltGotBindsNow(ATarget: TLinkTarget);
+const
+  MainAsm =
+    '.text' + LineEnding +
+    '.globl main' + LineEnding +
+    'main:' + LineEnding +
+    '  callq write' + LineEnding +
+    '  xorl %eax, %eax' + LineEnding +
+    '  ret' + LineEnding;
+var
+  Lk: TLinker;
+  Obj: TElfObjectFile;
+  Bytes: string;
+  PhOff, PhEntSz, PhCount, J, Base: Int;
+  DynOff, RelroStart, RelroEnd, Tag, Val, PltGot, Flags, Flags1: Int64;
+begin
+  Lk := TLinker.Create(ATarget);
+  try
+    Lk.SetDynamic(True);
+    Obj := ParseElfObject(AssembleToBytes(MainAsm), 'main.o');
+    Lk.AddOwnedObject(Obj);
+    Bytes := Lk.LinkToBytes('main');
+  finally
+    Lk.Free();
+  end;
+
+  PhOff := Int32(LeAt(Bytes, 32, 8));
+  PhEntSz := Int32(LeAt(Bytes, 54, 2));
+  PhCount := Int32(LeAt(Bytes, 56, 2));
+  DynOff := -1;
+  RelroStart := -1;
+  RelroEnd := -1;
+  for J := 0 to PhCount - 1 do
+  begin
+    Base := PhOff + J * PhEntSz;
+    if LeAt(Bytes, Base, 4) = 2 then                  { PT_DYNAMIC }
+      DynOff := LeAt(Bytes, Base + 8, 8);
+    if LeAt(Bytes, Base, 4) = $6474E552 then          { PT_GNU_RELRO }
+    begin
+      RelroStart := LeAt(Bytes, Base + 16, 8);        { p_vaddr }
+      RelroEnd := RelroStart + LeAt(Bytes, Base + 40, 8);  { + p_memsz }
+    end;
+  end;
+  AssertTrue('PT_DYNAMIC present', DynOff >= 0);
+
+  PltGot := -1;
+  Flags := 0;
+  Flags1 := 0;
+  J := 0;
+  while J < 256 do
+  begin
+    Tag := LeAt(Bytes, Int32(DynOff) + J * 16, 8);
+    Val := LeAt(Bytes, Int32(DynOff) + J * 16 + 8, 8);
+    if Tag = 0 then Break;                            { DT_NULL }
+    if Tag = 3 then PltGot := Val;                    { DT_PLTGOT }
+    if Tag = 30 then Flags := Val;                    { DT_FLAGS }
+    if Tag = $6FFFFFFB then Flags1 := Val;            { DT_FLAGS_1 }
+    J := J + 1;
+  end;
+  AssertTrue('DT_PLTGOT present', PltGot >= 0);
+  AssertTrue('PT_GNU_RELRO covers DT_PLTGOT',
+    (RelroStart >= 0) and (PltGot >= RelroStart) and (PltGot < RelroEnd));
+  AssertTrue('DT_FLAGS carries DF_BIND_NOW', (Flags and 8) <> 0);
+  AssertTrue('DT_FLAGS_1 carries DF_1_NOW', (Flags1 and 1) <> 0);
+  AssertTrue('DT_FLAGS_1 still carries DF_1_PIE', (Flags1 and $08000000) <> 0);
+end;
+
+procedure TDynLinkerTests.TestDyn_RelroOverPltGot_BindsNow_Linux;
+begin
+  CheckRelroOverPltGotBindsNow(LinuxX86_64Target());
+end;
+
+procedure TDynLinkerTests.TestDyn_RelroOverPltGot_BindsNow_FreeBSD;
+begin
+  CheckRelroOverPltGotBindsNow(FreeBSDX86_64Target());
+end;
+
+procedure TDynLinkerTests.TestDyn_FreeBSDTarget_LibcNeededOnce;
+const
+  MainAsm =
+    '.text' + LineEnding +
+    '.globl main' + LineEnding +
+    'main:' + LineEnding +
+    '  callq dlopen' + LineEnding +
+    '  xorl %eax, %eax' + LineEnding +
+    '  ret' + LineEnding;
+var
+  Lk: TLinker;
+  Obj: TElfObjectFile;
+  Bytes: string;
+  PhOff, PhEntSz, PhCount, J, Base, Needed: Int;
+  DynOff, Tag: Int64;
+begin
+  Lk := TLinker.Create(FreeBSDX86_64Target());
+  try
+    Lk.SetDynamic(True);
+    Lk.AddNeededLib('libc.so.7');
+    Lk.AddNeededLib('libthr.so.3');
+    Obj := ParseElfObject(AssembleToBytes(MainAsm), 'main.o');
+    Lk.AddOwnedObject(Obj);
+    Bytes := Lk.LinkToBytes('main');
+  finally
+    Lk.Free();
+  end;
+
+  PhOff := Int32(LeAt(Bytes, 32, 8));
+  PhEntSz := Int32(LeAt(Bytes, 54, 2));
+  PhCount := Int32(LeAt(Bytes, 56, 2));
+  DynOff := -1;
+  for J := 0 to PhCount - 1 do
+  begin
+    Base := PhOff + J * PhEntSz;
+    if LeAt(Bytes, Base, 4) = 2 then                  { PT_DYNAMIC }
+      DynOff := LeAt(Bytes, Base + 8, 8);
+  end;
+  AssertTrue('PT_DYNAMIC present', DynOff >= 0);
+  Needed := 0;
+  J := 0;
+  while J < 256 do
+  begin
+    Tag := LeAt(Bytes, Int32(DynOff) + J * 16, 8);
+    if Tag = 0 then Break;                            { DT_NULL }
+    if Tag = 1 then Inc(Needed);                      { DT_NEEDED }
+    J := J + 1;
+  end;
+  AssertEquals('DT_NEEDED: libc.so.7 once, then libthr.so.3', 2, Needed);
 end;
 
 procedure TDynLinkerTests.TestDyn_FreeBSDTarget_ExportsCrtOwnedSymbols;

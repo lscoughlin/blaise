@@ -13,12 +13,12 @@
   needs a stable, parser-free way to materialise a TUnitInterface
   from a byte sequence.  This unit owns that mapping.
 
-  Format (v43 — see IFACE_VERSION below for the per-version changelog):
+  Format (v44 — see IFACE_VERSION below for the per-version changelog):
     Magic + version on a single line, then length-prefixed string
     records.  Lengths are decimal ASCII followed by ':' and the
     raw bytes (no escaping needed since lengths drive consumption).
 
-    BLAISE-IFACE 43\n
+    BLAISE-IFACE 44\n
     <unit-name lpstr>
     META / TYPE / CONST / VAR / ROUT /
     IMPLROUT / IMPLVAR / IMPLCONST /
@@ -56,7 +56,13 @@ uses
 
 const
   IFACE_MAGIC   = 'BLAISE-IFACE';
-  IFACE_VERSION = 43; { v43: an 'enum' TYPE entry carries its members'
+  IFACE_VERSION = 44; { v44: a CONST entry carries the data label and bytes of
+                          a set constant with more than 64 possible members,
+                          and the spelling of a static array names the
+                          enumeration that indexes it: 'array[0..2:TEn] of T'.
+                        Also in v44: a member array constant carries its resolved type,
+                          data label and elements, as a unit-level one does.
+                        v43: an 'enum' TYPE entry carries its members'
                           display names after the members (ADR-0143).
                           (Numbered v41 upstream; renumbered on merging with
                           the local v41/v42 changes below.)
@@ -348,7 +354,10 @@ function ContentHashFnv1a64(const AContent: string): string;
   different IFDEF branches than the compile did and silently misses a
   define-gated or cross-target embed -- the cached .o would then never
   invalidate when that asset changed, which is exactly the stale-asset
-  failure this hash exists to prevent.
+  failure this hash exists to prevent.  The same lex also records the
+  outcome of every IFDEF/IFNDEF test, and those outcomes are folded in: a
+  unit compiled under one define set is not reused under another that
+  selects different branches (BUG-20261216-unit-cache-defines).
 
   Both the writer (stamping the .bif) and the validator (checking it) call
   this, so the two sides stay symmetric by construction. }
@@ -445,6 +454,17 @@ begin
             EncodeStringList(ADecl.ArrayElements);
 end;
 
+{ v43: a large set const's tail -- a presence flag, then the data label and the
+  bytes of its bitmap.  Absent (flag 0) for any other const. }
+function EncodeSetConstTail(ADecl: TConstDecl): string;
+begin
+  if ADecl.ConstSetBytes = nil then
+    Exit(EncodeBool(False));
+  Result := EncodeBool(True) +
+            EncodeLpstr(ADecl.ResolvedSetEmitName) +
+            EncodeStringList(ADecl.ConstSetBytes);
+end;
+
 function WriteConsts(AIface: TUnitInterface): string;
 var
   I:  Int;
@@ -463,7 +483,8 @@ begin
         EncodeInt64(C.Decl.IntVal) +
         EncodeLpstr(C.Decl.StrVal) +
         EncodeFlags(C.Decl.IsString, C.Decl.IsFloat) +
-        EncodeArrayConstTail(C.Decl));
+        EncodeArrayConstTail(C.Decl) +
+        EncodeSetConstTail(C.Decl));
     end;
     SB.AppendLine('END');
     Result := SB.ToString();
@@ -661,7 +682,8 @@ begin
     end
     else
       Parts := EncodeCount(0);
-    Result := Result + EncodeBool(C.ConstParts <> nil) + Parts;
+    Result := Result + EncodeBool(C.ConstParts <> nil) + Parts +
+      EncodeArrayConstTail(C);
   end;
 end;
 
@@ -1968,6 +1990,30 @@ begin
       [Ver, IFACE_VERSION]));
 end;
 
+{ Inverse of EncodeArrayConstTail. }
+procedure ReadArrayConstTail(const AText: string; var APos: Int;
+  ADecl: TConstDecl);
+begin
+  if not DecodeBool(AText, APos) then
+    Exit;
+  ADecl.IsArrayConst := True;
+  ADecl.ResolvedArrayType := ReadLpstrAt(AText, APos);
+  ADecl.ResolvedEmitName := ReadLpstrAt(AText, APos);
+  ADecl.ArrayElements := TStringList.Create();
+  ReadStringListBlock(AText, APos, ADecl.ArrayElements);
+end;
+
+{ Inverse of EncodeSetConstTail. }
+procedure ReadSetConstTail(const AText: string; var APos: Int;
+  ADecl: TConstDecl);
+begin
+  if not DecodeBool(AText, APos) then
+    Exit;
+  ADecl.ResolvedSetEmitName := ReadLpstrAt(AText, APos);
+  ADecl.ConstSetBytes := TStringList.Create();
+  ReadStringListBlock(AText, APos, ADecl.ConstSetBytes);
+end;
+
 procedure ReadConsts(const AText: string; var APos: Int;
                      AIface: TUnitInterface);
 var
@@ -2000,15 +2046,8 @@ begin
     Entry.Decl.StrVal   := StrVal;
     Entry.Decl.IsString := IsString;
     Entry.Decl.IsFloat  := IsFloat;
-    { v23 array-const tail (EncodeArrayConstTail) }
-    if DecodeBool(AText, APos) then
-    begin
-      Entry.Decl.IsArrayConst      := True;
-      Entry.Decl.ResolvedArrayType := ReadLpstrAt(AText, APos);
-      Entry.Decl.ResolvedEmitName  := ReadLpstrAt(AText, APos);
-      Entry.Decl.ArrayElements     := TStringList.Create();
-      ReadStringListBlock(AText, APos, Entry.Decl.ArrayElements);
-    end;
+    ReadArrayConstTail(AText, APos, Entry.Decl);
+    ReadSetConstTail(AText, APos, Entry.Decl);
     Entry.TypeRef       := MakeQualRef(RefUnit, RefType);
     AIface.AddConst(Entry);
   end;
@@ -2763,6 +2802,7 @@ begin
       else
         CD.ConstParts.Add(PartStr);
     end;
+    ReadArrayConstTail(AText, APos, CD);
     ATarget.Add(CD);
   end;
 end;
@@ -3697,6 +3737,13 @@ begin
       end;
       Acc := Acc + Blob;
     end;
+    { Which IFDEF branches the defines selected: the same text compiles to
+      different code under another -d set (BUG-20261216-unit-cache-defines).
+      Only the outcomes of the tests the unit actually makes are folded in,
+      so a define it never tests leaves its cached object valid, and a unit
+      with no conditionals keeps the key of its text alone. }
+    if Lx.ConditionalTrace <> '' then
+      Acc := Acc + Chr(0) + 'ifdef:' + Lx.ConditionalTrace;
   finally
     Lx.Free();
   end;

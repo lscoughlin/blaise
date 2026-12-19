@@ -286,6 +286,7 @@ type
     function FindOrCreateGotSlot(const AName: string): TGotSlot;
     procedure BuildDynamic;
     procedure LayoutDynamic;
+    procedure BuildDynamicData;
     function ObjectsDefine(const AName: string): Boolean;
     procedure PatchExportedDynSyms;
     function EmitDynExecutable(AEntry: Int64): string;
@@ -613,6 +614,8 @@ const
   DT_RELACOUNT  = $6FFFFFF9;
   DT_DEBUG      = 21;
 
+  DF_BIND_NOW = $00000008;
+  DF_1_NOW = $00000001;
   DF_1_PIE = $08000000;
 
   R_X86_64_RELATIVE   = 8;
@@ -845,6 +848,8 @@ var
   I: Int;
 begin
   if ASoname = '' then Exit;
+  { The target's libc is always the first DT_NEEDED (BuildDynamicData). }
+  if ASoname = FTarget.LibcSoname then Exit;
   { De-dup by value (small list; avoids a second DT_NEEDED for the same lib). }
   for I := 0 to FExtraNeeded.Count - 1 do
     if FExtraNeeded.Get(I) = ASoname then Exit;
@@ -1852,9 +1857,21 @@ begin
   end;
 
 
-  { Build .dynamic section.  The target's libc soname is at offset 1 in .dynstr
-    (BuildDynamic writes it first).  Any extra DT_NEEDED libs (libthr/libm)
-    follow immediately — empty string when none. }
+  Self.BuildDynamicData();
+end;
+
+{ The .dynamic section.  The target's libc soname is at offset 1 in .dynstr
+  (BuildDynamic writes it first).  Any extra DT_NEEDED libs (libthr/libm)
+  follow immediately: empty string when none.  Called again once .rela.dyn
+  is final; no section address changes in between.
+
+  PT_GNU_RELRO covers .dynamic and .got, and .got is DT_PLTGOT, where the
+  lazy binder would store resolved PLT targets.  The loader write-protects
+  the RELRO range after relocation, so the image asks for every PLT slot to
+  be bound at load (DF_BIND_NOW, DF_1_NOW): full RELRO.  Lazy binding into
+  the protected page faults on the first PLT call (FreeBSD 15's rtld). }
+procedure TLinker.BuildDynamicData;
+begin
   FDynamicData := '';
   FDynamicData := FDynamicData + LkLE(DT_NEEDED, 8) + LkLE(1, 8);
   FDynamicData := FDynamicData + FExtraNeededDyn;
@@ -1885,7 +1902,8 @@ begin
     FDynamicData := FDynamicData + LkLE(DT_FINI_ARRAYSZ, 8) + LkLE(FFiniArraySize, 8);
   end;
   FDynamicData := FDynamicData + LkLE(DT_DEBUG, 8) + LkLE(0, 8);
-  FDynamicData := FDynamicData + LkLE(DT_FLAGS_1, 8) + LkLE(DF_1_PIE, 8);
+  FDynamicData := FDynamicData + LkLE(DT_FLAGS, 8) + LkLE(DF_BIND_NOW, 8);
+  FDynamicData := FDynamicData + LkLE(DT_FLAGS_1, 8) + LkLE(DF_1_PIE or DF_1_NOW, 8);
   FDynamicData := FDynamicData + LkLE(DT_NULL, 8) + LkLE(0, 8);
   { Pad to the reserved size. }
   if Length(FDynamicData) < DYN_MAX_ENTRIES * 16 then
@@ -2406,7 +2424,8 @@ var
   A: Int64;
   Base, PageSz: Int64;
   ExecLo, ExecHi, WriteLo, WriteMemHi, WriteFileHi: Int64;
-  PhOff, FirstSecFileEnd: Int;
+  HasWrite: Boolean;
+  PhOff, PhNum, FirstSecFileEnd: Int;
   ShStr: string;
   ShStrOff: TList<Int>;
   SecCount, ShTabOff: Int;
@@ -2438,7 +2457,11 @@ begin
     end;
   end;
   if ExecLo < 0 then ExecLo := Base + ELF64_EHDR_SIZE;
-  if WriteLo < 0 then begin WriteLo := ExecHi; WriteFileHi := ExecHi;
+  { A program with no writable section gets no writable PT_LOAD: an empty
+    one would start inside the code page, and a loader that maps it anyway
+    (Rosetta does) leaves that page writable and not executable. }
+  HasWrite := WriteLo >= 0;
+  if not HasWrite then begin WriteLo := ExecHi; WriteFileHi := ExecHi;
     WriteMemHi := ExecHi; end;
 
   { ---- ELF header + program headers (assembled front-to-back) ---- }
@@ -2457,12 +2480,15 @@ begin
   Buf := Buf + LkLE(0, 4);                   { e_flags }
   Buf := Buf + LkLE(ELF64_EHDR_SIZE, 2);     { e_ehsize }
   Buf := Buf + LkLE(56, 2);                  { e_phentsize }
-  { 2 PT_LOAD, plus PT_TLS when the program has threadvars (so the static
-    _start can set up the thread pointer from the PT_TLS init image). }
+  { The exec PT_LOAD, the writable one when there is writable data, plus
+    PT_TLS when the program has threadvars (so the static _start can set up
+    the thread pointer from the PT_TLS init image). }
+  PhNum := 1;
+  if HasWrite then
+    Inc(PhNum);
   if FTlsSize > 0 then
-    Buf := Buf + LkLE(3, 2)                  { e_phnum }
-  else
-    Buf := Buf + LkLE(2, 2);
+    Inc(PhNum);
+  Buf := Buf + LkLE(PhNum, 2);               { e_phnum }
   Buf := Buf + LkLE(ELF64_SHDR_SIZE, 2);     { e_shentsize }
   Buf := Buf + LkLE(0, 2);                   { e_shnum (patched later) }
   Buf := Buf + LkLE(0, 2);                   { e_shstrndx (patched later) }
@@ -2476,14 +2502,17 @@ begin
   Buf := Buf + LkLE(ExecHi - Base, 8);        { p_memsz }
   Buf := Buf + LkLE(PageSz, 8);               { p_align }
 
-  { PT_LOAD #1 — writable run (data + bss). }
-  Buf := Buf + LkLE(PT_LOAD, 4) + LkLE(PF_R or PF_W, 4);
-  Buf := Buf + LkLE(Self.FileOffset(WriteLo), 8);   { p_offset }
-  Buf := Buf + LkLE(WriteLo, 8);              { p_vaddr }
-  Buf := Buf + LkLE(WriteLo, 8);              { p_paddr }
-  Buf := Buf + LkLE(WriteFileHi - WriteLo, 8);{ p_filesz }
-  Buf := Buf + LkLE(WriteMemHi - WriteLo, 8); { p_memsz }
-  Buf := Buf + LkLE(PageSz, 8);               { p_align }
+  { PT_LOAD #1 — writable run (data + bss), when there is one. }
+  if HasWrite then
+  begin
+    Buf := Buf + LkLE(PT_LOAD, 4) + LkLE(PF_R or PF_W, 4);
+    Buf := Buf + LkLE(Self.FileOffset(WriteLo), 8);   { p_offset }
+    Buf := Buf + LkLE(WriteLo, 8);              { p_vaddr }
+    Buf := Buf + LkLE(WriteLo, 8);              { p_paddr }
+    Buf := Buf + LkLE(WriteFileHi - WriteLo, 8);{ p_filesz }
+    Buf := Buf + LkLE(WriteMemHi - WriteLo, 8); { p_memsz }
+    Buf := Buf + LkLE(PageSz, 8);               { p_align }
+  end;
 
   { PT_TLS — the initial TLS image (.tdata file bytes + .tbss zero size).  The
     static _start reads this segment to build the per-thread block and set %fs.
@@ -3184,37 +3213,7 @@ begin
     begin
       { Rebuild the .dynamic section with correct .rela.dyn entries.
         The addresses of other sections haven't changed. }
-      FDynamicData := '';
-      FDynamicData := FDynamicData + LkLE(DT_NEEDED, 8) + LkLE(1, 8);
-      FDynamicData := FDynamicData + FExtraNeededDyn;
-      FDynamicData := FDynamicData + LkLE(DT_HASH, 8) + LkLE(FHashAddr, 8);
-      FDynamicData := FDynamicData + LkLE(DT_STRTAB, 8) + LkLE(FDynStrAddr, 8);
-      FDynamicData := FDynamicData + LkLE(DT_SYMTAB, 8) + LkLE(FDynSymAddr, 8);
-      FDynamicData := FDynamicData + LkLE(DT_STRSZ, 8) + LkLE(Length(FDynStrTab), 8);
-      FDynamicData := FDynamicData + LkLE(DT_SYMENT, 8) + LkLE(ELF64_SYM_SIZE, 8);
-      FDynamicData := FDynamicData + LkLE(DT_PLTGOT, 8) + LkLE(FGotAddr, 8);
-      FDynamicData := FDynamicData + LkLE(DT_PLTRELSZ, 8) + LkLE(Length(FRelaPlt), 8);
-      FDynamicData := FDynamicData + LkLE(DT_PLTREL, 8) + LkLE(DT_RELA, 8);
-      FDynamicData := FDynamicData + LkLE(DT_JMPREL, 8) + LkLE(FRelaPltAddr, 8);
-      FDynamicData := FDynamicData + LkLE(DT_RELA, 8) + LkLE(FRelaDynAddr, 8);
-      FDynamicData := FDynamicData + LkLE(DT_RELASZ, 8) + LkLE(Length(FRelaDynData), 8);
-      FDynamicData := FDynamicData + LkLE(DT_RELAENT, 8) + LkLE(ELF64_RELA_SIZE, 8);
-      FDynamicData := FDynamicData + LkLE(DT_RELACOUNT, 8) + LkLE(FRelaDyn.Count, 8);
-      if FInitArraySize > 0 then
-      begin
-        FDynamicData := FDynamicData + LkLE(DT_INIT_ARRAY, 8) + LkLE(FInitArrayAddr, 8);
-        FDynamicData := FDynamicData + LkLE(DT_INIT_ARRAYSZ, 8) + LkLE(FInitArraySize, 8);
-      end;
-      if FFiniArraySize > 0 then
-      begin
-        FDynamicData := FDynamicData + LkLE(DT_FINI_ARRAY, 8) + LkLE(FFiniArrayAddr, 8);
-        FDynamicData := FDynamicData + LkLE(DT_FINI_ARRAYSZ, 8) + LkLE(FFiniArraySize, 8);
-      end;
-      FDynamicData := FDynamicData + LkLE(DT_DEBUG, 8) + LkLE(0, 8);
-      FDynamicData := FDynamicData + LkLE(DT_FLAGS_1, 8) + LkLE(DF_1_PIE, 8);
-      FDynamicData := FDynamicData + LkLE(DT_NULL, 8) + LkLE(0, 8);
-      if Length(FDynamicData) < DYN_MAX_ENTRIES * 16 then
-        FDynamicData := FDynamicData + LkZeros(DYN_MAX_ENTRIES * 16 - Length(FDynamicData));
+      Self.BuildDynamicData();
     end;
 
     Sym := Self.FindSymbol(AEntryName);
