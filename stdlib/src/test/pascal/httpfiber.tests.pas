@@ -19,12 +19,13 @@
 
   NATIVE BACKEND ONLY.  Self-registers via the initialization section. }
 
+{ Every server binds an ephemeral loopback port (PickPort, from Test.Ports), never a fixed one, because several gates run on one host at once. }
 unit HttpFiber.Tests;
 
 interface
 
 uses
-  blaise.testing, SysUtils, StrUtils, Net.Http.Server, Net.Tcp, async.fibers;
+  blaise.testing, SysUtils, StrUtils, Net.Http.Server, Net.Tcp, async.fibers, Test.Ports;
 
 type
   THttpFiberTests = class(TTestCase)
@@ -99,13 +100,18 @@ function c_getrlimit(AResource: Int32; ARlim: Pointer): Int32;
   external name 'getrlimit';
 
 const
-  { The RESOURCE number differs per OS: Linux x86_64 = 7, FreeBSD = 8.  The
-    getrlimit/setrlimit externals bind libc on the dynamic Linux path and the
-    runtime.syscall leaves on freestanding builds (FreeBSD, --static). }
+  { The RESOURCE number differs per OS: Linux x86_64 = 7, Darwin = 8, FreeBSD = 8
+    (7 is RLIMIT_NPROC on Darwin).  The getrlimit/setrlimit externals bind libc
+    on the dynamic Linux path and the runtime.syscall leaves on freestanding
+    builds (FreeBSD, --static). }
+  {$IFDEF DARWIN}
+  RLIMIT_NOFILE = 8;
+  {$ELSE}
   {$IFDEF FREEBSD}
   RLIMIT_NOFILE = 8;
   {$ELSE}
   RLIMIT_NOFILE = 7;
+  {$ENDIF}
   {$ENDIF}
 
 { Raise the soft NOFILE limit toward the hard limit (or ADesired, whichever is
@@ -293,11 +299,19 @@ begin
 end;
 
 procedure THttpFiberTests.TestFiberHttpGet;
-const
-  PORT = 29411;
+var
+  PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
 begin
-  GHttpServer := THttpFiberServer.Create(PORT);
-  AssertTrue('http server start', GHttpServer.Start());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    GHttpServer := THttpFiberServer.Create(PORT);
+    Started := GHttpServer.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('http server start', Started);
   GHandler := TPathHandler.Create();
   GPort := PORT;
   GResult := '';
@@ -315,11 +329,19 @@ begin
 end;
 
 procedure THttpFiberTests.TestFiberHttpKeepAlive;
-const
-  PORT = 29412;
+var
+  PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
 begin
-  GHttpServer := THttpFiberServer.Create(PORT);
-  AssertTrue('http server start', GHttpServer.Start());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    GHttpServer := THttpFiberServer.Create(PORT);
+    Started := GHttpServer.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('http server start', Started);
   GHandler := TPathHandler.Create();
   GPort := PORT;
   GResult := '';
@@ -337,13 +359,21 @@ end;
 
 procedure THttpFiberTests.TestFiberHttpConcurrent;
 const
-  PORT = 29413;
   NCLIENTS = 12;
 var
+  PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
   I, Cnt: Int;
 begin
-  GHttpServer := THttpFiberServer.Create(PORT);
-  AssertTrue('http server start', GHttpServer.Start());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    GHttpServer := THttpFiberServer.Create(PORT);
+    Started := GHttpServer.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('http server start', Started);
   GHandler := TPathHandler.Create();
   GPort := PORT;
   GResult := '';
@@ -441,11 +471,13 @@ end;
 
 procedure THttpFiberTests.TestFiberHttpHighConcurrency;
 const
-  PORT = 29414;
   WANT = 2000;        { the C10k-proxy target when the fd budget allows it }
   FLOOR = 200;        { still a meaningful concurrency test below this }
   RESERVE = 40;       { listener + stdio + RTL fds held aside }
 var
+  PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
   I, NClients: Int;
   SoftLimit, Budget: UInt64;
 begin
@@ -473,8 +505,14 @@ begin
     Exit;
   end;
 
-  GHttpServer := THttpFiberServer.Create(PORT);
-  AssertTrue('http server start', GHttpServer.Start());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    GHttpServer := THttpFiberServer.Create(PORT);
+    Started := GHttpServer.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('http server start', Started);
   GHandler := TPathHandler.Create();
   GPort := PORT;
   GDone := 0;
@@ -495,9 +533,11 @@ end;
 
 procedure THttpFiberTests.TestFiberHttpLargeBody;
 const
-  PORT = 29415;
   SIZE = 1024 * 1024 + 4321;
 var
+  PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
   SB: TStringBuilder;
   Body: string;
   I: Int;
@@ -508,8 +548,14 @@ begin
   Body := SB.ToString();
   SB.Free();
 
-  GHttpServer := THttpFiberServer.Create(PORT);
-  AssertTrue('http server start', GHttpServer.Start());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    GHttpServer := THttpFiberServer.Create(PORT);
+    Started := GHttpServer.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('http server start', Started);
   GHandler := TBigBodyHandler.Create(Body);
   GPort := PORT;
   GResult := '';
