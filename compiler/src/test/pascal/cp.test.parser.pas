@@ -133,12 +133,26 @@ type
     procedure TestDottedUnitQualifiedProcCall_Collapses;
     procedure TestNonUnitQualifier_StaysMethodCall;
     procedure TestUnitQualifierNoTrailingSymbol_StaysFieldWrite;
+    { A declared name shadows a used unit of the same name, as in Delphi:
+      'System.Count()' with a variable, parameter, field or lambda parameter
+      named System is a call on it, while outside that name's scope the unit
+      qualifier still collapses
+      (BUG-20261214-local-named-system-resolves-as-unit). }
+    procedure TestDeclaredName_ShadowsUnit_Global;
+    procedure TestDeclaredName_ShadowsUnit_ParamAndLocal;
+    procedure TestDeclaredName_ShadowsUnit_Field;
+    procedure TestDeclaredName_ShadowsUnit_LambdaParam;
+    procedure TestDeclaredName_ShadowEndsWithScope;
     procedure TestRecordChainArrayIndexAssign_ParsesAsFieldAssign;
     { BUG-20261106-three-call-chain-stmt: three or more chained calls with
       arguments as a statement, after a variable (N.A(x).B(y).C(z);) and
       after a plain call (F(x).B(y).C(z);).  Two links parsed, the third
       failed with "Expected 'end' but got '.'". }
     procedure TestThreeCallChainStmt_ParsesAsMethodCall;
+    { BUG-20261215-deref-call-stmt: a statement that dereferences what a
+      method call returns (Obj.P()^.X := V, Obj.P()^.A.M();, Obj.P()^ := V)
+      failed with "Expected 'end' but got '^'" after every receiver form. }
+    procedure TestDerefOfCallStmt_Parses;
 
     { Statements }
     procedure TestEmptyBeginEnd;
@@ -406,6 +420,103 @@ begin
   end;
 end;
 
+function FirstStmtOfRoutine(AProg: TProgram; AIndex: Int): TASTStmt;
+begin
+  Result := TASTStmt(TMethodDecl(AProg.Block.ProcDecls.Items[AIndex]).Body.Stmts.Items[0]);
+end;
+
+procedure TParserTests.TestDeclaredName_ShadowsUnit_Global;
+var
+  Prog: TProgram;
+begin
+  Prog := ParseSource('program P; var System: TBox; begin System.Count() end.');
+  try
+    AssertTrue('a call on the variable',
+      Prog.Block.Stmts.Items[0] is TMethodCallStmt);
+    AssertEquals('receiver kept', 'System',
+      TMethodCallStmt(Prog.Block.Stmts.Items[0]).ObjectName);
+  finally
+    Prog.Free();
+  end;
+end;
+
+procedure TParserTests.TestDeclaredName_ShadowsUnit_ParamAndLocal;
+var
+  Prog: TProgram;
+  Stmt: TASTStmt;
+begin
+  Prog := ParseSource(
+    'program P; uses Classes; ' +
+    'procedure A(System: TBox); begin System.Count() end; ' +
+    'procedure B(); var Classes: TBox; begin Classes.Count() end; ' +
+    'begin end.');
+  try
+    Stmt := FirstStmtOfRoutine(Prog, 0);
+    AssertTrue('parameter: a call on it', Stmt is TMethodCallStmt);
+    AssertEquals('parameter receiver', 'System', TMethodCallStmt(Stmt).ObjectName);
+    Stmt := FirstStmtOfRoutine(Prog, 1);
+    AssertTrue('local: a call on it', Stmt is TMethodCallStmt);
+    AssertEquals('local receiver', 'Classes', TMethodCallStmt(Stmt).ObjectName);
+  finally
+    Prog.Free();
+  end;
+end;
+
+procedure TParserTests.TestDeclaredName_ShadowsUnit_Field;
+var
+  Prog: TProgram;
+  Stmt: TASTStmt;
+begin
+  Prog := ParseSource(
+    'program P; type TBase = class System: TBox; end; ' +
+    'TOwner = class(TBase) procedure Run(); end; ' +
+    'procedure TOwner.Run(); begin System.Count() end; ' +
+    'begin end.');
+  try
+    Stmt := FirstStmtOfRoutine(Prog, 0);
+    AssertTrue('inherited field: a call on it', Stmt is TMethodCallStmt);
+    AssertEquals('field receiver', 'System', TMethodCallStmt(Stmt).ObjectName);
+  finally
+    Prog.Free();
+  end;
+end;
+
+procedure TParserTests.TestDeclaredName_ShadowsUnit_LambdaParam;
+var
+  Prog: TProgram;
+  Assign: TAssignment;
+  Anon: TAnonMethodExpr;
+begin
+  Prog := ParseSource('program P; begin F := System -> System.Count() end.');
+  try
+    Assign := TAssignment(Prog.Block.Stmts.Items[0]);
+    Anon := TAnonMethodExpr(Assign.Expr);
+    AssertTrue('a call on the lambda parameter',
+      Anon.ArrowExpr is TMethodCallExpr);
+    AssertEquals('receiver kept', 'System',
+      TMethodCallExpr(Anon.ArrowExpr).ObjectName);
+  finally
+    Prog.Free();
+  end;
+end;
+
+procedure TParserTests.TestDeclaredName_ShadowEndsWithScope;
+var
+  Prog: TProgram;
+begin
+  Prog := ParseSource(
+    'program P; procedure A(System: TBox); begin end; ' +
+    'begin System.Halt() end.');
+  try
+    AssertTrue('outside the routine: the unit qualifier collapses',
+      Prog.Block.Stmts.Items[0] is TProcCall);
+    AssertEquals('unit kept', 'System',
+      TProcCall(Prog.Block.Stmts.Items[0]).QualifierUnit);
+  finally
+    Prog.Free();
+  end;
+end;
+
 procedure TParserTests.TestThreeCallChainStmt_ParsesAsMethodCall;
 var
   Prog: TProgram;
@@ -430,6 +541,33 @@ begin
       TMethodCallStmt(Prog.Block.Stmts.Items[1]).Name);
     AssertTrue('a field assignment through the chain',
       Prog.Block.Stmts.Items[2] is TFieldAssignment);
+  finally
+    Prog.Free();
+  end;
+end;
+
+procedure TParserTests.TestDerefOfCallStmt_Parses;
+var
+  Prog: TProgram;
+  I: Int;
+begin
+  Prog := ParseSource(
+    'program P; var N: Int;'
+    + ' begin N.P()^.X := 1; N.P()^.A.M(); N.P()^ := 2;'
+    + ' N.A(1).P()^.X := 3; F(1).P()^.X := 4; N[0].P()^.X := 5;'
+    + ' N.A(1).P()^.B.M(2) end.');
+  try
+    AssertEquals('every statement parsed', 7, Prog.Block.Stmts.Count);
+    for I := 0 to 6 do
+      if I in [1, 6] then
+        AssertTrue('a method call on the dereferenced result',
+          Prog.Block.Stmts.Items[I] is TMethodCallStmt)
+      else if I = 2 then
+        AssertTrue('a write through the returned pointer',
+          Prog.Block.Stmts.Items[I] is TPointerWriteStmt)
+      else
+        AssertTrue('a field assignment through the returned pointer',
+          Prog.Block.Stmts.Items[I] is TFieldAssignment);
   finally
     Prog.Free();
   end;

@@ -55,6 +55,18 @@ type
     FUsedUnits:  TStringList; { unit names from every 'uses' clause, plus implicit
                                 'System'.  Consulted purely as a syntactic name list
                                 to recognise 'UnitName.Symbol' — no symbol lookup. }
+    { Names declared in the scopes enclosing the current point: parameters,
+      variables and constants of the routines and blocks being parsed, the
+      unit's or program's globals so far, and, inside a method, the members
+      of its type.  A declared name shadows a unit of the same name, as in
+      Delphi, so 'Name.Member' is then not unit-qualified
+      (BUG-20261214-local-named-system-resolves-as-unit).  A stack: a
+      routine or block truncates it back to its length on entry. }
+    FScopeNames: TStringList;
+    { Class and record types declared so far, by name, with their definition
+      (not owned), so a method implementation can declare its type's members
+      and those of ancestors declared in the same source. }
+    FTypeDefs:   TStringList;
     FLinkLibs:   TObjectList; { non-owning ref to the current TUnit/TProgram.LinkLibs;
                                 external 'lib' decls append a TLinkLibDecl here as they
                                 are parsed (any section). nil outside a unit/program. }
@@ -69,6 +81,12 @@ type
     procedure AddLinkLib(const ALibName: string; ALine, ACol: Int);
     function  IsUsedUnit(const AName: string): Boolean;
     function  IsUnitPrefix(const AName: string): Boolean;
+    { Scope tracking for unit-name shadowing: see FScopeNames. }
+    procedure DeclareName(const AName: string);
+    procedure DeclareNames(ANames: TStringList);
+    procedure DeclareMembersOf(const ATypeName: string);
+    procedure DeclareParams(AParams: TObjectList);
+    procedure PopScopeNames(AMark: Int);
     { Unbounded lookahead, exposed as scalar accessors (0 = FCurrent).  A
       TToken-returning peek is deliberately avoided — TToken carries a managed
       string, and returning it by value would create transient managed records
@@ -113,6 +131,10 @@ type
     function  ParseQualifiedIdent: string;  { Ident ('.' Ident)* -- an is/as type operand }
     function  SubrangeAhead: Boolean; { current token starts an integer-literal subrange: IntLit.. or -IntLit.. }
     function  ParseIntegerSubrangeBaseType(out ALo, AHi: Int64): string; { parse lo..hi, return narrowest fitting standard integer type and the bounds }
+    { a name, qualified by a type and a unit: K, TEnum.Member, Unit.TEnum.Member }
+    function  ReadQualifiedName: string;
+    { the current token starts a subrange bounded by a name, qualified or not }
+    function  NamedSubrangeAhead: Boolean;
     function  ReadConstBoundText: string;  { read an array bound: literal, ident, or expr }
     function  ParseAnonEnumName: string;  { parse '(a,b,c)' → encoded member-list string }
 
@@ -274,6 +296,10 @@ begin
   FUsedUnits  := TStringList.Create();
   { 'System' is implicitly used by every compilation unit. }
   FUsedUnits.Add('System');
+  FScopeNames := TStringList.Create();
+  FScopeNames.CaseSensitive := False;
+  FTypeDefs   := TStringList.Create();
+  FTypeDefs.CaseSensitive := False;
   FCurrent    := FLexer.Next();
   FLookahead  := FLexer.Next();
   FLookahead2 := FLexer.Next();
@@ -282,6 +308,8 @@ end;
 destructor TParser.Destroy;
 begin
   FUsedUnits.Free();
+  FScopeNames.Free();
+  FTypeDefs.Free();
   inherited Destroy();
 end;
 
@@ -525,6 +553,74 @@ begin
   Result := False;
 end;
 
+procedure TParser.DeclareName(const AName: string);
+begin
+  FScopeNames.Add(AName);
+end;
+
+procedure TParser.DeclareNames(ANames: TStringList);
+var
+  I: Int;
+begin
+  for I := 0 to ANames.Count - 1 do
+    FScopeNames.Add(ANames.Strings[I]);
+end;
+
+procedure TParser.DeclareMembersOf(const ATypeName: string);
+var
+  Name: string;
+  Idx, I, Depth: Int;
+  Def: TObject;
+  CD: TClassTypeDef;
+  RD: TRecordTypeDef;
+begin
+  Name := ATypeName;
+  Depth := 0;
+  while (Name <> '') and (Depth < 64) do
+  begin
+    Idx := FTypeDefs.IndexOf(Name);
+    if Idx < 0 then Exit;
+    Def := FTypeDefs.Objects[Idx];
+    Name := '';
+    if Def is TClassTypeDef then
+    begin
+      CD := TClassTypeDef(Def);
+      for I := 0 to CD.Fields.Count - 1 do
+        Self.DeclareNames(TFieldDecl(CD.Fields.Items[I]).Names);
+      for I := 0 to CD.Methods.Count - 1 do
+        Self.DeclareName(TMethodDecl(CD.Methods.Items[I]).Name);
+      for I := 0 to CD.Properties.Count - 1 do
+        Self.DeclareName(TPropertyDecl(CD.Properties.Items[I]).Name);
+      for I := 0 to CD.ConstDecls.Count - 1 do
+        Self.DeclareName(TConstDecl(CD.ConstDecls.Items[I]).Name);
+      Name := CD.ParentName;
+    end
+    else if Def is TRecordTypeDef then
+    begin
+      RD := TRecordTypeDef(Def);
+      for I := 0 to RD.Fields.Count - 1 do
+        Self.DeclareNames(TFieldDecl(RD.Fields.Items[I]).Names);
+      for I := 0 to RD.Methods.Count - 1 do
+        Self.DeclareName(TMethodDecl(RD.Methods.Items[I]).Name);
+    end;
+    Depth := Depth + 1;
+  end;
+end;
+
+procedure TParser.DeclareParams(AParams: TObjectList);
+var
+  I: Int;
+begin
+  for I := 0 to AParams.Count - 1 do
+    FScopeNames.Add(TMethodParam(AParams.Items[I]).ParamName);
+end;
+
+procedure TParser.PopScopeNames(AMark: Int);
+begin
+  while FScopeNames.Count > AMark do
+    FScopeNames.Delete(FScopeNames.Count - 1);
+end;
+
 { Recognise a unit-qualified reference 'Unit.Symbol' where Unit is the LONGEST
   dotted prefix (starting at AName) that exactly names a used unit and is
   followed by a trailing '.Symbol'.  The 'uses' name list bounds how far to
@@ -548,6 +644,9 @@ begin
   Result := False;
   AUnit  := '';
   BestUnit := '';
+  { A declared name shadows a unit of the same name: 'Name.Member' is then a
+    member of that variable, constant or field. }
+  if FScopeNames.IndexOf(AName) >= 0 then Exit;
   Cand := AName;
   Comps := 0;
   if IsUsedUnit(Cand) then
@@ -592,6 +691,37 @@ begin
   Result := True;
 end;
 
+function TParser.ReadQualifiedName: string;
+begin
+  Result := FCurrent.Value;
+  Expect(tkIdent);
+  while Check(tkDot) and (PeekKind() = tkIdent) do
+  begin
+    Advance();
+    Result := Result + '.' + FCurrent.Value;
+    Advance();
+  end;
+end;
+
+function TParser.NamedSubrangeAhead: Boolean;
+var
+  N: Int;
+begin
+  if not Check(tkIdent) then Exit(False);
+  if PeekKind() <> tkDot then
+    Exit(PeekKind() = tkDotDot);
+  if PeekKind2() <> tkIdent then Exit(False);
+  { FAhead[N - 3] is the N-th token after the current one }
+  N := 3;
+  Self.EnsureAhead(N + 1);
+  while (FAhead[N - 3].Kind = tkDot) and (FAhead[N - 2].Kind = tkIdent) do
+  begin
+    N := N + 2;
+    Self.EnsureAhead(N + 1);
+  end;
+  Result := FAhead[N - 3].Kind = tkDotDot;
+end;
+
 function TParser.ReadConstBoundText: string;
 var
   Depth: Int;
@@ -621,10 +751,7 @@ begin
       Advance();
     end
     else if Check(tkIdent) then
-    begin
-      Result := Result + FCurrent.Value;
-      Advance();
-    end
+      Result := Result + Self.ReadQualifiedName()
     else if Check(tkMinus) then
     begin
       Result := Result + '-';
@@ -800,10 +927,9 @@ begin
       Exit('set of ' + Self.ParseAnonEnumName())
     else if Check(tkIdent) and (PeekKind() <> tkDotDot) then
     begin
-      { Named base type: 'set of Byte', 'set of Boolean', 'set of TEnum'. }
-      Result := 'set of ' + FCurrent.Value;
-      Advance();
-      Exit;
+      { Named base type: 'set of Byte', 'set of Boolean', 'set of TEnum',
+        'set of Unit.TEnum'. }
+      Exit('set of ' + Self.ParseTypeName());
     end
     else if Check(tkIntLit) or Check(tkIdent) then
     begin
@@ -1208,7 +1334,10 @@ begin
 end;
 
 function TParser.ParseBlock: TBlock;
+var
+  Mark: Int;
 begin
+  Mark := FScopeNames.Count;
   Result := TBlock.Create();
   try
     Result.Line := FCurrent.Line;
@@ -1238,6 +1367,7 @@ begin
     Expect(tkBegin);
     ParseStmtList(Result);
     Expect(tkEnd);
+    Self.PopScopeNames(Mark);
   except
     Result.Free();
     raise;
@@ -1665,7 +1795,7 @@ begin
         AD.SubrangeHigh := SubHi;
         TD.Def := AD;
       end
-      else if Check(tkIdent) and (PeekKind() = tkDotDot) then
+      else if Self.NamedSubrangeAhead() then
       begin
         { Enum-member (or named-const) subrange:  type TSub = zwei..drei;
           The bounds are identifiers whose ordinals are semantic-time knowledge,
@@ -1674,11 +1804,9 @@ begin
           pass supplies the base from the resolved enum. }
         AD := TTypeAliasDef.Create();
         AD.IsSubrange := True;
-        AD.SubrangeLowName := FCurrent.Value;
-        Advance();
+        AD.SubrangeLowName := Self.ReadQualifiedName();
         Expect(tkDotDot);
-        AD.SubrangeHighName := FCurrent.Value;
-        Expect(tkIdent);
+        AD.SubrangeHighName := Self.ReadQualifiedName();
         TD.Def := AD;
       end
       else if Check(tkArray) or Check(tkCaret) or Check(tkIdent) then
@@ -1697,6 +1825,11 @@ begin
     end;
     Expect(tkSemicolon);
     AList.Add(TD);
+    if (TD.Def is TClassTypeDef) or (TD.Def is TRecordTypeDef) then
+      FTypeDefs.AddObject(TD.Name, TD.Def)
+    else if (TD.Def is TGenericTypeDef) and
+            (TGenericTypeDef(TD.Def).ClassDef <> nil) then
+      FTypeDefs.AddObject(TD.Name, TGenericTypeDef(TD.Def).ClassDef);
   except
     TD.Free();
     raise;
@@ -1928,8 +2061,7 @@ begin
             'Unary minus on named constant operand is not supported '+
             'in const bit-op expression at line %d col %d in %s',
             [FCurrent.Line, FCurrent.Col, FLexer.Filename]));
-        Result.AddObject(FCurrent.Value, TObject(1));
-        Advance();
+        Result.AddObject(Self.ReadQualifiedName(), TObject(1));
       end
       else
         raise EParseError.Create(Format(
@@ -1979,6 +2111,7 @@ begin
     CD.Line := FCurrent.Line;
     CD.Col  := FCurrent.Col;
     CD.Name := FCurrent.Value;
+    Self.DeclareName(CD.Name);
     Advance();
     { Typed constant: const Name: TypeName = Value
       or:             const Name: array[IndexType] of ElemType = (v, ...) }
@@ -2273,11 +2406,11 @@ begin
   end
   else if Check(tkIdent) then
   begin
-    { named constant or boolean literal }
-    FirstOperand := FCurrent.Value;
+    { named constant or boolean literal; marked, so a string element type
+      can tell it from a string literal of the same spelling }
+    FirstOperand := Self.ReadQualifiedName();
     FirstIsIdent := True;
-    CD.ArrayElements.Add(FirstOperand);
-    Advance();
+    CD.ArrayElements.AddObject(FirstOperand, TObject(1));
   end
   else
     raise EParseError.Create(Format(
@@ -2508,25 +2641,31 @@ begin
         while True do
         begin
           if Check(tkIdent) then
-            ElemStr := FCurrent.Value
+            ElemStr := Self.ReadQualifiedName()
           else if Check(tkIntLit) then
-            ElemStr := FCurrent.Value
+          begin
+            ElemStr := FCurrent.Value;
+            Advance();
+          end
           else
             raise EParseError.Create(Format(
               'Expected set member (identifier or integer) at line %d col %d in %s',
               [FCurrent.Line, FCurrent.Col, FLexer.Filename]));
-          Advance();
           { Optional range continuation: lo..hi. }
           if Check(tkDotDot) then
           begin
             Advance();
-            if Check(tkIdent) or Check(tkIntLit) then
-              ElemStr := ElemStr + '..' + FCurrent.Value
+            if Check(tkIdent) then
+              ElemStr := ElemStr + '..' + Self.ReadQualifiedName()
+            else if Check(tkIntLit) then
+            begin
+              ElemStr := ElemStr + '..' + FCurrent.Value;
+              Advance();
+            end
             else
               raise EParseError.Create(Format(
                 'Expected set range upper bound at line %d col %d in %s',
                 [FCurrent.Line, FCurrent.Col, FLexer.Filename]));
-            Advance();
           end;
           CD.SetElements.Add(ElemStr);
           if Check(tkComma) then
@@ -2729,9 +2868,8 @@ begin
     Expect(tkOf);
     if Check(tkIdent) and (PeekKind() <> tkDotDot) then
     begin
-      { Named base type: set of Byte / Boolean / TEnum. }
-      Result.BaseTypeName := FCurrent.Value;
-      Advance();
+      { Named base type: set of Byte / Boolean / TEnum / Unit.TEnum. }
+      Result.BaseTypeName := Self.ParseTypeName();
     end
     else if Check(tkIntLit) or Check(tkIdent) then
     begin
@@ -3629,10 +3767,12 @@ var
   TempConstraints:  TStringList;
   Constraint:       string;
   IsForward:        Boolean;   { 'forward;' directive seen — no body follows }
+  Mark:             Int;
 begin
   TempParams      := nil;
   TempConstraints := nil;
   IsForward       := False;
+  Mark := FScopeNames.Count;
   Result := TMethodDecl.Create();
   try
     Result.Line := FCurrent.Line;
@@ -3909,9 +4049,13 @@ begin
          (ACanHaveNestedProcs or SectionOpensBody())) or
         (ACanHaveNestedProcs and (Check(tkProcedure) or Check(tkFunction)))) then
     begin
+      { The body sees the parameters, and a method its type's members. }
+      Self.DeclareMembersOf(Result.OwnerTypeName);
+      Self.DeclareParams(Result.Params);
       Result.Body := ParseBlock();
       Expect(tkSemicolon);
     end;
+    Self.PopScopeNames(Mark);
   except
     Result.Free();
     raise;
@@ -4311,6 +4455,7 @@ begin
     end;
     Expect(tkSemicolon);
     ABlock.Decls.Add(Decl);
+    Self.DeclareNames(Decl.Names);
   except
     Decl.Free();
     raise;
@@ -4365,6 +4510,7 @@ begin
       [FCurrent.Line, FCurrent.Col, FLexer.Filename]));
   end;
   VS.Decl.Names.Add(FCurrent.Value);
+  Self.DeclareName(FCurrent.Value);
   Advance();
   if not Check(tkColon) then
   begin
@@ -4856,6 +5002,20 @@ begin
     statement starts with a comparison. }
   Self.FoldGenericArgs(Name);
 
+  { Unit.Symbol.F := V, Unit.Symbol.M(), Unit.Symbol[I] := V: an ordinary
+    chain from an identifier that keeps its unit.  The arms below know only
+    the symbol's name, which another unit may export too. }
+  if (QualUnit <> '') and (StrPos('<', Name) < 0) and
+     (Check(tkDot) or Check(tkLBracket) or Check(tkCaret)) then
+  begin
+    PtrIdNode := TIdentExpr.Create();
+    PtrIdNode.Line := Line;
+    PtrIdNode.Col := Col;
+    PtrIdNode.Name := Name;
+    PtrIdNode.QualifierUnit := QualUnit;
+    Exit(Self.ChainTailStmt(PtrIdNode, Name, Line, Col));
+  end;
+
   if Check(tkLBracket) then
   begin
     { Subscript on the statement LHS.  Three shapes:
@@ -5070,6 +5230,10 @@ begin
           if not Check(tkRParen) then
             ParseMethodCallArgList(MCall);
           Expect(tkRParen);
+          if Check(tkDot) or Check(tkLBracket) or Check(tkLParen) or
+            Check(tkCaret) then
+            Exit(Self.ChainTailStmt(Self.MethodCallStmtAsExpr(MCall), Name,
+              Line, Col));
           Exit(MCall);
         end;
         if Check(tkDot) or Check(tkLBracket) then
@@ -5371,6 +5535,10 @@ begin
                 if not Check(tkRParen) then
                   ParseMethodCallArgList(MCall);
                 Expect(tkRParen);
+                if Check(tkDot) or Check(tkLBracket) or Check(tkLParen) or
+                  Check(tkCaret) then
+                  Exit(Self.ChainTailStmt(Self.MethodCallStmtAsExpr(MCall),
+                    Name, Line, Col));
                 Exit(MCall);
               end;
               InnerFld := TFieldAccessExpr.Create();
@@ -5580,7 +5748,8 @@ begin
               { A.B.M(args).F.N(...), A.B.M(args)[I] := V, A.B.M(args)(X):
                 the chain goes on past the call -- carry on as in an
                 expression (the two-level Name.M(args). arm's twin). }
-              if Check(tkDot) or Check(tkLBracket) or Check(tkLParen) then
+              if Check(tkDot) or Check(tkLBracket) or Check(tkLParen) or
+                Check(tkCaret) then
               begin
                 MCallExpr        := TMethodCallExpr.Create();
                 MCallExpr.Line   := Line;
@@ -5714,8 +5883,10 @@ begin
           is the general postfix chain.  This arm used to fold one link and
           stop: a third call failed with "Expected 'end' but got '.'"
           (BUG-20261106-three-call-chain-stmt). }
-        if Check(tkDot) then
+        if Check(tkDot) or Check(tkCaret) then
         begin
+          { ...or Name.Method(args)^.Field := value, a write through the
+            pointer the method returns (BUG-20261215-deref-call-stmt) }
           MCallExpr := Self.MethodCallStmtAsExpr(MCall);
           MCall := nil;
           Exit(Self.ChainTailStmt(MCallExpr, Name, Line, Col));
@@ -5826,7 +5997,8 @@ begin
             { F(x).M(y).N(z); / F(x).M(y)[I] := V: the chain goes on past
               this call -- the rest is the general postfix chain
               (BUG-20261106-three-call-chain-stmt) }
-            if Check(tkDot) or Check(tkLBracket) or Check(tkLParen) then
+            if Check(tkDot) or Check(tkLBracket) or Check(tkLParen) or
+              Check(tkCaret) then
               Exit(Self.ChainTailStmt(Self.MethodCallStmtAsExpr(MCall), Name,
                 Line, Col));
             Exit(MCall);
@@ -6937,6 +7109,7 @@ function TParser.ParseAnonMethodLiteral: TAnonMethodExpr;
 var
   IsFunc: Boolean;
   MD:     TMethodDecl;
+  Mark:   Int;
 begin
   Result := TAnonMethodExpr.Create();
   try
@@ -6997,7 +7170,10 @@ begin
         'Expected anonymous-method body (''begin'' or a local declaration ' +
         'section) at line %d col %d in %s',
         [FCurrent.Line, FCurrent.Col, FLexer.Filename]));
+    Mark := FScopeNames.Count;
+    Self.DeclareParams(MD.Params);
     MD.Body := ParseBlock();
+    Self.PopScopeNames(Mark);
   except
     Result.Free();
     raise;
@@ -7032,6 +7208,7 @@ end;
 
 function TParser.ParseArrowLambda: TAnonMethodExpr;
 var
+  Mark:     Int;
   MD:       TMethodDecl;
   Par:      TMethodParam;
   TypedAhead: Boolean;
@@ -7107,6 +7284,8 @@ begin
 
     Expect(tkArrow);
 
+    Mark := FScopeNames.Count;
+    Self.DeclareParams(MD.Params);
     if Check(tkBegin) or Check(tkVar) or Check(tkConst) or Check(tkType) then
       MD.Body := ParseBlock()
     else
@@ -7114,6 +7293,7 @@ begin
         type is known ('Result := expr' for function targets, a call
         statement for procedure targets). }
       Result.ArrowExpr := ParseExpr();
+    Self.PopScopeNames(Mark);
   except
     Result.Free();
     raise;
