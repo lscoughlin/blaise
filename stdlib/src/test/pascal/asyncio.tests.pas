@@ -20,12 +20,13 @@ unit AsyncIo.Tests;
 interface
 
 uses
-  blaise.testing, SysUtils, Sync.Atomics, async.io, async.fibers, async.reactor,
+  blaise.testing, SysUtils, Classes, Sync.Atomics, async.io, async.fibers, async.reactor,
   Net.Sockets;
 
 type
   TAsyncIoTests = class(TTestCase)
   published
+    procedure TestResolveWaitsPastPendingWake;
     procedure TestSocketPair_SendRecvRoundTrip;
     procedure TestLoopback_AcceptConnect;
     procedure TestDeadline_Expires_ReturnsTimedOut;
@@ -189,6 +190,60 @@ begin
     (GIoLog = 'accepted connected srv:ping cli:pong ') or
     (GIoLog = 'connected accepted srv:ping cli:pong '));
   ResetScheduler();
+end;
+
+var
+  GResolverGate: TEvent;
+  GResolverReturned: Boolean;
+  GResolverWaited: Boolean;
+  GResolverAddressCount: Int;
+
+function GatedResolver(const AHost: string; APort: UInt16): TResolvedAddrs;
+begin
+  Result := nil;
+  if GResolverGate.WaitFor(2000) = wrSignaled then
+    Result := ResolveHost(AHost, APort);
+end;
+
+procedure ResolveAfterPendingWake(AArg: Pointer);
+var
+  Addrs: TResolvedAddrs;
+begin
+  FiberResume(CurrentFiberTask());
+  Addrs := ResolveHostFiber('127.0.0.1', 12345);
+  GResolverAddressCount := Length(Addrs);
+  GResolverReturned := True;
+end;
+
+procedure ReleaseGatedResolver(AArg: Pointer);
+begin
+  GResolverWaited := not GResolverReturned;
+  GResolverGate.SetEvent();
+end;
+
+procedure TAsyncIoTests.TestResolveWaitsPastPendingWake;
+var
+  SavedResolver: TResolveFunc;
+begin
+  SavedResolver := GResolveFunc;
+  GResolverGate := TEvent.Create(True, False);
+  GResolverReturned := False;
+  GResolverWaited := False;
+  GResolverAddressCount := 0;
+  try
+    GResolveFunc := @GatedResolver;
+    SpawnFiber(@ResolveAfterPendingWake, nil);
+    SpawnFiber(@ReleaseGatedResolver, nil);
+    RunScheduler();
+    AssertTrue('resolve stayed parked until the other fiber released the helper',
+      GResolverWaited);
+    AssertTrue('the lookup returned the helper result',
+      GResolverReturned and (GResolverAddressCount > 0));
+  finally
+    ResetScheduler();
+    GResolveFunc := SavedResolver;
+    GResolverGate := nil;
+  end;
 end;
 
 { --- deadline expiry -------------------------------------------------------- }
