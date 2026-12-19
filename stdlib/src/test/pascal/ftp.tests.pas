@@ -11,7 +11,7 @@
   protocol:
 
     220 greeting, 331/230 for USER/PASS, 200 to TYPE I, and PASSIVE transfers:
-    on PASV it opens a data listener on a fixed ephemeral port, replies 227 with
+    on PASV it opens a data listener on an OS-chosen ephemeral port, replies 227 with
     that ip,port tuple, then for RETR serves a known file body over the data
     connection (150 start / 226 complete on control), for STOR accepts an upload
     to EOF, and for NLST serves a fixed listing.
@@ -28,7 +28,7 @@ interface
 
 uses
   blaise.testing, SysUtils, Net.Tcp, Net.Ftp, Net.Ftp.Server, Net.Mail.Reply,
-  async.fibers, async.io, Net.Sockets, Generics.Collections;
+  async.fibers, async.io, Net.Sockets, Generics.Collections, Test.Ports;
 
 type
   TFtpClientTests = class(TTestCase)
@@ -45,14 +45,13 @@ type
 implementation
 
 const
-  CTRL_PORT = 29631;
-  DATA_PORT = 29632;
   { The file the mock serves for RETR (includes CRLF + a NUL to prove the
     transfer is byte-exact and binary-clean). }
   RETR_BODY = 'line one' + #13#10 + 'binary' + #0 + 'byte' + #13#10 + 'end';
 
 var
   GServer: TTcpServer;
+  GCtrlPort: UInt16;
   GHandler: IConnHandler;
   { results captured by the client fiber }
   GLoginOk: Boolean;
@@ -71,21 +70,22 @@ type
     procedure Handle(AConn: TTcpConn);
   end;
 
-{ On PASV: open a data listener on DATA_PORT, reply 227 with its ip,port, accept
-  the client's data connection and return it (caller owns / closes it).  Returns
-  nil on failure. }
+{ On PASV: open a data listener on an OS-chosen port, reply 227 with its
+  ip,port, accept the client's data connection and return it (caller owns /
+  closes it).  Returns nil on failure. }
 function OpenDataConn(AConn: TTcpConn): TTcpConn;
 var
   ListenFd, DataFd: Int;
+  DataPort: UInt16;
 begin
   Result := nil;
-  ListenFd := TcpListenLocal(DATA_PORT, 8);
+  ListenFd := TcpListenEphemeral(INADDR_LOOPBACK, 8, DataPort);
   if ListenFd < 0 then
     Exit;
   SetNonBlocking(ListenFd);
   { 227 Entering Passive Mode (127,0,0,1,p1,p2) }
   AConn.Write('227 Entering Passive Mode (127,0,0,1,'
-    + IntToStr(DATA_PORT div 256) + ',' + IntToStr(DATA_PORT mod 256) + ').' + CRLF);
+    + IntToStr(DataPort div 256) + ',' + IntToStr(DataPort mod 256) + ').' + CRLF);
   DataFd := FiberAccept(ListenFd);
   CloseSocket(ListenFd);
   if DataFd < 0 then
@@ -189,7 +189,7 @@ var
 begin
   FiberSleep(2);
   Cli := TFtpClient.Create();
-  if Cli.Connect('127.0.0.1', CTRL_PORT) then
+  if Cli.Connect('127.0.0.1', GCtrlPort) then
   begin
     GLoginOk := Cli.Login('alice', 'secret');
     GBinaryOk := Cli.BinaryMode();
@@ -203,9 +203,20 @@ begin
 end;
 
 procedure TFtpClientTests.TestLoginRetrStorList;
+var
+  PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
 begin
-  GServer := TTcpServer.Create(CTRL_PORT);
-  AssertTrue('server start', GServer.Start());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    GServer := TTcpServer.Create(PORT);
+    Started := GServer.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('server start', Started);
+  GCtrlPort := PORT;
   GHandler := TMockFtpHandler.Create();
   GLoginOk := False;
   GBinaryOk := False;
@@ -241,7 +252,6 @@ end;
   --------------------------------------------------------------------------- }
 
 const
-  SRV_PORT = 29641;
   STORE_BODY = 'roundtrip' + #13#10 + 'with' + #0 + 'nul' + #13#10 + 'tail';
 
 type
@@ -316,6 +326,7 @@ end;
 
 var
   GSrv: TFtpServer;
+  GSrvPort: UInt16;
   GStore: IFtpFileStore;
   GRtLoginOk: Boolean;
   GRtStorOk: Boolean;
@@ -337,7 +348,7 @@ var
 begin
   FiberSleep(2);
   Cli := TFtpClient.Create();
-  if Cli.Connect('127.0.0.1', SRV_PORT) then
+  if Cli.Connect('127.0.0.1', GSrvPort) then
   begin
     GRtLoginOk := Cli.Login('bob', 'pw');
     GRtStorOk := Cli.Store('file.bin', STORE_BODY);
@@ -351,9 +362,20 @@ begin
 end;
 
 procedure TFtpServerTests.TestClientServerRoundTrip;
+var
+  PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
 begin
-  GSrv := TFtpServer.Create(SRV_PORT);
-  AssertTrue('server start', GSrv.Start());
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    GSrv := TFtpServer.Create(PORT);
+    Started := GSrv.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
+  AssertTrue('server start', Started);
+  GSrvPort := PORT;
   GStore := TMemStore.Create();
   GRtLoginOk := False;
   GRtStorOk := False;

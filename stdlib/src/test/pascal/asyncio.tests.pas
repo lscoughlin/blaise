@@ -116,11 +116,9 @@ end;
 
 { --- loopback TCP accept / connect ----------------------------------------- }
 
-const
-  TEST_PORT = 29355;
-
 var
   GListenFd: Int;
+  GLoopPort: UInt16;
 
 procedure LoopbackServer(AArg: Pointer);
 var
@@ -151,7 +149,7 @@ begin
   FiberSleep(3);                 { let the server accept-park first }
   Fd := Socket(AF_INET, SOCK_STREAM, 0);
   SetNonBlocking(Fd);
-  FillSockAddr(SA, INADDR_LOOPBACK, TEST_PORT);
+  FillSockAddr(SA, INADDR_LOOPBACK, GLoopPort);
   Rc := FiberConnect(Fd, @SA, 16);
   if Rc <> 0 then
   begin
@@ -167,7 +165,9 @@ end;
 
 procedure TAsyncIoTests.TestLoopback_AcceptConnect;
 begin
-  GListenFd := TcpListenLocal(TEST_PORT, 8);
+  { The listener is created first and reports the port the kernel chose, so
+    the client fibre connects to the port that is actually bound. }
+  GListenFd := TcpListenEphemeral(INADDR_LOOPBACK, 8, GLoopPort);
   AssertTrue('listen', GListenFd >= 0);
   SetNonBlocking(GListenFd);
   GIoLog := '';

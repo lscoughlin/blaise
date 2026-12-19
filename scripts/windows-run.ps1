@@ -20,11 +20,16 @@ if (Test-Path $argFile) {
 # (ssh's working directory is the user's profile, which the run must not
 # depend on or write into.)
 $runDir = Split-Path $Exe
-if ($argLine -ne '') {
-  $p = Start-Process -PassThru -NoNewWindow -FilePath $Exe -ArgumentList $argLine -WorkingDirectory $runDir
-} else {
-  $p = Start-Process -PassThru -NoNewWindow -FilePath $Exe -WorkingDirectory $runDir
-}
+# System.Diagnostics.Process, not Start-Process -NoNewWindow -PassThru: on
+# Windows Server 2022 (PowerShell 5.1, non-interactive ssh) the latter leaves
+# ExitCode $null, so every exit code read as 0.  Unredirected, the child
+# inherits this process's standard handles.
+$psi = New-Object System.Diagnostics.ProcessStartInfo
+$psi.FileName = $Exe
+$psi.Arguments = $argLine
+$psi.WorkingDirectory = $runDir
+$psi.UseShellExecute = $false
+$p = [System.Diagnostics.Process]::Start($psi)
 $null = $p.Handle
 if (-not $p.WaitForExit($TimeoutSec * 1000)) {
   Get-Process WerFault -ErrorAction SilentlyContinue | Stop-Process -Force
@@ -32,6 +37,7 @@ if (-not $p.WaitForExit($TimeoutSec * 1000)) {
   [Console]::Error.WriteLine("windows-vm: timed out after $TimeoutSec s")
   exit 124
 }
+$p.WaitForExit()
 $code = $p.ExitCode
 if (($code -ne 0) -and -not $Quiet) {
   [Console]::Error.WriteLine(('windows-vm: exit code 0x{0:X8}' -f $code))

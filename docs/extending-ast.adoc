@@ -443,6 +443,26 @@ The shorter checklist when you're adding (say) `IsThreaded: Boolean` to
   `.bif` correctly.
 
 
+=== A declaration flag that comes from an attribute
+
+`[NativeTLS]` on a `threadvar` is the current example of a declaration
+flag set from an attribute.  The parser needs no change: `ParseVarDecl`
+already collects every `[Name]` into `TVarDecl.Attributes`.  The path is:
+
+. `uAST.pas`: `TVarDecl.IsNativeTLS`, copied by `CloneVarDecl`.
+. `uSymbolTable.pas`: `TSymbol.IsNativeTLS`, beside `IsThreadVar`.
+. `uSemantic.pas`: `ResolveNativeTLS` runs at every site that registers a
+  variable (program and block variables, and the interface and
+  implementation sections of a unit).  It reports an error unless the
+  declaration is a `threadvar`, sets the decl flag, and the registering code
+  copies it to the symbol.  A `[NativeTLS]` class field is rejected too.
+. `uUnitInterface.pas` and `uUnitInterfaceIO.pas`: `TVarEntry.IsNativeTLS`,
+  written and read after `IsTypedConst` (v41).
+. `uSemanticExport.pas` and `uSemanticImport.pas`: decl to entry, entry to
+  symbol.
+
+Code generation does not consult the flag.
+
 == Common Pitfalls
 
 *Mismatched encoder / decoder*::

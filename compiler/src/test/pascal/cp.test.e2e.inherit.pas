@@ -49,6 +49,10 @@ type
     { A derived `overload` method must MERGE with the inherited overload set,
       not shadow it — both the base and derived variants stay callable. }
     procedure TestRun_OverloadMergeAcrossInheritance;
+    { FX2 (lsc/plan/sql-fix): a bare `override` (no `overload`
+      directive) of one member of an inherited overload group must
+      match the name$sig vtable slot it overrides. }
+    procedure TestRun_BareOverrideOfOverloadGroupMember;
     { `inherited D(N);` (statement form) in a Double-returning override sets
       Result from d0 -- a `stur d0` to the frame, which the internal arm64
       assembler could not encode for an FP register. }
@@ -390,6 +394,43 @@ procedure TE2EInheritTests.TestRun_OverloadMergeAcrossInheritance;
 begin
   if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
   AssertRunsOnAll(SrcOverloadMerge, 'str:a' + LE + 'int:5' + LE, 0);
+end;
+
+procedure TE2EInheritTests.TestRun_BareOverrideOfOverloadGroupMember;
+const
+  Src = '''
+    program BareOverrideGroup;
+    type
+      TBase = class
+        function Pick(A: Int): Int; overload; virtual;
+        function Pick(const A: string): Int; overload; virtual;
+      end;
+      TDerived = class(TBase)
+        function Pick(const A: string): Int; override;
+      end;
+    function TBase.Pick(A: Int): Int;
+    begin
+      Result := 1;
+    end;
+    function TBase.Pick(const A: string): Int;
+    begin
+      Result := 2;
+    end;
+    function TDerived.Pick(const A: string): Int;
+    begin
+      Result := 3;
+    end;
+    var
+      B: TBase;
+    begin
+      B := TDerived.Create();
+      WriteLn(B.Pick(41));
+      WriteLn(B.Pick('x'));
+    end.
+    ''';
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertRunsOnAll(Src, '1' + LE + '3' + LE, 0);
 end;
 
 procedure TE2EInheritTests.TestRun_MixedProcFuncOverloads_ProcFirst;

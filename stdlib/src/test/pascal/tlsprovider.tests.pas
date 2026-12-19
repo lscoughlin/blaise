@@ -15,7 +15,7 @@ unit TlsProvider.Tests;
 interface
 
 uses
-  SysUtils, blaise.testing, Net.Tls.Provider;
+  SysUtils, blaise.testing, Net.Tls.Provider, Net.Tls.Step;
 
 type
   TTlsProviderTests = class(TTestCase)
@@ -26,6 +26,7 @@ type
     procedure TestUnpairedNames_Refused;
     procedure TestHostOpenSSL_Loads;
     procedure TestInstallProvider_ThenClientContext;
+    procedure TestStepConfigurationAndSeal;
   end;
 
 implementation
@@ -101,6 +102,34 @@ begin
   end;
   Ctx := GTlsProvider.CreateClientContext(True);
   AssertTrue('a verifying client context', Ctx <> nil);
+  Ctx.Free();
+end;
+
+procedure TTlsProviderTests.TestStepConfigurationAndSeal;
+var Reason: string; Ctx, Insecure: TTlsContext; Limits: TTlsStepLimits;
+begin
+  if not TryLoadOpenSSL(Reason) then
+  begin
+    Ignore('no OpenSSL 3 on this machine: ' + Reason);
+    Exit;
+  end;
+  InstallOpenSSLProvider();
+  Insecure := GTlsProvider.CreateClientContext(False);
+  AssertFalse('h2 requires verification', Insecure.ConfigureHttp2());
+  Insecure.Free();
+  Ctx := GTlsProvider.CreateClientContext(True);
+  AssertFalse('malformed ALPN rejected', Ctx.ConfigureAlpn(#3'h2'));
+  AssertTrue('h2 ALPN configured', Ctx.ConfigureAlpn(#2'h2'));
+  Limits := DefaultTlsStepLimits();
+  Limits.CiphertextInput := 100;
+  AssertFalse('short record capacity rejected', Ctx.ConfigureStepLimits(Limits));
+  Limits := DefaultTlsStepLimits();
+  AssertTrue('default limits accepted', Ctx.ConfigureStepLimits(Limits));
+  AssertTrue('h2 policy accepted', Ctx.ConfigureHttp2());
+  Ctx.Seal();
+  AssertFalse('sealed ALPN immutable', Ctx.ConfigureAlpn(#2'h2'));
+  AssertFalse('sealed limits immutable', Ctx.ConfigureStepLimits(Limits));
+  AssertTrue('verified client requires host', Ctx.NewStepConn('') = nil);
   Ctx.Free();
 end;
 

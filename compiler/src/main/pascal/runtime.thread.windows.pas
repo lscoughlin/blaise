@@ -78,10 +78,12 @@ type
   PInt64 = ^Int64;
   PPointer = ^Pointer;
 
+{ [NativeTLS]: the calling OS thread's list of thread-exit handlers; it belongs
+  to the OS thread that exits, and context teardown runs from it. }
 threadvar
-  GExitFns: array[0..MAX_THREAD_EXIT - 1] of Pointer;
-  GExitArgs: array[0..MAX_THREAD_EXIT - 1] of Pointer;
-  GExitCount: Int;
+  [NativeTLS] GExitFns: array[0..MAX_THREAD_EXIT - 1] of Pointer;
+  [NativeTLS] GExitArgs: array[0..MAX_THREAD_EXIT - 1] of Pointer;
+  [NativeTLS] GExitCount: Int;
 
 { Call Fn(Arg) the internal way and return its result. }
 function CallRoutine(Fn, Arg: Pointer): Pointer; assembler; nostackframe;

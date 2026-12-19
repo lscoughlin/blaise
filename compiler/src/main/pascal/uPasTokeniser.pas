@@ -49,6 +49,8 @@ type
     Column: Int;     { 1-based column }
     Len: Int;        { character length in source }
     TextStart: Int;  { 1-based index into source string }
+    ByteStart: Int;  { 0-based half-open byte start offset }
+    ByteEnd: Int;    { 0-based half-open byte end offset }
   end;
 
   TFpgPascalTokeniser = class(TObject)
@@ -177,7 +179,9 @@ begin
   FToken.Line := 1;
   FToken.Column := 1;
   FToken.Len := 0;
-  FToken.TextStart := 1
+  FToken.TextStart := 1;
+  FToken.ByteStart := 0;
+  FToken.ByteEnd := 0
 end;
 
 function TFpgPascalTokeniser.Peek: Int;
@@ -535,6 +539,8 @@ begin
     FToken.Column := FPos - FLineStart + 1;
     FToken.Len := 0;
     FToken.TextStart := FPos;
+    FToken.ByteStart := FToken.TextStart - 1;
+    FToken.ByteEnd := FToken.TextStart - 1;
     Result := FToken;
     Exit
   end;
@@ -548,6 +554,8 @@ begin
   if (C = 32) or (C = 9) then
   begin
     ReadWhitespace();
+    FToken.ByteStart := FToken.TextStart - 1;
+    FToken.ByteEnd := FToken.TextStart - 1 + FToken.Len;
     Result := FToken;
     Exit
   end;
@@ -555,6 +563,8 @@ begin
   if (C = 13) or (C = 10) then
   begin
     ReadLineEnding();
+    FToken.ByteStart := FToken.TextStart - 1;
+    FToken.ByteEnd := FToken.TextStart - 1 + FToken.Len;
     Result := FToken;
     Exit
   end;
@@ -562,6 +572,8 @@ begin
   if ((C >= 65) and (C <= 90)) or ((C >= 97) and (C <= 122)) or (C = 95) then
   begin
     ReadIdentifierOrKeyword();
+    FToken.ByteStart := FToken.TextStart - 1;
+    FToken.ByteEnd := FToken.TextStart - 1 + FToken.Len;
     Result := FToken;
     Exit
   end;
@@ -569,6 +581,8 @@ begin
   if (C >= 48) and (C <= 57) then
   begin
     ReadNumber();
+    FToken.ByteStart := FToken.TextStart - 1;
+    FToken.ByteEnd := FToken.TextStart - 1 + FToken.Len;
     Result := FToken;
     Exit
   end;
@@ -580,6 +594,8 @@ begin
                    ((C2 >= 97) and (C2 <= 102))) then
   begin
     ReadNumber();
+    FToken.ByteStart := FToken.TextStart - 1;
+    FToken.ByteEnd := FToken.TextStart - 1 + FToken.Len;
     Result := FToken;
     Exit
   end;
@@ -587,6 +603,8 @@ begin
   if (C = 37) and ((C2 = 48) or (C2 = 49)) then
   begin
     ReadNumber();
+    FToken.ByteStart := FToken.TextStart - 1;
+    FToken.ByteEnd := FToken.TextStart - 1 + FToken.Len;
     Result := FToken;
     Exit
   end;
@@ -594,6 +612,8 @@ begin
   if (C = 38) and ((C2 >= 48) and (C2 <= 55)) then
   begin
     ReadNumber();
+    FToken.ByteStart := FToken.TextStart - 1;
+    FToken.ByteEnd := FToken.TextStart - 1 + FToken.Len;
     Result := FToken;
     Exit
   end;
@@ -602,6 +622,8 @@ begin
      ((PeekAt(3) = 10) or (PeekAt(3) = 13) or (PeekAt(3) = 0)) then
   begin
     ReadTextBlock();
+    FToken.ByteStart := FToken.TextStart - 1;
+    FToken.ByteEnd := FToken.TextStart - 1 + FToken.Len;
     Result := FToken;
     Exit
   end;
@@ -609,6 +631,8 @@ begin
   if (C = 39) or (C = 35) then
   begin
     ReadString();
+    FToken.ByteStart := FToken.TextStart - 1;
+    FToken.ByteEnd := FToken.TextStart - 1 + FToken.Len;
     Result := FToken;
     Exit
   end;
@@ -616,6 +640,8 @@ begin
   if C = 123 then
   begin
     ReadBraceCommentOrDirective();
+    FToken.ByteStart := FToken.TextStart - 1;
+    FToken.ByteEnd := FToken.TextStart - 1 + FToken.Len;
     Result := FToken;
     Exit
   end;
@@ -623,6 +649,8 @@ begin
   if (C = 40) and (C2 = 42) then
   begin
     ReadParenStarCommentOrDirective();
+    FToken.ByteStart := FToken.TextStart - 1;
+    FToken.ByteEnd := FToken.TextStart - 1 + FToken.Len;
     Result := FToken;
     Exit
   end;
@@ -630,11 +658,15 @@ begin
   if (C = 47) and (C2 = 47) then
   begin
     ReadLineComment();
+    FToken.ByteStart := FToken.TextStart - 1;
+    FToken.ByteEnd := FToken.TextStart - 1 + FToken.Len;
     Result := FToken;
     Exit
   end;
 
   ReadSymbol();
+  FToken.ByteStart := FToken.TextStart - 1;
+  FToken.ByteEnd := FToken.TextStart - 1 + FToken.Len;
   Result := FToken
 end;
 

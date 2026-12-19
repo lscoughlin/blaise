@@ -143,7 +143,7 @@ type
       emitted symbol (unmangled), bound statically.  False when the
       descriptors do not name the method; the caller falls back. }
     function ResolveItabEntry(AClassRT: TRecordTypeDesc;
-      AIntf: TInterfaceTypeDesc; const AMethName: string; out AVSlot: Int;
+      AIntf: TInterfaceTypeDesc; AIndex: Int; out AVSlot: Int;
       out ASym: string; out ARetType: TTypeDesc): Boolean;
     { The class, record or method instances of AList (one kind per list)
       that ClaimGenericTypeEmit grants this buffer; not owning. }
@@ -463,12 +463,12 @@ begin
 end;
 
 function TNativeBackend.ResolveItabEntry(AClassRT: TRecordTypeDesc;
-  AIntf: TInterfaceTypeDesc; const AMethName: string; out AVSlot: Int;
+  AIntf: TInterfaceTypeDesc; AIndex: Int; out AVSlot: Int;
   out ASym: string; out ARetType: TTypeDesc): Boolean;
 var
   Scope, Walk: TRecordTypeDesc;
   E: TVTableEntry;
-  Impl: string;
+  Impl, Signature: string;
   I: Int;
 begin
   Result := False;
@@ -482,13 +482,26 @@ begin
   if Scope = nil then
     Scope := AClassRT;
   { the nearest declarer, Pascal's resolution order }
+  Signature := AIntf.MethodSignature(AIndex);
   Walk := Scope;
   while Walk <> nil do
   begin
-    ASym := Walk.FindMethodSym(AMethName);
+    ASym := Walk.FindMethodSym(Signature);
     if ASym <> '' then
       Break;
     Walk := Walk.Parent;
+  end;
+  { Legacy descriptors and runtime built-ins may record only the name. }
+  if ASym = '' then
+  begin
+    Walk := Scope;
+    while Walk <> nil do
+    begin
+      ASym := Walk.FindMethodSym(AIntf.MethodName(AIndex));
+      if ASym <> '' then
+        Break;
+      Walk := Walk.Parent;
+    end;
   end;
   if ASym = '' then Exit;
   Result := True;

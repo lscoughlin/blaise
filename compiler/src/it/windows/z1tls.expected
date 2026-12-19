@@ -1,0 +1,27 @@
+ok tls directory present
+ok _TlsTemplate image = directory start
+ok _TlsTemplate file size = raw data size
+ok _TlsTemplate mem size = raw + zero fill
+ok _TlsTemplate alignment = directory alignment
+ok _TlsTemplate holds the tdata initial value
+ok thread A first access attaches a root
+ok thread A tdata initial value
+ok thread A tbss initial value
+ok thread A native threadvar loader copy
+ok thread A tdata slot inside block (SlotPointer + tpoff)
+ok thread A tbss slot inside block
+ok thread A tdata offset indexes the template image
+ok thread B first access attaches a root
+ok thread B tdata initial value
+ok thread B tbss initial value
+ok thread B native threadvar loader copy
+ok thread B tdata slot inside block (SlotPointer + tpoff)
+ok thread B tbss slot inside block
+ok thread B tdata offset indexes the template image
+ok slots are per thread (distinct addresses)
+ok main thread slot independent
+ok main thread has a context
+ok FLS callback finalised the managed threadvar once
+ok finaliser saw the thread's fibre-local slot
+ok finaliser saw the thread's native TLS block
+z1tls ok

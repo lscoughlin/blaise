@@ -104,6 +104,7 @@ RTL_UNITS="rtl.platform
 $START_UNIT runtime.atomic runtime.setjmp runtime.utf8
 runtime.mem runtime.str runtime.set runtime.arc
 runtime.weak runtime.float runtime.math runtime.thread runtime.exc
+runtime.context
 $ERRNO_UNIT
 $LAYOUT_UNIT rtl.platform.posix rtl.platform.abi"
 

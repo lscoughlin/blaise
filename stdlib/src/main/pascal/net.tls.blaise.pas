@@ -442,6 +442,7 @@ constructor TBlaiseTlsContext.Create(AVerify: Boolean; ATrust: TTrustStore;
 begin
   inherited Create(False);
   FVerify := AVerify;
+  FVerifyPeer := AVerify;
   FTrust := ATrust;
   FOwnTrust := False;
   FTrustError := ATrustError;

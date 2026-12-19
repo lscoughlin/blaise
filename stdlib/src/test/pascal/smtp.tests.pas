@@ -24,7 +24,7 @@ interface
 
 uses
   blaise.testing, SysUtils, Net.Tcp, Net.Smtp, Net.Mail.Reply,
-  async.fibers, Net.Sockets;
+  async.fibers, Net.Sockets, Test.Ports;
 
 type
   TSmtpTests = class(TTestCase)
@@ -137,12 +137,23 @@ begin
   GServer.Serve(GHandler);
 end;
 
-procedure ResetFixture(APort: UInt16);
+{ Starts the mock on an ephemeral port (retrying the pick up to 5 times if the
+  bind loses a race) and records that port in GPort for the client fiber. }
+procedure ResetFixture;
+var
+  PORT: UInt16;
+  Tries: Int;
+  Started: Boolean;
 begin
-  GServer := TTcpServer.Create(APort);
-  GServer.Start();
+  Tries := 0;
+  repeat
+    PORT := PickPort();
+    GServer := TTcpServer.Create(PORT);
+    Started := GServer.Start();
+    Tries := Tries + 1;
+  until Started or (Tries >= 5);
   GHandler := TMockSmtpHandler.Create();
-  GPort := APort;
+  GPort := PORT;
   GTranscript := '';
   GBodyLines := '';
   GClientOk := False;
@@ -172,10 +183,8 @@ begin
 end;
 
 procedure TSmtpTests.TestSendMailTranscript;
-const
-  PORT = 29501;
 begin
-  ResetFixture(PORT);
+  ResetFixture();
   SpawnFiber(@ServerFiber, nil);
   SpawnFiber(@SendMailFiber, nil);
   RunScheduler();
@@ -211,10 +220,8 @@ begin
 end;
 
 procedure TSmtpTests.TestAuthLoginBase64;
-const
-  PORT = 29502;
 begin
-  ResetFixture(PORT);
+  ResetFixture();
   SpawnFiber(@ServerFiber, nil);
   SpawnFiber(@AuthLoginFiber, nil);
   RunScheduler();
@@ -245,10 +252,8 @@ begin
 end;
 
 procedure TSmtpTests.TestMultiLineEhloCaps;
-const
-  PORT = 29503;
 begin
-  ResetFixture(PORT);
+  ResetFixture();
   SpawnFiber(@ServerFiber, nil);
   SpawnFiber(@EhloCapsFiber, nil);
   RunScheduler();
@@ -278,10 +283,8 @@ begin
 end;
 
 procedure TSmtpTests.TestDotStuffing;
-const
-  PORT = 29504;
 begin
-  ResetFixture(PORT);
+  ResetFixture();
   SpawnFiber(@ServerFiber, nil);
   SpawnFiber(@DotStuffFiber, nil);
   RunScheduler();

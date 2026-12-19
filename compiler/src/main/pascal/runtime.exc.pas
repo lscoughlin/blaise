@@ -165,9 +165,12 @@ function  _libc_write(Fd: Int32; Buf: Pointer; Count: Int64): Int64; external na
 procedure _libc_exit(Code: Int32); external name 'exit';
 function  _AtomicXchgPtr(Ptr: Pointer; NewVal: Pointer): Pointer; external name '_AtomicXchgPtr';
 
+{ [NativeTLS]: the exception chain is per OS thread.  FiberSwitch snapshots and
+  reinstates it per fibre through _ExcGetTop/_ExcSetTop/_ExcGetCurrent/
+  _ExcSetCurrent; the exception machinery must not need a fibre context. }
 threadvar
-  g_exc_top: Pointer;
-  g_current_exception: Pointer;
+  [NativeTLS] g_exc_top: Pointer;
+  [NativeTLS] g_current_exception: Pointer;
 
 function ExcStrEmpty: Pointer;
 var
@@ -295,10 +298,12 @@ var
   g_unw_start: Pointer;
   g_unw_stop: Pointer;
 
+{ [NativeTLS]: an unwind walk runs on one stack on one OS thread and cannot be
+  interleaved with a fibre switch. }
 threadvar
-  g_unw_frames: Int;          { Blaise frames the last walk passed }
-  g_unw_obj: Pointer;         { the exception whose walk is running }
-  g_unw_target: Pointer;      { ...and the handler frame it unwinds to }
+  [NativeTLS] g_unw_frames: Int;          { Blaise frames the last walk passed }
+  [NativeTLS] g_unw_obj: Pointer;         { the exception whose walk is running }
+  [NativeTLS] g_unw_target: Pointer;      { ...and the handler frame it unwinds to }
 
 procedure _UnwindInit(AStart, AStop: Pointer);
 begin

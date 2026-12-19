@@ -44,6 +44,9 @@ type
     procedure TestRTLUnits_LinuxStatic_SwapsLinuxLeaf;
     procedure TestRTLUnits_FreeBSDStatic_SwapsFreeBSDLeaf;
     procedure TestRTLUnits_FreeBSDStatic_NoLinuxLeaf;
+    { The active-context unit is always linked: the code generated for a
+      fibre-local threadvar calls its attach stub, with or without fibres. }
+    procedure TestRTLUnits_ContextUnit_AlwaysLinked;
 
     { P3 (async design): the errno-classification leaf (WouldBlock) follows
       the same per-OS + per-profile swap as runtime.start — the libc variant
@@ -155,6 +158,30 @@ begin
       ListContains(U, 'runtime.start.static.linux'));
     AssertFalse('no syscall leaf in dynamic mode',
       ListContains(U, 'runtime.syscall.linux'));
+  finally
+    U.Free();
+  end;
+end;
+
+procedure TBackendDriverContractTests.TestRTLUnits_ContextUnit_AlwaysLinked;
+var
+  U: TStringList;
+begin
+  U := BuildRTLUnitList(False, osLinux);
+  try
+    AssertTrue('linux dynamic', ListContains(U, 'runtime.context'));
+  finally
+    U.Free();
+  end;
+  U := BuildRTLUnitList(True, osLinux);
+  try
+    AssertTrue('linux static', ListContains(U, 'runtime.context'));
+  finally
+    U.Free();
+  end;
+  U := BuildRTLUnitList(True, osFreeBSD);
+  try
+    AssertTrue('freebsd static', ListContains(U, 'runtime.context'));
   finally
     U.Free();
   end;

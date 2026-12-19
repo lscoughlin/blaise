@@ -16,6 +16,12 @@ unit Net.Tcp;
 // serves at high concurrency.  With NO scheduler running the L3 primitives wait
 // in poll(2) instead, so the same code works in a plain program.
 //
+// ServeAdmitted is the same accept loop with an admitter (IConnAdmitter) in
+// place of the fiber spawn: each accepted fd is handed to the admitter, which
+// may run the handler on a fibre of its own choosing (THttpFiberServer spawns
+// it on this scheduler after its admission checks) or refuse the fd, in which
+// case the accept loop calls Refuse.
+//
 // TTcpClient.Connect dials a host name or a numeric IPv4/IPv6 address.  Names
 // resolve through Net.Sockets.ResolveHost (getaddrinfo), which BLOCKS the
 // calling thread, so under a scheduler Connect goes through
@@ -120,6 +126,18 @@ type
     procedure Handle(AConn: TTcpConn);
   end;
 
+  { Admission for ServeAdmitted: the accept loop asks the admitter for every
+    accepted fd instead of spawning a fiber.  Admit returns 0 when it has taken
+    the connection (it then owns the fd and must run the handler on it), or a
+    non-zero reason when it refuses.  On a refusal the accept loop calls Refuse
+    with the fd and that reason; the accept loop still owns the fd and Refuse
+    must close it.  Both calls run on the accept fibre and must not block for
+    long. }
+  IConnAdmitter = interface
+    function Admit(AFd: Int; AHandler: IConnHandler): Int32;
+    procedure Refuse(AFd: Int; AReason: Int32);
+  end;
+
   { A fiber-per-connection TCP server.  Start binds+listens; Serve runs the
     accept loop (spawning a handler fiber per connection) until Stop is called
     or the listen socket errors.  Serve MUST be driven from inside a fiber
@@ -148,6 +166,10 @@ type
       a fresh TTcpConn.  Returns when Stop is called (or on a fatal accept
       error).  Drive from inside a fiber under a scheduler. }
     procedure Serve(AHandler: IConnHandler);
+
+    { Accept loop as Serve, but each accepted fd goes to AAdmit (see
+      IConnAdmitter) instead of a new fiber.  AAdmit = nil behaves as Serve. }
+    procedure ServeAdmitted(AHandler: IConnHandler; AAdmit: IConnAdmitter);
 
     { Ask Serve to stop and close the listen socket; the next accept unblocks
       and Serve returns.  Safe to call from another fiber. }
@@ -356,7 +378,10 @@ begin
     Rc := FiberConnectT(Fd, PChar(Addrs[I].Addr), Length(Addrs[I].Addr),
       FConnectTimeoutMs);
     if Rc = 0 then
+    begin
+      SetNoDelay(Fd, True);        { small request/response writes: no Nagle delay }
       Exit(TTcpConn.Create(Fd));
+    end;
     CloseSocket(Fd);               { refused / unreachable / timed out: next }
   end;
 end;
@@ -434,9 +459,15 @@ begin
 end;
 
 procedure TTcpServer.Serve(AHandler: IConnHandler);
+begin
+  Self.ServeAdmitted(AHandler, nil);
+end;
+
+procedure TTcpServer.ServeAdmitted(AHandler: IConnHandler; AAdmit: IConnAdmitter);
 var
   ConnFd: Int;
   Arg: PConnFiberArg;
+  Reason: Int32;
 begin
   FHandler := AHandler;
   while FRunning do
@@ -457,10 +488,20 @@ begin
         serving. }
       Continue;
     end;
-    Arg := PConnFiberArg(GetMem(SizeOf(TConnFiberArg)));
-    Arg^.Fd := ConnFd;
-    Arg^.Server := Pointer(Self);
-    SpawnFiber(@ConnFiberEntry, Pointer(Arg));
+    SetNoDelay(ConnFd, True);     { accepted socket: no Nagle delay on responses }
+    if AAdmit = nil then
+    begin
+      Arg := PConnFiberArg(GetMem(SizeOf(TConnFiberArg)));
+      Arg^.Fd := ConnFd;
+      Arg^.Server := Pointer(Self);
+      SpawnFiber(@ConnFiberEntry, Pointer(Arg));
+    end
+    else
+    begin
+      Reason := AAdmit.Admit(ConnFd, AHandler);
+      if Reason <> 0 then
+        AAdmit.Refuse(ConnFd, Reason);
+    end;
   end;
 end;
 

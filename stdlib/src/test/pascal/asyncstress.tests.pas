@@ -149,6 +149,7 @@ const
 var
   I: Int;
   Abandoned: Int;
+  T0, ElapsedMs: Int64;
 begin
   { 100 000 fibers across GetCPUCount workers, each allocating (heap traffic
     that may be freed on a different worker after migration), yielding (to
@@ -156,12 +157,14 @@ begin
     to a single drain fiber. }
   GStCompleted := 0;
   GStSum := 0;
+  T0 := MonotonicNowNs();
   GStChannel := TChannel<Int>.Create(256);
   SpawnFiber(@StressDrainWorker, Pointer(NFIBERS));
   for I := 0 to NFIBERS - 1 do
     SpawnFiber(@StressWorker, Pointer(1));
   RunSchedulerMC(0);        { default = GetCPUCount workers }
   GStChannel.Free();
+  ElapsedMs := (MonotonicNowNs() - T0) div 1000000;
 
   AssertEquals('every one of the 100k fibers completed', NFIBERS, GStCompleted);
   AssertEquals('every value reached the drain (sum = NFIBERS)',
@@ -178,6 +181,13 @@ begin
   Abandoned := _MemAbandonedArenaCount();
   AssertTrue('abandoned arenas stay bounded (cross-thread reclamation works)',
     Abandoned <= 64);
+
+  { Perf smoke: this run takes about a second or two.  A queue operation that
+    is O(waiters) (a 100k-deep wait queue popped from the front by shifting
+    the list) made it take minutes; the bound is loose enough for any
+    loaded host but catches that class of regression. }
+  AssertTrue('100k fibres finish in bounded time (took ' +
+    IntToStr(ElapsedMs) + ' ms)', ElapsedMs < 30000);
 end;
 
 procedure PlateauNoop(Arg: Pointer);

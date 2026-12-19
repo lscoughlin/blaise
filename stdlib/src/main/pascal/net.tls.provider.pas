@@ -51,7 +51,7 @@ unit Net.Tls.Provider;
 interface
 
 uses
-  SysUtils;
+  SysUtils, Net.Tls.Step;
 
 type
   { A TLS connection over a transport fd: the port every provider
@@ -95,6 +95,9 @@ type
       Idempotent.  Does NOT close the transport fd. }
     procedure Close; virtual; abstract;
 
+    function Step(const Request: TTlsStepRequest): TTlsStepResult; virtual;
+    function SelectedProtocol: string; virtual;
+
     property Fd: Int read FFd;
     property Closed: Boolean read FClosed;
     property IsServer: Boolean read FServer;
@@ -118,6 +121,8 @@ type
   TTlsContext = class
   protected
     FIsServer: Boolean;
+    FVerifyPeer: Boolean;
+    FCtx: Pointer;
   public
     constructor Create(AIsServer: Boolean);
 
@@ -132,6 +137,14 @@ type
       private/self-signed CA.  Returns True on success. }
     function TrustCertFile(const APemPath: string): Boolean; virtual; abstract;
 
+    function ConfigureAlpn(const WireProtocols: string): Boolean; virtual;
+    function ConfigureHttp2: Boolean; virtual;
+    function ConfigureStepLimits(const Limits: TTlsStepLimits): Boolean; virtual;
+    procedure Seal; virtual;
+    function NewStepConn(const AHostName: string): TTlsConn; virtual;
+
+    property Ctx: Pointer read FCtx;
+    property VerifyPeer: Boolean read FVerifyPeer;
     property IsServer: Boolean read FIsServer;
   end;
 
@@ -142,8 +155,15 @@ type
     FRbio: Pointer;        { BIO* memory bio, ciphertext IN  (peer -> us) }
     FWbio: Pointer;        { BIO* memory bio, ciphertext OUT (us   -> peer) }
     FEof: Boolean;         { the transport reached EOF }
+    FStepMode, FStepStarted, FHandshakeDone, FStepEOF: Boolean;
+    FStepLimits: TTlsStepLimits;
+    FRetry: string;
+    FStepTerminal: TTlsStepStatus;
+    FStepError: string;
+    FContext: TTlsContext;
     { Drain wbio to the socket (FiberSend all pending ciphertext). }
     function FlushOut: Boolean;
+    procedure SnapshotPending(var State: TTlsStepResult);
     { Read one chunk of ciphertext from the socket into rbio.  Returns >0 on
       progress, 0 on EOF, <0 on error/timeout. }
     function PumpIn: Int64;
@@ -160,18 +180,26 @@ type
     function Read(AMaxBytes: Int): string; override;
     function Write(const AData: string): Boolean; override;
     procedure Close; override;
+    function Step(const Request: TTlsStepRequest): TTlsStepResult; override;
+    function SelectedProtocol: string; override;
   end;
 
   { The OpenSSL context (wraps an SSL_CTX). }
   TOpenSSLTlsContext = class(TTlsContext)
   private
-    FCtx: Pointer;         { SSL_CTX* }
+    FAlpn: string;
+    FSealed: Boolean;
+    FStepLimits: TTlsStepLimits;
   public
     constructor Create(ACtx: Pointer; AIsServer: Boolean);
     destructor Destroy; override;
     function NewConn(AFd: Int; const AHostName: string): TTlsConn; override;
     function TrustCertFile(const APemPath: string): Boolean; override;
-    property Ctx: Pointer read FCtx;
+    function ConfigureAlpn(const WireProtocols: string): Boolean; override;
+    function ConfigureHttp2: Boolean; override;
+    function ConfigureStepLimits(const Limits: TTlsStepLimits): Boolean; override;
+    procedure Seal; override;
+    function NewStepConn(const AHostName: string): TTlsConn; override;
   end;
 
   { The pluggable TLS port.  A component asks GTlsProvider for a context; it
@@ -313,6 +341,13 @@ type
   TFnPtrInt64 = function(APtr: Pointer): Int64; cdecl;
   TFnD2iX509 = function(AOut: Pointer; AInput: Pointer; ALength: Int32): Pointer; cdecl;
   TFnStoreAddCert = function(AStore, ACert: Pointer): Int64; cdecl;
+  TFnBioPair = function(AFirst: Pointer; AFirstSize: Int64; ASecond: Pointer; ASecondSize: Int64): Int64; cdecl;
+  TFnBioCtrl = function(ABio: Pointer; ACmd: Int32; ALong: Int64; APtr: Pointer): Int64; cdecl;
+  TFnAlpnSet = function(ACtx: Pointer; AData: Pointer; ALength: UInt32): Int64; cdecl;
+  TProcAlpnSelect = procedure(ACtx: Pointer; ACallback: Pointer; AArg: Pointer); cdecl;
+  TProcAlpnGet = procedure(ASsl: Pointer; AData: Pointer; ALength: Pointer); cdecl;
+  TFnCipherList = function(ACtx: Pointer; AList: PChar): Int64; cdecl;
+  TFnSetOptions = function(ACtx: Pointer; AOptions: UInt64): UInt64; cdecl;
 
 var
   r_OPENSSL_init_ssl: TFnOpensslInitSsl;
@@ -348,6 +383,16 @@ var
   c_X509_free: TProcPtr;
   r_X509_STORE_add_cert: TFnStoreAddCert;
   c_SSL_CTX_get_cert_store: TFnPtrPtr;
+  r_BIO_new_bio_pair: TFnBioPair;
+  r_BIO_ctrl: TFnBioCtrl;
+  c_BIO_free: TFnPtrInt;
+  r_SSL_pending: TFnPtrInt;
+  r_SSL_CTX_set_alpn_protos: TFnAlpnSet;
+  c_SSL_CTX_set_alpn_select_cb: TProcAlpnSelect;
+  c_SSL_get0_alpn_selected: TProcAlpnGet;
+  r_SSL_CTX_ctrl: TFnCtrl;
+  r_SSL_CTX_set_cipher_list: TFnCipherList;
+  r_SSL_CTX_set_options: TFnSetOptions;
 
 { The C int results, narrowed (see above) }
 function c_OPENSSL_init_ssl(AOpts: UInt64; ASettings: Pointer): Int32;
@@ -500,7 +545,7 @@ end;
   them.  SSL_CTX_get_cert_store, d2i_X509, X509_free and X509_STORE_add_cert
   are used only on Windows, but every OpenSSL 3 has them. }
 const
-  SslSymbols: array[0..24] of string = (
+  SslSymbols: array[0..29] of string = (
     'OPENSSL_init_ssl', 'TLS_client_method', 'TLS_server_method',
     'SSL_CTX_new', 'SSL_CTX_free', 'SSL_CTX_set_verify',
     'SSL_CTX_set_default_verify_paths', 'SSL_CTX_load_verify_locations',
@@ -509,18 +554,19 @@ const
     'SSL_ctrl', 'SSL_set1_host', 'SSL_set_connect_state',
     'SSL_set_accept_state', 'SSL_do_handshake', 'SSL_read', 'SSL_write',
     'SSL_get_error', 'SSL_shutdown', 'SSL_CTX_get_cert_store',
-    'SSL_get_verify_result');
-  CryptoSymbols: array[0..6] of string = (
+    'SSL_get_verify_result', 'SSL_pending', 'SSL_CTX_set_alpn_protos',
+    'SSL_CTX_set_alpn_select_cb', 'SSL_get0_alpn_selected', 'SSL_CTX_ctrl');
+  CryptoSymbols: array[0..9] of string = (
     'BIO_new', 'BIO_s_mem', 'BIO_read', 'BIO_write', 'd2i_X509',
-    'X509_free', 'X509_STORE_add_cert');
+    'X509_free', 'X509_STORE_add_cert', 'BIO_new_bio_pair', 'BIO_ctrl', 'BIO_free');
 
 { Look every symbol up in ASsl and ACrypto.  On success store them all and
   return True; otherwise leave the bindings alone and name the first missing
   symbol in AMissing. }
 function BindSymbols(ASsl, ACrypto: Pointer; out AMissing: string): Boolean;
 var
-  S: array[0..24] of Pointer;
-  C: array[0..6] of Pointer;
+  S: array[0..29] of Pointer;
+  C: array[0..9] of Pointer;
   I: Int;
 begin
   Result := False;
@@ -568,6 +614,15 @@ begin
   r_SSL_shutdown := TFnPtrInt(S[22]);
   c_SSL_CTX_get_cert_store := TFnPtrPtr(S[23]);
   c_SSL_get_verify_result := TFnPtrInt64(S[24]);
+  r_SSL_pending := TFnPtrInt(S[25]);
+  r_SSL_CTX_set_alpn_protos := TFnAlpnSet(S[26]);
+  c_SSL_CTX_set_alpn_select_cb := TProcAlpnSelect(S[27]);
+  c_SSL_get0_alpn_selected := TProcAlpnGet(S[28]);
+  r_SSL_CTX_ctrl := TFnCtrl(S[29]);
+  r_SSL_CTX_set_cipher_list := TFnCipherList(LibrarySymbol(ASsl, 'SSL_CTX_set_cipher_list'));
+  if Pointer(r_SSL_CTX_set_cipher_list) = nil then begin AMissing := 'SSL_CTX_set_cipher_list'; Exit; end;
+  r_SSL_CTX_set_options := TFnSetOptions(LibrarySymbol(ASsl, 'SSL_CTX_set_options'));
+  if Pointer(r_SSL_CTX_set_options) = nil then begin AMissing := 'SSL_CTX_set_options'; Exit; end;
   c_BIO_new := TFnPtrPtr(C[0]);
   c_BIO_s_mem := TFnMethod(C[1]);
   r_BIO_read := TFnReadWrite(C[2]);
@@ -575,6 +630,9 @@ begin
   c_d2i_X509 := TFnD2iX509(C[4]);
   c_X509_free := TProcPtr(C[5]);
   r_X509_STORE_add_cert := TFnStoreAddCert(C[6]);
+  r_BIO_new_bio_pair := TFnBioPair(C[7]);
+  r_BIO_ctrl := TFnBioCtrl(C[8]);
+  c_BIO_free := TFnPtrInt(C[9]);
   Result := True;
 end;
 
@@ -745,6 +803,53 @@ end;
 const
   { Ciphertext pump chunk (bytes drained from/into a memory BIO per iteration). }
   PUMP_CHUNK = 16384;
+
+function TTlsConn.Step(const Request: TTlsStepRequest): TTlsStepResult;
+begin
+  Result.Status := tssFatal;
+  Result.HandshakeComplete := False;
+  Result.CiphertextConsumed := 0;
+  Result.PlaintextConsumed := 0;
+  Result.Ciphertext := '';
+  Result.Plaintext := '';
+  Result.PendingCiphertext := 0;
+  Result.PendingCiphertextInput := 0;
+  Result.PendingRetryPlaintext := 0;
+  Result.PendingPlaintext := 0;
+  Result.WantRead := False;
+  Result.WantWrite := False;
+  Result.RetryPending := False;
+  Result.Error := 'TLS provider does not support step sessions';
+end;
+
+function TTlsConn.SelectedProtocol: string;
+begin
+  Result := '';
+end;
+
+function TTlsContext.ConfigureAlpn(const WireProtocols: string): Boolean;
+begin
+  Result := False;
+end;
+
+function TTlsContext.ConfigureHttp2: Boolean;
+begin
+  Result := False;
+end;
+
+function TTlsContext.ConfigureStepLimits(const Limits: TTlsStepLimits): Boolean;
+begin
+  Result := False;
+end;
+
+procedure TTlsContext.Seal;
+begin
+end;
+
+function TTlsContext.NewStepConn(const AHostName: string): TTlsConn;
+begin
+  Result := nil;
+end;
 
 constructor TOpenSSLTlsConn.Create(ASsl: Pointer; AFd: Int; AIsServer: Boolean);
 begin
@@ -964,6 +1069,18 @@ procedure TOpenSSLTlsConn.Close;
 begin
   if FClosed and (FSsl = nil) then
     Exit;
+  if FStepMode then
+  begin
+    FClosed := True;
+    if FSsl <> nil then c_SSL_free(FSsl);
+    if FRbio <> nil then c_BIO_free(FRbio);
+    if FWbio <> nil then c_BIO_free(FWbio);
+    FSsl := nil;
+    FRbio := nil;
+    FWbio := nil;
+    FContext := nil;
+    Exit;
+  end;
   FClosed := True;
   if FSsl <> nil then
   begin
@@ -986,6 +1103,7 @@ constructor TOpenSSLTlsContext.Create(ACtx: Pointer; AIsServer: Boolean);
 begin
   inherited Create(AIsServer);
   FCtx := ACtx;
+  FStepLimits := DefaultTlsStepLimits();
 end;
 
 destructor TOpenSSLTlsContext.Destroy;
@@ -1020,6 +1138,301 @@ begin
   Result := c_SSL_CTX_load_verify_locations(FCtx, PChar(APemPath), nil) = 1;
 end;
 
+type
+  PPointerValue = ^Pointer;
+  PUInt32Value = ^UInt32;
+  PByteValue = ^Byte;
+
+function SelectAlpn(ASsl, AOut, AOutLen, AIn: Pointer; AInLen: UInt32;
+  AArg: Pointer): Int32; cdecl;
+var
+  Ctx: TOpenSSLTlsContext;
+  I, J, N, M, K: Int;
+  Same: Boolean;
+begin
+  Result := 3; { SSL_TLSEXT_ERR_NOACK }
+  Ctx := TOpenSSLTlsContext(AArg);
+  I := 0;
+  while I < Length(Ctx.FAlpn) do
+  begin
+    N := Byte(Ctx.FAlpn[I]);
+    J := 0;
+    while J < Int(AInLen) do
+    begin
+      M := PByteValue(AIn + J)^;
+      if (M = 0) or (J + 1 + M > Int(AInLen)) then Exit(2);
+      if M = N then
+      begin
+        Same := True;
+        for K := 0 to N - 1 do
+          if Byte(Ctx.FAlpn[I + 1 + K]) <> PByteValue(AIn + J + 1 + K)^ then
+            Same := False;
+        if Same then
+        begin
+          PPointerValue(AOut)^ := AIn + J + 1;
+          PByteValue(AOutLen)^ := Byte(N);
+          Exit(0);
+        end;
+      end;
+      J := J + M + 1;
+    end;
+    I := I + N + 1;
+  end;
+end;
+
+function TOpenSSLTlsContext.ConfigureAlpn(const WireProtocols: string): Boolean;
+var I, N: Int;
+begin
+  Result := False;
+  if FSealed then Exit;
+  I := 0;
+  while I < Length(WireProtocols) do
+  begin
+    N := Byte(WireProtocols[I]);
+    if (N = 0) or (I + N + 1 > Length(WireProtocols)) then Exit;
+    I := I + N + 1;
+  end;
+  if FIsServer then
+  begin
+    FAlpn := WireProtocols;
+    c_SSL_CTX_set_alpn_select_cb(FCtx, Pointer(@SelectAlpn), Pointer(Self));
+  end
+  else
+  begin
+    if Int32(r_SSL_CTX_set_alpn_protos(FCtx, Pointer(WireProtocols), Length(WireProtocols))) <> 0 then Exit;
+    FAlpn := WireProtocols;
+  end;
+  Result := True;
+end;
+
+function TOpenSSLTlsContext.ConfigureHttp2: Boolean;
+begin
+  Result := False;
+  if FSealed then Exit;
+  if (not FIsServer) and (not FVerifyPeer) then Exit;
+  { SSL_CTRL_SET_MIN_PROTO_VERSION, TLS1_2_VERSION }
+  if r_SSL_CTX_ctrl(FCtx, 123, $0303, nil) <> 1 then Exit;
+  { Disable compression and TLS 1.2 renegotiation. }
+  r_SSL_CTX_set_options(FCtx, $40020000);
+  { TLS 1.2 suites permitted by HTTP/2: forward-secret AEAD only. }
+  if Int32(r_SSL_CTX_set_cipher_list(FCtx,
+    PChar('ECDHE+AESGCM:ECDHE+CHACHA20:DHE+AESGCM:DHE+CHACHA20'))) <> 1 then Exit;
+  Result := True;
+end;
+
+function TOpenSSLTlsContext.ConfigureStepLimits(const Limits: TTlsStepLimits): Boolean;
+begin
+  Result := False;
+  if FSealed then Exit;
+  if (Limits.CiphertextInput < 18432) or (Limits.CiphertextOutput < 18432) or
+     (Limits.RetryPlaintext < 1) or (Limits.RetryPlaintext > 16384) then Exit;
+  FStepLimits := Limits;
+  Result := True;
+end;
+
+procedure TOpenSSLTlsContext.Seal;
+begin
+  FSealed := True;
+end;
+
+function TOpenSSLTlsContext.NewStepConn(const AHostName: string): TTlsConn;
+var
+  Ssl, InSsl, InApp, OutSsl, OutApp: Pointer;
+  Conn: TOpenSSLTlsConn;
+begin
+  Result := nil;
+  if not FSealed then Exit;
+  if (not FIsServer) and FVerifyPeer and (AHostName = '') then Exit;
+  Ssl := c_SSL_new(FCtx);
+  if Ssl = nil then Exit;
+  InSsl := nil; InApp := nil; OutSsl := nil; OutApp := nil;
+  if Int32(r_BIO_new_bio_pair(@InSsl, FStepLimits.CiphertextInput,
+       @InApp, FStepLimits.CiphertextInput)) <> 1 then
+  begin c_SSL_free(Ssl); Exit; end;
+  if Int32(r_BIO_new_bio_pair(@OutSsl, FStepLimits.CiphertextOutput,
+       @OutApp, FStepLimits.CiphertextOutput)) <> 1 then
+  begin c_BIO_free(InSsl); c_BIO_free(InApp); c_SSL_free(Ssl); Exit; end;
+  if (not FIsServer) and (AHostName <> '') then
+  begin
+    if (SSL_set_tlsext_host_name(Ssl, PChar(AHostName)) <> 1) or
+       (c_SSL_set1_host(Ssl, PChar(AHostName)) <> 1) then
+    begin
+      c_BIO_free(InSsl); c_BIO_free(InApp);
+      c_BIO_free(OutSsl); c_BIO_free(OutApp);
+      c_SSL_free(Ssl); Exit;
+    end;
+  end;
+  Conn := TOpenSSLTlsConn.Create(Ssl, -1, FIsServer);
+  c_SSL_set_bio(Ssl, InSsl, OutSsl);
+  Conn.FRbio := InApp;
+  Conn.FWbio := OutApp;
+  Conn.FContext := Self;
+  Conn.FStepMode := True;
+  Conn.FStepLimits := FStepLimits;
+  Conn.FStepTerminal := tssProgress;
+  Result := Conn;
+end;
+
+function TOpenSSLTlsConn.SelectedProtocol: string;
+var P: Pointer; N: UInt32;
+begin
+  P := nil; N := 0;
+  if FSsl <> nil then c_SSL_get0_alpn_selected(FSsl, @P, @N);
+  if N = 0 then Exit('');
+  Result := BytesToString(P, N);
+end;
+
+procedure TOpenSSLTlsConn.SnapshotPending(var State: TTlsStepResult);
+const BIO_CTRL_PENDING = 10; BIO_CTRL_WPENDING = 13;
+begin
+  State.PendingCiphertext := Int(r_BIO_ctrl(FWbio, BIO_CTRL_PENDING, 0, nil));
+  { FRbio is the writer of the input BIO pair. Read-side pending on this
+    endpoint would measure the reverse direction. }
+  State.PendingCiphertextInput := Int(r_BIO_ctrl(FRbio, BIO_CTRL_WPENDING, 0, nil));
+  State.PendingPlaintext := Int(Int32(r_SSL_pending(FSsl)));
+  State.PendingRetryPlaintext := Length(FRetry);
+  State.RetryPending := State.PendingRetryPlaintext > 0
+end;
+
+function TOpenSSLTlsConn.Step(const Request: TTlsStepRequest): TTlsStepResult;
+var N, Rc, Err, Cap: Int; Buf: Pointer; Progress, Attempted: Boolean;
+begin
+  Result.Status := tssWouldBlock;
+  Result.HandshakeComplete := FHandshakeDone;
+  Result.CiphertextConsumed := 0;
+  Result.PlaintextConsumed := 0;
+  Result.Ciphertext := '';
+  Result.Plaintext := '';
+  Result.PendingCiphertext := 0;
+  Result.PendingCiphertextInput := 0;
+  Result.PendingRetryPlaintext := 0;
+  Result.PendingPlaintext := 0;
+  Result.WantRead := False;
+  Result.WantWrite := False;
+  Result.RetryPending := FRetry <> '';
+  Result.Error := '';
+  if (not FStepMode) or (FSsl = nil) then
+  begin Result.Status := tssFatal; Result.Error := 'not a step session'; Exit; end;
+  if (Request.MaxCiphertextOutput < 0) or (Request.MaxPlaintextOutput < 0) then
+  begin SnapshotPending(Result); Result.Status := tssFatal; Result.Error := 'negative output capacity'; Exit; end;
+  if (FStepTerminal = tssFatal) or
+     ((FStepTerminal = tssClosed) and (Request.Operation <> tsoShutdown)) then
+  begin
+    N := Int(r_BIO_ctrl(FWbio, 10, 0, nil));
+    if N > Request.MaxCiphertextOutput then N := Request.MaxCiphertextOutput;
+    if N > 0 then
+    begin
+      Buf := GetMem(N);
+      try
+        Rc := c_BIO_read(FWbio, Buf, N);
+        if Rc > 0 then Result.Ciphertext := BytesToString(Buf, Rc);
+      finally FreeMem(Buf); end;
+    end;
+    SnapshotPending(Result);
+    Result.WantWrite := Result.PendingCiphertext > 0;
+    Result.Status := FStepTerminal;
+    Result.Error := FStepError;
+    Exit;
+  end;
+  Progress := False;
+  { With zero output capacity, do not advance SSL or accept input. }
+  if Request.MaxCiphertextOutput > 0 then
+  begin
+    N := Length(Request.Ciphertext);
+    Cap := Int(r_BIO_ctrl(FRbio, 140, 0, nil));
+    if N > Cap then N := Cap;
+    if N > 0 then
+    begin
+      Rc := c_BIO_write(FRbio, Pointer(Request.Ciphertext), N);
+      if Rc > 0 then begin Result.CiphertextConsumed := Rc; Progress := True; end;
+    end;
+    if Request.TransportEOF and (Result.CiphertextConsumed = Length(Request.Ciphertext)) and not FStepEOF then
+    begin r_BIO_ctrl(FRbio, 142, 0, nil); FStepEOF := True; Progress := True; end;
+    if not FStepStarted then
+    begin
+      if FServer then c_SSL_set_accept_state(FSsl) else c_SSL_set_connect_state(FSsl);
+      FStepStarted := True;
+    end;
+    Rc := 0;
+    Attempted := False;
+    if (FRetry <> '') and (Request.Operation <> tsoWrite) then
+    begin
+      Result.Status := tssFatal;
+      Result.Error := 'pending TLS write requires retry';
+      SnapshotPending(Result);
+      FStepError := Result.Error;
+      FStepTerminal := tssFatal;
+      Exit;
+    end;
+    case Request.Operation of
+      tsoHandshake: if not FHandshakeDone then
+        begin Attempted := True; Rc := c_SSL_do_handshake(FSsl); if Rc = 1 then FHandshakeDone := True; end;
+      tsoRead:
+        if Request.MaxPlaintextOutput > 0 then
+        begin
+          Attempted := True;
+          N := Request.MaxPlaintextOutput;
+          if N > 16384 then N := 16384;
+          Buf := GetMem(N);
+          try
+            Rc := c_SSL_read(FSsl, Buf, N);
+            if Rc > 0 then Result.Plaintext := BytesToString(Buf, Rc);
+          finally FreeMem(Buf); end;
+        end;
+      tsoWrite:
+        begin
+          if (FRetry = '') and (Length(Request.Plaintext) > 0) then
+          begin
+            N := Length(Request.Plaintext);
+            if N > FStepLimits.RetryPlaintext then N := FStepLimits.RetryPlaintext;
+            FRetry := Copy(Request.Plaintext, 0, N);
+            Result.PlaintextConsumed := N;
+            Progress := True;
+          end;
+          if FRetry <> '' then
+          begin
+            Attempted := True;
+            Rc := c_SSL_write(FSsl, Pointer(FRetry), Length(FRetry));
+            if Rc > 0 then FRetry := '';
+          end;
+        end;
+      tsoShutdown: begin Attempted := True; Rc := c_SSL_shutdown(FSsl); end;
+    end;
+    if Attempted and (Rc > 0) then
+    begin
+      Progress := True;
+      if Request.Operation = tsoShutdown then FStepTerminal := tssClosed;
+    end
+    else if Attempted then
+    begin
+      if (Request.Operation = tsoShutdown) and (Rc = 0) then Result.WantRead := True
+      else
+      begin
+        Err := c_SSL_get_error(FSsl, Rc);
+        if Err = SSL_ERROR_WANT_READ then Result.WantRead := True
+        else if Err = SSL_ERROR_WANT_WRITE then Result.WantWrite := True
+        else if Err = SSL_ERROR_ZERO_RETURN then FStepTerminal := tssClosed
+        else begin FStepTerminal := tssFatal; FStepError := 'TLS operation failed or transport truncated'; Result.Error := FStepError; end;
+      end;
+    end;
+    N := Int(r_BIO_ctrl(FWbio, 10, 0, nil));
+    if N > Request.MaxCiphertextOutput then N := Request.MaxCiphertextOutput;
+    if N > 0 then
+    begin
+      Buf := GetMem(N);
+      try
+        Rc := c_BIO_read(FWbio, Buf, N);
+        if Rc > 0 then begin Result.Ciphertext := BytesToString(Buf, Rc); Progress := True; end;
+      finally FreeMem(Buf); end;
+    end;
+  end;
+  SnapshotPending(Result);
+  Result.HandshakeComplete := FHandshakeDone;
+  if (Result.PendingCiphertext > 0) or (Request.MaxCiphertextOutput = 0) then Result.WantWrite := True;
+  if FStepTerminal in [tssClosed, tssFatal] then Result.Status := FStepTerminal
+  else if Progress then Result.Status := tssProgress;
+end;
+
 { ---------------------------------------------------------------------------
   TOpenSSLProvider
   --------------------------------------------------------------------------- }
@@ -1048,6 +1461,7 @@ begin
   else
     c_SSL_CTX_set_verify(Ctx, SSL_VERIFY_NONE, nil);
   Result := TOpenSSLTlsContext.Create(Ctx, False);
+  Result.FVerifyPeer := AVerify;
 end;
 
 function TOpenSSLProvider.CreateServerContext(const ACertPemPath, AKeyPemPath: string): TTlsContext;

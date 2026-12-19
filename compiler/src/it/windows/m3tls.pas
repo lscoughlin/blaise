@@ -14,10 +14,12 @@ function sprintf(ABuffer: Pointer; AFormat: PChar): Int32; varargs; external 'ms
 const
   FmtLine = '%s %d'#13#10;
 
+{ [NativeTLS]: the PE TLS-index sequence under test.  A fibre-local threadvar
+  needs runtime.context, which the stand-in runtime does not have. }
 threadvar
-  Seeded: Int64 = 40;
-  Counter: Int64;
-  Big: array[0..999] of Int64;
+  [NativeTLS] Seeded: Int64 = 40;
+  [NativeTLS] Counter: Int64;
+  [NativeTLS] Big: array[0..999] of Int64;
 
 var
   Buf: array[0..255] of Byte;

@@ -592,6 +592,14 @@ var
   R: TContainerReloc;
 begin
   Sec := GetSection(ASection);
+  { A TLS-offset reference to a symbol defined elsewhere (the generated
+    %fs:g_active_ctx@tpoff of a fibre-local threadvar access, or any native
+    threadvar of another object): an undefined symbol must be typed STT_TLS,
+    as GNU as types it, or GNU ld rejects the relocation against a non-TLS
+    symbol (--linker external).  A defined symbol keeps its own type. }
+  if (ARType = crkTPOFF32) and (ASymIndex >= 0) and
+     (ASymIndex < FSymbols.Count) and FSymbols.Get(ASymIndex).IsExtern then
+    FSymbols.Get(ASymIndex).SType := cstTLS;
   R.Offset   := AOffset;
   R.SymIndex := ASymIndex;
   R.RType    := ARType;

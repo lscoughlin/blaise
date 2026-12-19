@@ -66,13 +66,9 @@ type
       not semantically imported (and thus are absent from PrebuiltObjectPaths
       and the source-compiled unit set).  Caller links these too. }
     property LinkOnlyObjects:     TStringList read FLinkOnlyObjects;
-    { Names of impl-only dependencies that HAVE an initialization section, in
-      dependency order (deepest first).  These units are linked but never
-      semantically imported, so nothing else registers them — without this the
-      caller emits their object yet never calls <Unit>_init, and the unit's
-      globals stay nil.  Objects[I] is non-nil when the unit also has a
-      finalization section. }
-    property LinkOnlyInitUnits:   TStringList read FLinkOnlyInitUnits;
+    { Retain dependency edges and init/fini flags for the driver even when
+      a cached unit is linked without importing its symbols. }
+    property LinkOnlyIfaces:      TObjectList read FLinkOnlyIfaces;
     { Libraries the impl-only dependencies bind with external 'lib' (their
       .bif LinkLibs), one entry per (library, unit); LinkLibOwners names the
       unit, so the caller can tell user-bound libraries from RTL-owned ones,
@@ -82,6 +78,8 @@ type
     property LinkOnlyLibs:        TStringList read FLinkOnlyLibs;
     { The unit each LinkOnlyLibs entry came from; parallel to LinkOnlyLibs. }
     property LinkOnlyLibOwners:   TStringList read FLinkOnlyLibOwners;
+    { Optional source provider for in-memory unit overlays. }
+    property SourceProvider:      ISourceProvider read FSourceProvider write FSourceProvider;
   private
     FSearchPaths:          TStringList;  { not owned }
     FDefines:              TStringList;  { not owned — conditional symbols for each unit's lexer }
@@ -112,11 +110,10 @@ type
                                            imported (see CollectLinkOnlyObject) }
     FLinkOnlySeen:         TStringList;  { unit names already visited by the
                                            link-only collector — cycle guard }
-    FLinkOnlyInitUnits:    TStringList;  { impl-only deps with an initialization
-                                           section; Objects[I] non-nil when the
-                                           unit also has a finalization one }
+    FLinkOnlyIfaces:       TObjectList;  { owned TUnitInterface }
     FLinkOnlyLibs:         TStringList;  { (library, owning unit) pairs of }
     FLinkOnlyLibOwners:    TStringList;  { the impl-only deps; parallel lists }
+    FSourceProvider:       ISourceProvider;
     { Sort FPrebuiltIfaces / FPrebuiltObjectPaths so a unit follows every unit
       it uses from EITHER section, so $main calls the inits in an order where
       a unit's dependencies are already initialised.  See the implementation
@@ -201,43 +198,93 @@ begin
   if AName = '' then Exit;
   Target := LowerCase(AName + AExt);
 
-  for I := 0 to FSearchPaths.Count - 1 do
+  if FSearchPaths <> nil then
   begin
-    Base := IncludeTrailingPathDelimiter(FSearchPaths.Strings[I]);
-
-    { Fast path: the two spellings that cover almost every real lookup — the
-      all-lowercase Blaise convention and the name exactly as written.  These
-      cost one stat each and skip reading the directory entirely. }
-    Path := Base + LowerCase(AName) + AExt;
-    if FileExists(Path) then Exit(Path);
-    Path := Base + AName + AExt;
-    if FileExists(Path) then Exit(Path);
-
-    { Slow path: Pascal identifiers are case-insensitive, so a file whose name
-      differs from the uses-clause spelling only in case is still the unit we
-      want (GH #194) — e.g. `uses uTeSt2` must find UTest2.pas.  There are
-      2^N such spellings, so guessing cannot work: read the directory and
-      compare case-insensitively.  Only reached when the two cheap probes
-      miss, which on a conventional tree is the not-found case. }
-    Ents  := ListDir(ExcludeTrailingPathDelimiter(Base));
-    Start := 0;
-    while Start <= Length(Ents) - 1 do
+    for I := 0 to FSearchPaths.Count - 1 do
     begin
-      NL := StrPos(#10, StrCopyTail(Ents, Start));
-      if NL < 0 then
+      Base := IncludeTrailingPathDelimiter(FSearchPaths.Strings[I]);
+
+      { When a SourceProvider overlay is attached, check it before disk for
+        both exact-case and all-lowercase spellings in this search directory. }
+      if FSourceProvider <> nil then
       begin
-        Ent   := StrCopyTail(Ents, Start);
-        Start := Length(Ents)
-      end
-      else
-      begin
-        Ent   := StrCopyFrom(Ents, Start, NL);
-        Start := Start + NL + 1
+        Path := Base + AName + AExt;
+        if FSourceProvider.SourceExists(Path) then
+        begin
+          Result := Path;
+          Exit;
+        end;
+        Path := Base + LowerCase(AName) + AExt;
+        if FSourceProvider.SourceExists(Path) then
+        begin
+          Result := Path;
+          Exit;
+        end;
       end;
-      if (Ent <> '') and (LowerCase(Ent) = Target) then
-        Exit(Base + Ent)
-    end
-  end
+
+      { Fast path: the two spellings that cover almost every real lookup — the
+        all-lowercase Blaise convention and the name exactly as written.  These
+        cost one stat each and skip reading the directory entirely. }
+      Path := Base + LowerCase(AName) + AExt;
+      if FileExists(Path) then
+      begin
+        Result := Path;
+        Exit;
+      end;
+      Path := Base + AName + AExt;
+      if FileExists(Path) then
+      begin
+        Result := Path;
+        Exit;
+      end;
+
+      { Slow path: Pascal identifiers are case-insensitive, so a file whose name
+        differs from the uses-clause spelling only in case is still the unit we
+        want (GH #194) — e.g. `uses uTeSt2` must find UTest2.pas.  There are
+        2^N such spellings, so guessing cannot work: read the directory and
+        compare case-insensitively.  Only reached when the two cheap probes
+        miss, which on a conventional tree is the not-found case. }
+      Ents  := ListDir(ExcludeTrailingPathDelimiter(Base));
+      Start := 0;
+      while Start <= Length(Ents) - 1 do
+      begin
+        NL := StrPos(#10, StrCopyTail(Ents, Start));
+        if NL < 0 then
+        begin
+          Ent   := StrCopyTail(Ents, Start);
+          Start := Length(Ents)
+        end
+        else
+        begin
+          Ent   := StrCopyFrom(Ents, Start, NL);
+          Start := Start + NL + 1
+        end;
+        if (Ent <> '') and (LowerCase(Ent) = Target) then
+        begin
+          Result := Base + Ent;
+          Exit;
+        end;
+      end
+    end;
+  end;
+
+  { Bare-name fallback in SourceProvider when FSearchPaths is empty or the
+    unit was not found under any search directory. }
+  if FSourceProvider <> nil then
+  begin
+    Path := AName + AExt;
+    if FSourceProvider.SourceExists(Path) then
+    begin
+      Result := Path;
+      Exit;
+    end;
+    Path := LowerCase(AName) + AExt;
+    if FSourceProvider.SourceExists(Path) then
+    begin
+      Result := Path;
+      Exit;
+    end;
+  end;
 end;
 
 function TUnitLoader.Locate(const AName: string): string;
@@ -313,6 +360,13 @@ begin
   SrcPath := Locate(AName);
   if SrcPath <> '' then
   begin
+    { Never trust a cached .o/.bif from disk when an in-memory SourceProvider
+      overlay supplies this unit's source. }
+    if (FSourceProvider <> nil) and FSourceProvider.SourceExists(SrcPath) then
+    begin
+      Result := False;
+      Exit;
+    end;
     { Source available — hash decides.  An empty SourceHash on the
       iface means it was written before this format extension; treat
       as a forced miss so the source-compile path takes over. }
@@ -417,18 +471,22 @@ end;
 function TUnitLoader.LoadOne(const APath: string): TUnit;
 var
   SL: TStringList;
+  Content: string;
+  Ok: Boolean;
   L:  TLexer;
   P:  TParser;
 begin
-  SL := TStringList.Create();
-  try
-    SL.LoadFromFile(APath);
-    L := TLexer.Create(SL.Text, APath);
-    { Apply the same -d/--define symbols the main program got, so IFDEF
-      directives resolve consistently across the program and all its units.
-      TLexer.ApplyDefines owns the OS/CPU-replacement rule (a cross --target's
-      symbol must displace the host-seeded one), so the loader, the driver and
-      the cache-staleness hash all go through it and cannot drift. }
+  Ok := False;
+  if FSourceProvider <> nil then
+  begin
+    if FSourceProvider.SourceExists(APath) then
+      Ok := FSourceProvider.ReadSource(APath, Content);
+  end;
+
+  if Ok then
+  begin
+    L := TLexer.Create(Content, APath);
+    L.SourceProvider := FSourceProvider;
     L.ApplyDefines(FDefines);
     try
       P := TParser.Create(L);
@@ -441,8 +499,29 @@ begin
     finally
       L.Free();
     end;
-  finally
-    SL.Free();
+  end
+  else
+  begin
+    SL := TStringList.Create();
+    try
+      SL.LoadFromFile(APath);
+      L := TLexer.Create(SL.Text, APath);
+      L.SourceProvider := FSourceProvider;
+      L.ApplyDefines(FDefines);
+      try
+        P := TParser.Create(L);
+        try
+          Result := P.ParseUnit();
+          Result.SourceFile := APath;
+        finally
+          P.Free();
+        end;
+      finally
+        L.Free();
+      end;
+    finally
+      SL.Free();
+    end;
   end;
 end;
 
@@ -488,7 +567,7 @@ begin
       Exit;
     end;
     { Recurse FIRST so this dep's own dependencies are linked — and recorded
-      for init — ahead of it.  The recursion is what makes FLinkOnlyInitUnits
+      for init — ahead of it.  The recursion is what makes the link-only list
       dependency-ordered: a unit is appended only after everything it uses. }
     for I := 0 to Iface.UsedUnits.Count - 1 do
       CollectLinkOnlyObject(Iface.UsedUnits.Strings[I]);
@@ -512,23 +591,8 @@ begin
       FLinkOnlyLibs.Add(Iface.LinkLibs.Strings[I]);
       FLinkOnlyLibOwners.Add(AName);
     end;
-    { An impl-only dep is LINKED but never semantically imported, so no other
-      path registers its <Unit>_init.  Record it here or the object ships with
-      an initialization section that is never called — the unit's globals stay
-      nil and the first use segfaults with no compile- or link-time
-      diagnostic.  (This is what broke BlaiseGuard: every rule unit impl-uses
-      Guard.Rules, whose initialization creates the GRules list.) }
-    if Iface.HasInitialization then
-      if FLinkOnlyInitUnits.IndexOf(AName) < 0 then
-      begin
-        { Objects[] carries the fini flag: non-nil = also has a finalization
-          section.  Any non-nil pointer works as the marker; the list itself
-          is non-owning (raw untyped slots, see TStringList.Objects). }
-        if Iface.HasFinalization then
-          FLinkOnlyInitUnits.AddObject(AName, Pointer(Self))
-        else
-          FLinkOnlyInitUnits.AddObject(AName, nil);
-      end;
+    FLinkOnlyIfaces.Add(Iface);
+    Iface := nil;
   finally
     Iface.Free();
   end;
@@ -608,6 +672,8 @@ function TUnitLoader.SourceHashOf(const AName: string): string;
 var
   Idx:     Int;
   SrcPath: string;
+  Text:    string;
+  Ok:      Boolean;
 begin
   for Idx := 0 to FHashMemo.Count - 1 do
     if SameText(DepPairName(FHashMemo.Strings[Idx]), AName) then
@@ -618,10 +684,13 @@ begin
   if SrcPath <> '' then
   begin
     try
-      { Must match the writer (WriteUnitInterfaceToFile) exactly — same
-        helper, same defines — or the two disagree about which IFDEF
-        branches, and so which embedded files, are live. }
-      Result := SourceFileHash(SrcPath, FDefines);
+      Ok := False;
+      if (FSourceProvider <> nil) and FSourceProvider.SourceExists(SrcPath) then
+        Ok := FSourceProvider.ReadSource(SrcPath, Text);
+      if Ok then
+        Result := SourceHashWithEmbeds(Text, SrcPath, FDefines)
+      else
+        Result := SourceFileHash(SrcPath, FDefines);
     except
       Result := '';
     end;
@@ -714,6 +783,7 @@ end;
 
 function TUnitLoader.WouldRecompileFromSource(const AName: string): Boolean;
 var
+  SrcPath: string;
   ObjPath: string;
   Iface:   TUnitInterface;
 begin
@@ -728,12 +798,32 @@ begin
     settled, so its recorded outcome is used instead of re-probing. }
   Result := False;
   if IsBuiltin(AName) then Exit;
-  if FSourceLoadedNames.IndexOf(AName) >= 0 then Exit(True);
-  if FLoadedNames.IndexOf(AName) >= 0 then Exit(False);
+  if FSourceLoadedNames.IndexOf(AName) >= 0 then
+  begin
+    Result := True;
+    Exit;
+  end;
+  if FLoadedNames.IndexOf(AName) >= 0 then
+  begin
+    Result := False;
+    Exit;
+  end;
+
+  SrcPath := Locate(AName);
+  if (FSourceProvider <> nil) and (SrcPath <> '') and
+     FSourceProvider.SourceExists(SrcPath) then
+  begin
+    Result := True;
+    Exit;
+  end;
 
   { No source to recompile from — whatever cache exists is the only option,
     exactly as the cached-iface path concludes. }
-  if Locate(AName) = '' then Exit(False);
+  if SrcPath = '' then
+  begin
+    Result := False;
+    Exit;
+  end;
 
   ObjPath := LocateObject(AName);
   if ObjPath = '' then Exit(True);   { source but no object — must compile it }
@@ -751,6 +841,7 @@ procedure TUnitLoader.LoadTransitive(const AName: string);
 var
   Path:       string;
   ObjPath:    string;
+  HasOverlay: Boolean;
   Iface:      TUnitInterface;
   U:          TUnit;
   I:          Int;
@@ -773,14 +864,27 @@ begin
     Exit;
   end;
 
+  { When a SourceProvider overlay supplies this unit, always parse from the
+    overlay and never reuse a stale cached .o/.bif from disk. }
+  HasOverlay := False;
+  Path := '';
+  if FSourceProvider <> nil then
+  begin
+    Path := Locate(AName);
+    if (Path <> '') and FSourceProvider.SourceExists(Path) then
+      HasOverlay := True;
+  end;
+
   { Auto-discovery: prefer a pre-built '<name>.o' on the search path
     when it carries an embedded iface section.  The .o + embedded
     .bif are inseparable, so no mismatch risk.  When found, recurse
     into the iface's UsedUnits (which the .bif carries) instead of
     parsing the .pas. }
-  ObjPath := LocateObject(AName);
-  if ObjPath <> '' then
+  if not HasOverlay then
   begin
+    ObjPath := LocateObject(AName);
+    if ObjPath <> '' then
+    begin
     Iface := LoadIfaceFromObject(ObjPath);
     if Iface <> nil then
     begin
@@ -888,9 +992,10 @@ begin
       if Iface <> nil then
         Exit;   { cached path taken — done.  Otherwise fall through to source. }
     end;
+    end;
+    Path := Locate(AName);
   end;
 
-  Path := Locate(AName);
   if Path = '' then
     raise EUnitNotFound.Create(Format(
       'Unit ''%s'' not found in search paths', [AName]));
@@ -962,7 +1067,7 @@ begin
   FLinkOnlyObjects     := TStringList.Create();
   FLinkOnlyObjects.CaseSensitive := False;
   FLinkOnlySeen        := TStringList.Create();
-  FLinkOnlyInitUnits   := TStringList.Create();
+  FLinkOnlyIfaces      := TObjectList.Create(True);
   FLinkOnlyLibs        := TStringList.Create();
   FLinkOnlyLibOwners   := TStringList.Create();
   FLinkOnlySeen.CaseSensitive := False;
@@ -973,7 +1078,7 @@ begin
   FLinkOnlySeen.Free();
   FLinkOnlyLibOwners.Free();
   FLinkOnlyLibs.Free();
-  FLinkOnlyInitUnits.Free();
+  FLinkOnlyIfaces.Free();
   FLinkOnlyObjects.Free();
   FPrebuiltObjectPaths.Free();
   FPrebuiltIfaces.Free();

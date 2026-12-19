@@ -28,7 +28,7 @@ unit async.reactor;
 interface
 
 uses
-  SysUtils;
+  SysUtils, runtime.atomic, runtime.thread;
 
 type
   { What a fiber is waiting for on an fd. }
@@ -74,8 +74,16 @@ type
   end;
 
 { The process-wide reactor, lazily created on first use (GetReactor).  Selected
-  at scheduler startup, like GRtlPlatform. }
+  at scheduler startup, like GRtlPlatform.  Thread-safe: creation runs under an
+  init lock, so concurrent first calls from several worker threads all get the
+  ONE reactor (a second reactor would never be polled, stranding the fds
+  registered with it).  The reactor is never destroyed once created. }
 function GetReactor: TReactor;
+
+{ TEST HOOK: forget the global reactor so the next GetReactor runs the first-use
+  path again.  Only valid while no scheduler pool is running and no fd is
+  registered; returns False (and does nothing) when the reactor holds fds. }
+function ReactorResetForTest: Boolean;
 
 { Number of fds currently registered with the global reactor.  0 when the
   reactor was never created, so a purely CPU-bound workload never pays for it. }
@@ -139,6 +147,15 @@ begin
     GReactorState.Store(RS_READY, moRelease);
   end;
   Result := GReactor;
+end;
+
+function ReactorResetForTest: Boolean;
+begin
+  if (GReactor <> nil) and (GReactor.FdCount() <> 0) then
+    Exit(False);
+  GReactor := nil;
+  GReactorState.Store(RS_NONE, moRelease);
+  Result := True;
 end;
 
 function ReactorFdCount: Int;

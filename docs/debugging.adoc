@@ -108,6 +108,65 @@ the definition was silently skipped during emission, and the linker binds the
 reference to an invalid address.  See the `DefineOwningUnit` guard in
 `EmitClassSection`.
 
+== What `--debug-opdf` emits for a `threadvar`
+
+A `threadvar` is *fibre-local* by default: one slot per fibre, not one per OS
+thread (`runtime-abi.adoc`).  A variable declared `[NativeTLS]` stays per OS
+thread.  `--debug-opdf` publishes the two kinds differently, because the
+address of a fibre-local variable depends on which fibre is running.
+
+[cols="2,3,3",options="header"]
+|===
+|Declaration |x86-64 (ELF, PE) |arm64 (Mach-O)
+
+|fibre-local (default)
+|One `recGlobalVarEx` (record type 26), `LocationExpr = 6`.  `LocationData` is the 8-byte link-time address of the variable's own symbol in `.tdata` or `.tbss`.  No `recGlobalVar`.
+|One `recGlobalVarEx`, `LocationExpr = 6`.  `LocationData` is the address of the storage label `_ts_<sym>` in `__thread_data` or `__thread_bss`, never the TLV descriptor (dyld repacks descriptors).  No `recGlobalVar`.
+
+|`[NativeTLS]`
+|The old `recGlobalVar` with the symbol's template address.
+|No record: the variable is a Mach-O TLV with no plain storage symbol.
+|===
+
+`<sym>` is the symbol the backend uses: the declaring unit's mangled prefix
+plus the name (`name-mangling.adoc`), bare for the program and for the RTL
+units.  The record's `LocationData` is not an address to read.  A debugger
+computes the variable's address as `SlotBlock(fibre) + (LocationData -
+TlsTemplateAddr)`, with the slot block taken from the fibre table
+(`runtime-abi.adoc`, "How pdr resolves a fibre-local variable") and
+`TlsTemplateAddr` from the table locator.
+
+The *table locator* (`recFibreTable`, record type 27) is written once, by the
+program object, when the program links the fibre table (`runtime.fibretable`,
+which `async.fibers` and `async.fibers.context` use).  It carries the link-time addresses of
+`g_fibre_table`, `g_thread_table`, the context-switch leaf `_FiberSwap` (0
+when `async.fibers.context` is not linked) and `__tls_template_start`, a symbol
+the linker defines at the first byte of the TLS template (0 when the program
+has no `threadvar`).  On macOS the same symbols carry the platform underscore,
+and the two tables are `_g_g_fibre_table` and `_g_g_thread_table` because the
+arm64 backend names every global `_g_` plus its name.  A program that links no
+fibre table has no locator, so a debugger cannot resolve a fibre-local
+variable in it and reports the variable as unavailable.
+
+The OPDF format version stays 2.  The two new record types are additive: a
+`pdr` that predates them skips both records and therefore omits fibre-local
+variables and the fibre information, with no error and no version message.
+Rebuild `pdr` from a tree that has them (`recGlobalVarEx = 26`,
+`recFibreTable = 27`).
+
+To check what a build published, dump the section with `opdf_dump` from the
+opdebugger repository:
+
+[source,bash]
+----
+blaise --source prog.pas --output prog --debug-opdf
+opdf_dump -v prog | grep -A1 'GlobalVarEx\|FibreTable ('
+----
+
+Each fibre-local variable shows `LocExpr=FibreLocal` and the template address.
+The `FibreTable` line shows the four locator addresses; the difference between
+a variable's `LocData` and `TlsTemplate` is its offset inside a slot block.
+
 == Self-hosting crashes
 
 Run the failing compiler stage under GDB with ASLR disabled:

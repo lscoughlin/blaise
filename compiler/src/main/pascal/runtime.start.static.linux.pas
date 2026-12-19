@@ -28,6 +28,13 @@ unit runtime.start.static.linux;
 //     [ TLS block: memsz bytes ][ TCB: 8-byte self-pointer ]
 //   tp = block + memsz_aligned ; %fs = tp ; *(void**)tp = tp.
 
+//
+// Also provides getauxval for this libc-free build: _BlaiseStartC keeps the
+// auxv pointer, and the layout seam's _TlsTemplate (rtl.platform.layout.linux)
+// reads AT_PHDR, AT_PHENT and AT_PHNUM through it to find PT_TLS, as it does
+// through libc in a dynamic build.  runtime.context copies that template into
+// each slot context (docs/runtime-abi.adoc).
+
 interface
 
 uses
@@ -49,6 +56,12 @@ var
   followed by the TCB self-pointer.  Returns nil when the program has no TLS. }
 function BuildThreadTLS: Pointer;
 
+{ libc's getauxval for the --static build, which has no libc to supply it:
+  the value of the kernel auxv entry AType, or 0 when absent.  The layout
+  seam's _TlsTemplate reads AT_PHDR, AT_PHENT and AT_PHNUM through it, the same
+  call a dynamic build makes into libc. }
+function getauxval(AType: UInt64): UInt64;
+
 { Unmap a TLS block created by BuildThreadTLS, given the thread pointer it
   returned.  Used to reclaim the block when thread creation fails after the TLS
   was built (the offset from TP back to the mmap base is the same alignment math
@@ -56,6 +69,10 @@ function BuildThreadTLS: Pointer;
 procedure FreeThreadTLS(ATp: Pointer);
 
 implementation
+
+var
+  { The auxv the kernel gave _start (see _BlaiseStartC); nil before it runs. }
+  GAuxv: Pointer;
 
 type
   PPointer = ^Pointer;
@@ -207,6 +224,28 @@ begin
   munmap(Block, BlockSize);
 end;
 
+function getauxval(AType: UInt64): UInt64;
+var
+  P: PInt64;
+  Tag: Int64;
+begin
+  Result := 0;
+  if GAuxv = nil then Exit;
+  P := PInt64(GAuxv);
+  while True do
+  begin
+    Tag := P^;
+    if Tag = AT_NULL then Break;
+    if UInt64(Tag) = AType then
+    begin
+      P := PInt64(Pointer(PChar(P) + 8));
+      Result := UInt64(P^);
+      Break;
+    end;
+    P := PInt64(Pointer(PChar(P) + 16));
+  end;
+end;
+
 { Call the program's `main(argc, argv)` (emitted by the backend) and return its
   result.  The asm thunk tail-jumps to the bare `main` symbol; argc/argv are
   already in %edi/%rsi (SysV), exactly what main expects. }
@@ -236,6 +275,7 @@ begin
     I := I + 1;
   Auxv := Pointer(PChar(Auxv) + (I + 1) * 8);
 
+  GAuxv := Auxv;
   SetupTLS(Auxv);
 
   Ret := MainTrampoline(Int32(Argc), Argv);

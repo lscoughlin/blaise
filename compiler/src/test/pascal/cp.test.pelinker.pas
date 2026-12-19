@@ -43,6 +43,7 @@ type
       when the link defines the name, unless that definition is a C entry
       (listed with an empty library). }
     procedure TestLink_DefinedCEntry_NotImported;
+    procedure TestLink_InternalReference_CEntryAndFallback;
     procedure TestLink_InternalDefinition_LibraryReferenceImported;
     procedure TestLink_InternalDefinition_LibraryLessReferenceBindsToIt;
     procedure TestLink_CrossObjectCallResolved;
@@ -272,6 +273,46 @@ begin
     'ret' + NL + ImportsAsm('pthread_self', '')]);
   try
     AssertEquals(0, Img.Imports.Count);
+  finally
+    Img.Free();
+  end;
+end;
+
+procedure TPeLinkerTests.TestLink_InternalReference_CEntryAndFallback;
+var
+  Img: TPeImage;
+  Text: string;
+  Target: Int64;
+begin
+  { A marked internal call reaches the SysV body of a foreign entry. }
+  Img := LinkAsm([StartRet + 'call __blaise_internal_example' + NL,
+    '.text' + NL + '.globl example' + NL + 'example:' + NL + 'nop' + NL +
+    '.globl example.cbody' + NL + 'example.cbody:' + NL + 'ret' + NL +
+    ImportsAsm('example', '')]);
+  try
+    Text := Img.ReadRva(TextRvaOf(Img), Img.Sections[0].VirtualSize);
+    Target := TextRvaOf(Img) + 6 + Rel32(Text, 2);
+    AssertEquals('internal body', $C3, StrAt(Img.ReadRva(Target, 1), 0));
+  finally
+    Img.Free();
+  end;
+  { Ordinary internal definitions and cdecl entries without a body fall back. }
+  Img := LinkAsm([StartRet + 'call __blaise_internal_plain' + NL,
+    '.text' + NL + '.globl plain' + NL + 'plain:' + NL + 'ret' + NL]);
+  try
+    Text := Img.ReadRva(TextRvaOf(Img), Img.Sections[0].VirtualSize);
+    Target := TextRvaOf(Img) + 6 + Rel32(Text, 2);
+    AssertEquals('ordinary symbol', $C3, StrAt(Img.ReadRva(Target, 1), 0));
+  finally
+    Img.Free();
+  end;
+  Img := LinkAsm([StartRet + 'call __blaise_internal_nobody' + NL,
+    '.text' + NL + '.globl nobody' + NL + 'nobody:' + NL + 'ret' + NL +
+    ImportsAsm('nobody', '')]);
+  try
+    Text := Img.ReadRva(TextRvaOf(Img), Img.Sections[0].VirtualSize);
+    Target := TextRvaOf(Img) + 6 + Rel32(Text, 2);
+    AssertEquals('entry without body', $C3, StrAt(Img.ReadRva(Target, 1), 0));
   finally
     Img.Free();
   end;
