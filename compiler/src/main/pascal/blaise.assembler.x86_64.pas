@@ -1469,6 +1469,18 @@ begin
     Exit;
   end;
 
+  { ---- mfence / lfence / sfence ---- 0F AE F0 / E8 / F8 (Sync.Atomics'
+    seq_cst fence is mfence) }
+  if (Mnem = 'mfence') or (Mnem = 'lfence') or (Mnem = 'sfence') then
+  begin
+    CBEmit(CB, $0F); CBEmit(CB, $AE);
+    if Mnem = 'mfence' then CBEmit(CB, $F0)
+    else if Mnem = 'lfence' then CBEmit(CB, $E8)
+    else CBEmit(CB, $F8);
+    Result := CB.Data;
+    Exit;
+  end;
+
   { ---- syscall ---- 0F 05 }
   if Mnem = 'syscall' then
   begin
@@ -1481,6 +1493,20 @@ begin
   if Mnem = 'cpuid' then
   begin
     CBEmit(CB, $0F); CBEmit(CB, $A2);
+    Result := CB.Data;
+    Exit;
+  end;
+
+  { ---- bswapq/bswapl %reg ---- [REX.W/REX.B] 0F C8+r: byte-swap a general
+    register (the big-endian loads of GHASH). }
+  if (Mnem = 'bswapq') or (Mnem = 'bswapl') then
+  begin
+    if (Op1.Kind <> opReg) or Op1.IsXmm or (Op2.Kind <> opNone) then
+      raise EAssembler.Create(Mnem + ': takes one general register');
+    if (Mnem = 'bswapq') or (Op1.Reg >= 8) then
+      CBEmit(CB, MakeRex(Mnem = 'bswapq', False, False, Op1.Reg >= 8));
+    CBEmit(CB, $0F);
+    CBEmit(CB, $C8 + (Op1.Reg and 7));
     Result := CB.Data;
     Exit;
   end;
@@ -1518,6 +1544,56 @@ begin
       CBEmit(CB, MakeModRM(3, 6, Op1.Reg))
     else
       CBEmit(CB, MakeModRM(3, 7, Op1.Reg));
+    Result := CB.Data;
+    Exit;
+  end;
+
+  { ---- crc32b / crc32w / crc32l / crc32q src, %reg (SSE4.2 CRC-32C) ----
+    F2 [REX] 0F 38 F0 /r for a byte source, F1 /r for a 16-, 32- or 64-bit
+    one; crc32w adds the 66 operand-size prefix ahead of F2.  The suffix
+    names the SOURCE width; the destination is a 32-bit register, or a
+    64-bit one (REX.W) for crc32q and, as GAS allows, crc32b. }
+  if (Mnem = 'crc32b') or (Mnem = 'crc32w') or (Mnem = 'crc32l') or
+     (Mnem = 'crc32q') then
+  begin
+    if (Op2.Kind <> opReg) or Op2.IsXmm or
+       not ((Op2.RegW = 32) or (Op2.RegW = 64)) then
+      raise EAssembler.Create(Mnem + ': the destination must be a 32- or ' +
+        '64-bit general register');
+    if ((Mnem = 'crc32q') and (Op2.RegW <> 64)) or
+       (((Mnem = 'crc32w') or (Mnem = 'crc32l')) and (Op2.RegW <> 32)) then
+      raise EAssembler.Create(Mnem + ': the destination must be a 64-bit ' +
+        'register for crc32q and a 32-bit one for crc32w and crc32l');
+    if Op1.Kind = opReg then
+    begin
+      if Op1.IsXmm or
+         ((Mnem = 'crc32b') and (Op1.RegW <> 8)) or
+         ((Mnem = 'crc32w') and (Op1.RegW <> 16)) or
+         ((Mnem = 'crc32l') and (Op1.RegW <> 32)) or
+         ((Mnem = 'crc32q') and (Op1.RegW <> 64)) then
+        raise EAssembler.Create(Mnem + ': the source register width ' +
+          'does not match the suffix');
+    end
+    else if not IsMemLike(Op1) then
+      raise EAssembler.Create(Mnem + ': the source must be a register or ' +
+        'memory operand');
+    if Mnem = 'crc32w' then
+      CBEmit(CB, $66);
+    CBEmit(CB, $F2);
+    if Op1.Kind = opReg then
+      EmitRexIfNeeded(CB, Op2.RegW = 64, Op2.Reg, Op1.Reg,
+        (Mnem = 'crc32b') and NeedsRex8(Op1.Reg, 8))
+    else
+      EmitRexForMem(CB, Op2.RegW = 64, Op2.Reg, Op1, False);
+    CBEmit(CB, $0F); CBEmit(CB, $38);
+    if Mnem = 'crc32b' then
+      CBEmit(CB, $F0)
+    else
+      CBEmit(CB, $F1);
+    if Op1.Kind = opReg then
+      CBEmit(CB, MakeModRM(3, Op2.Reg, Op1.Reg))
+    else
+      EncodeMemOperand(CB, ACtx, Op1, Op2.Reg and 7);
     Result := CB.Data;
     Exit;
   end;
@@ -1929,9 +2005,28 @@ begin
      or (Mnem = 'cvttsd2si') or (Mnem = 'cvttss2si')
      or (Mnem = 'pxor') or (Mnem = 'movdqa') or (Mnem = 'movdqu')
      or (Mnem = 'paddb') or (Mnem = 'pcmpgtb') or (Mnem = 'pcmpeqb')
-     or (Mnem = 'psadbw') or (Mnem = 'pabsb') then
+     or (Mnem = 'psadbw') or (Mnem = 'pabsb')
+     or (Mnem = 'aesenc') or (Mnem = 'aesenclast')
+     or (Mnem = 'aesdec') or (Mnem = 'aesdeclast') or (Mnem = 'aesimc') then
   begin
     Result := EncodeSSE(CB, ACtx, Mnem, Op1, Op2);
+    Exit;
+  end;
+
+  { ---- pclmulqdq $imm8, xmm, xmm  (66 0F 3A 44 /r ib) ----
+    Carry-less multiply of one 64-bit half of each operand (imm8 bit 0
+    picks the destination's, bit 4 the source's) into a 128-bit product. }
+  if Mnem = 'pclmulqdq' then
+  begin
+    if (Op1.Kind = opImm) and (Op2.Kind = opReg) and Op2.IsXmm
+       and (Op3.Kind = opReg) and Op3.IsXmm then
+    begin
+      EmitSSERegReg(CB, $66, False, $3A, $44, Op2.Reg, Op3.Reg);
+      CBEmit(CB, Int32(Op1.Imm) and $FF);
+    end
+    else
+      raise EAssembler.Create('pclmulqdq: unsupported operands');
+    Result := CB.Data;
     Exit;
   end;
 
@@ -2720,6 +2815,12 @@ begin
   else if AMnem = 'psadbw'  then begin Prefix := $66; Opcode1 := $F6; end
   { 3-byte 0F 38 map. }
   else if AMnem = 'pabsb'   then begin Prefix := $66; Opcode1 := $38; Opcode2 := $1C; end
+  { AES-NI: one AES round (66 0F 38 DC..DF) and InvMixColumns (66 0F 38 DB) }
+  else if AMnem = 'aesimc'     then begin Prefix := $66; Opcode1 := $38; Opcode2 := $DB; end
+  else if AMnem = 'aesenc'     then begin Prefix := $66; Opcode1 := $38; Opcode2 := $DC; end
+  else if AMnem = 'aesenclast' then begin Prefix := $66; Opcode1 := $38; Opcode2 := $DD; end
+  else if AMnem = 'aesdec'     then begin Prefix := $66; Opcode1 := $38; Opcode2 := $DE; end
+  else if AMnem = 'aesdeclast' then begin Prefix := $66; Opcode1 := $38; Opcode2 := $DF; end
   else
     raise EAssembler.Create('SSE: unhandled mnemonic: ' + AMnem);
 

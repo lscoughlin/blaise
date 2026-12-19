@@ -22,6 +22,8 @@ type
   TAsmEncodingTests = class(TTestCase)
   private
     function ContainsBytes(const ABuf, APat: string): Boolean;
+    { Asserts that assembling the one line AAsm yields the bytes AHex. }
+    procedure AssertEnc(const AAsm, AHex: string);
   published
     procedure TestBareMemOperand_StoreViaReg;
     procedure TestBareMemOperand_LoadViaReg;
@@ -73,6 +75,9 @@ type
     procedure TestLockXaddq_RexW;
     procedure TestXchgq_RexW;
     procedure TestLockCmpxchgq_RexW;
+    { Sync.Atomics: the fences and the 32-bit locked forms }
+    procedure TestFences_0FAE;
+    procedure TestLockCmpxchgl_AndXchgl;
     procedure TestUnsuffixedMov_InfersSize;
     procedure TestJmpIndirectMem_FFSlash4;
     procedure TestEndbr64AndHlt;
@@ -82,9 +87,21 @@ type
       byte for byte what GNU as emits }
     procedure TestRdrandRdtsc_AndCarryAliases;
     procedure TestCallPltStripsSuffix;
+    { SSE4.2 crc32b/w/l/q (CRC-32C): F2 0F 38 F0 for a byte source, F1 for
+      the wider ones, REX.W for a 64-bit destination, 66 for crc32w --
+      byte for byte what GNU as and clang emit }
+    procedure TestCrc32_Sse42;
     procedure TestSse2_PxorAndPabsb;
     procedure TestVex_Vpxor2byte;
     procedure TestVex_Vpabsb3byte;
+    { AES-NI round instructions, register and memory sources, xmm8-15
+      needing REX; encodings from clang -target x86_64-apple-macos -c. }
+    procedure TestAesNi_Rounds;
+    { pclmulqdq $imm8, xmm, xmm (66 0F 3A 44 /r ib), the carry-less
+      multiply GHASH uses. }
+    procedure TestPclmulqdq;
+    { bswapq/bswapl, the general-register byte swap. }
+    procedure TestBswap;
     procedure TestVex_VextractI128;
     procedure TestSibWhitespaceTolerated;
   end;
@@ -168,8 +185,15 @@ type
       assembled verbatim by the internal assembler and called from Pascal. }
     procedure TestInlineAsm_ReturnsValue;
     procedure TestInlineAsm_AddsTwoArgs;
+    { The instructions Sync.Atomics lowers its memory orders to, assembled by
+      the internal assembler and RUN: the LSE ordering variants, LDAR, STLR
+      and DMB on arm64, MFENCE and the 32-bit locked forms on x86-64. }
+    procedure TestInlineAsm_Arm64AtomicOrderings_Run;
+    procedure TestInlineAsm_X86FencesAndLocked32_Run;
     { GH #218: rdtsc / rdrand / setc in an asm body assemble and run }
     procedure TestInlineAsm_RdtscRdrand;
+    { SSE4.2 crc32b/crc32q in an asm body compute the CRC-32C check value }
+    procedure TestInlineAsm_Crc32c;
     { --debug-opdf appends the OPDF section to the SAME assembly text the
       internal assembler consumes.  A string constant whose value contains a
       double-quote or newline used to break the recConstant `.ascii "<val>"`
@@ -281,6 +305,36 @@ begin
     ContainsBytes(Obj, Chr($F0) + Chr($48) + Chr($0F) + Chr($B1) + Chr($17)));
 end;
 
+procedure TAsmEncodingTests.TestFences_0FAE;
+var
+  Obj: string;
+begin
+  { mfence -> 0f ae f0 (Sync.Atomics' seq_cst fence); lfence -> 0f ae e8;
+    sfence -> 0f ae f8.  Verified vs clang -target x86_64-apple-macos. }
+  Obj := AssembleToBytes('mfence' + LineEnding);
+  AssertTrue('0f ae f0 missing',
+    ContainsBytes(Obj, Chr($0F) + Chr($AE) + Chr($F0)));
+  Obj := AssembleToBytes('lfence' + LineEnding);
+  AssertTrue('0f ae e8 missing',
+    ContainsBytes(Obj, Chr($0F) + Chr($AE) + Chr($E8)));
+  Obj := AssembleToBytes('sfence' + LineEnding);
+  AssertTrue('0f ae f8 missing',
+    ContainsBytes(Obj, Chr($0F) + Chr($AE) + Chr($F8)));
+end;
+
+procedure TAsmEncodingTests.TestLockCmpxchgl_AndXchgl;
+var
+  Obj: string;
+begin
+  { lock cmpxchgl %ecx, (%rdi) -> f0 0f b1 0f; xchgl %esi, (%rdi) -> 87 37
+    (no REX.W: the 32-bit forms).  Verified vs clang. }
+  Obj := AssembleToBytes('lock cmpxchgl %ecx, (%rdi)' + LineEnding);
+  AssertTrue('f0 0f b1 0f missing',
+    ContainsBytes(Obj, Chr($F0) + Chr($0F) + Chr($B1) + Chr($0F)));
+  Obj := AssembleToBytes('xchgl %esi, (%rdi)' + LineEnding);
+  AssertTrue('87 37 missing', ContainsBytes(Obj, Chr($87) + Chr($37)));
+end;
+
 procedure TAsmEncodingTests.TestUnsuffixedMov_InfersSize;
 var
   Obj: string;
@@ -355,6 +409,35 @@ begin
   Has('jnc .L1' + LineEnding + '.L1:', [$0F, $83, 0, 0, 0, 0]);
 end;
 
+procedure TAsmEncodingTests.TestCrc32_Sse42;
+
+  procedure Has(const AAsm: string; const ABytes: array of Int32);
+  var
+    Obj, Want: string;
+    I: Int;
+  begin
+    Obj := AssembleToBytes(AAsm + LineEnding);
+    Want := '';
+    for I := 0 to High(ABytes) do
+      Want := Want + Chr(ABytes[I]);
+    AssertTrue(AAsm + ': bytes missing', ContainsBytes(Obj, Want));
+  end;
+
+begin
+  Has('crc32b %cl, %eax', [$F2, $0F, $38, $F0, $C1]);
+  Has('crc32b %r9b, %eax', [$F2, $41, $0F, $38, $F0, $C1]);
+  Has('crc32b %sil, %eax', [$F2, $40, $0F, $38, $F0, $C6]);
+  Has('crc32b (%rsi), %eax', [$F2, $0F, $38, $F0, $06]);
+  Has('crc32b %cl, %rax', [$F2, $48, $0F, $38, $F0, $C1]);
+  Has('crc32w %cx, %eax', [$66, $F2, $0F, $38, $F1, $C1]);
+  Has('crc32l %ecx, %eax', [$F2, $0F, $38, $F1, $C1]);
+  Has('crc32l (%rsi,%rdx), %r10d', [$F2, $44, $0F, $38, $F1, $14, $16]);
+  Has('crc32q %rcx, %rax', [$F2, $48, $0F, $38, $F1, $C1]);
+  Has('crc32q (%rsi), %rax', [$F2, $48, $0F, $38, $F1, $06]);
+  Has('crc32q 8(%r11), %r8', [$F2, $4D, $0F, $38, $F1, $43, $08]);
+  Has('crc32l %r12d, %eax', [$F2, $41, $0F, $38, $F1, $C4]);
+end;
+
 procedure TAsmEncodingTests.TestCallPltStripsSuffix;
 var
   Obj: string;
@@ -367,6 +450,61 @@ begin
   AssertTrue('symbol foo missing', ContainsBytes(Obj, 'foo'));
   AssertTrue('bogus foo@PLT symbol present',
     not ContainsBytes(Obj, 'foo@PLT'));
+end;
+
+{ The bytes of a space-separated hex string such as '66 0f 38 dc c2'. }
+function HexBytes(const AHex: string): string;
+var
+  I: Int;
+begin
+  Result := '';
+  I := 0;
+  while I + 1 < Length(AHex) do
+  begin
+    if AHex[I] = ' ' then
+      I := I + 1
+    else
+    begin
+      Result := Result + Chr(StrToInt('$' + Copy(AHex, I, 2)));
+      I := I + 2;
+    end;
+  end;
+end;
+
+procedure TAsmEncodingTests.AssertEnc(const AAsm, AHex: string);
+begin
+  AssertTrue(AAsm + ' -> ' + AHex,
+    ContainsBytes(AssembleToBytes(AAsm + LineEnding), HexBytes(AHex)));
+end;
+
+procedure TAsmEncodingTests.TestAesNi_Rounds;
+
+begin
+  AssertEnc('aesenc %xmm2, %xmm0', '66 0f 38 dc c2');
+  AssertEnc('aesenc %xmm15, %xmm0', '66 41 0f 38 dc c7');
+  AssertEnc('aesenc %xmm1, %xmm9', '66 44 0f 38 dc c9');
+  AssertEnc('aesenclast %xmm11, %xmm0', '66 41 0f 38 dd c3');
+  AssertEnc('aesdec %xmm2, %xmm0', '66 0f 38 de c2');
+  AssertEnc('aesdeclast %xmm15, %xmm8', '66 45 0f 38 df c7');
+  AssertEnc('aesimc %xmm3, %xmm4', '66 0f 38 db e3');
+  AssertEnc('aesenc 16(%rdi), %xmm0', '66 0f 38 dc 47 10');
+end;
+
+procedure TAsmEncodingTests.TestPclmulqdq;
+
+begin
+  AssertEnc('pclmulqdq $0x00, %xmm4, %xmm2', '66 0f 3a 44 d4 00');
+  AssertEnc('pclmulqdq $0x11, %xmm13, %xmm2', '66 41 0f 3a 44 d5 11');
+  AssertEnc('pclmulqdq $0x10, %xmm4, %xmm10', '66 44 0f 3a 44 d4 10');
+end;
+
+procedure TAsmEncodingTests.TestBswap;
+
+begin
+  AssertEnc('bswapq %rax', '48 0f c8');
+  AssertEnc('bswapq %r11', '49 0f cb');
+  AssertEnc('bswapl %ecx', '0f c9');
+  AssertEnc('bswapl %r9d', '41 0f c9');
 end;
 
 procedure TAsmEncodingTests.TestSse2_PxorAndPabsb;
@@ -1747,6 +1885,44 @@ begin
   AssertEquals('True True' + LineEnding, Out_);
 end;
 
+procedure TInternalAsmE2ETests.TestInlineAsm_Crc32c;
+var
+  Out_: string;
+  EC: Int;
+begin
+  if (HostTarget().CPU <> cpuX86_64) or (HostTarget().OS = osWindows) then
+  begin
+    Ignore('System V x86-64 inline asm needs a Linux or FreeBSD x86-64 host');
+    Exit;
+  end;
+  { CRC-32C of '123456789' is $E3069283 (the catalogue check value): one
+    crc32q over the first eight bytes, one crc32b over the ninth.  Every
+    x86-64 CPU a test host runs on has SSE4.2. }
+  if not CompileAndRun(
+    'program test_crc32c;' + LineEnding +
+    'function Crc(P: Pointer): UInt32; assembler; nostackframe;' + LineEnding +
+    'asm' + LineEnding +
+    '    movl $0xFFFFFFFF, %eax' + LineEnding +
+    '    crc32q (%rdi), %rax' + LineEnding +
+    '    movzbl 8(%rdi), %ecx' + LineEnding +
+    '    crc32b %cl, %eax' + LineEnding +
+    '    notl %eax' + LineEnding +
+    '    ret' + LineEnding +
+    'end;' + LineEnding +
+    'var S: string;' + LineEnding +
+    'begin' + LineEnding +
+    '  S := ''123456789'';' + LineEnding +
+    '  WriteLn(Crc(Pointer(S)))' + LineEnding +
+    'end.',
+    Out_, EC) then
+  begin
+    Ignore('<toolchain-missing>');
+    Exit;
+  end;
+  AssertEquals(0, EC);
+  AssertEquals('3808858755' + LineEnding, Out_);
+end;
+
 procedure TInternalAsmE2ETests.TestInlineAsm_ReturnsValue;
 var
   Out_: string;
@@ -1810,6 +1986,166 @@ begin
   end;
   AssertEquals(0, EC);
   AssertEquals('42' + LineEnding, Out_);
+end;
+
+procedure TInternalAsmE2ETests.TestInlineAsm_Arm64AtomicOrderings_Run;
+const
+  Src = '''
+    program test_lseorders;
+    function AddRlx32(P: Pointer; V: Int32): Int32; assembler; nostackframe;
+    asm
+        ldadd w1, w9, [x0]
+        mov w0, w9
+        ret
+    end;
+    function AddAcq64(P: Pointer; V: Int64): Int64; assembler; nostackframe;
+    asm
+        ldadda x1, x9, [x0]
+        mov x0, x9
+        ret
+    end;
+    function ClrRel32(P: Pointer; V: Int32): Int32; assembler; nostackframe;
+    asm
+        ldclrl w1, w9, [x0]
+        mov w0, w9
+        ret
+    end;
+    function SetAcq64(P: Pointer; V: Int64): Int64; assembler; nostackframe;
+    asm
+        ldseta x1, x9, [x0]
+        mov x0, x9
+        ret
+    end;
+    function EorAL32(P: Pointer; V: Int32): Int32; assembler; nostackframe;
+    asm
+        ldeoral w1, w9, [x0]
+        mov w0, w9
+        ret
+    end;
+    function SwpA64(P: Pointer; V: Int64): Int64; assembler; nostackframe;
+    asm
+        swpa x1, x9, [x0]
+        mov x0, x9
+        ret
+    end;
+    function CasL32(P: Pointer; E, D: Int32): Int32; assembler; nostackframe;
+    asm
+        casl w1, w2, [x0]
+        mov w0, w1
+        ret
+    end;
+    function Cas64(P: Pointer; E, D: Int64): Int64; assembler; nostackframe;
+    asm
+        cas x1, x2, [x0]
+        mov x0, x1
+        ret
+    end;
+    function LoadAcq64(P: Pointer): Int64; assembler; nostackframe;
+    asm
+        dmb ishld
+        ldar x0, [x0]
+        ret
+    end;
+    procedure StoreRel32(P: Pointer; V: Int32); assembler; nostackframe;
+    asm
+        dmb ish
+        stlr w1, [x0]
+        ret
+    end;
+    var
+      W: Int32;
+      X: Int64;
+    begin
+      W := 40;
+      WriteLn(AddRlx32(@W, 2), ' ', W);
+      X := $100000000;
+      WriteLn(AddAcq64(@X, 1), ' ', X);
+      W := 15;
+      WriteLn(ClrRel32(@W, 6), ' ', W);
+      X := 1;
+      WriteLn(SetAcq64(@X, $100000000), ' ', X);
+      W := 12;
+      WriteLn(EorAL32(@W, 10), ' ', W);
+      X := 7;
+      WriteLn(SwpA64(@X, -1), ' ', X);
+      W := 5;
+      WriteLn(CasL32(@W, 5, 9), ' ', W, ' ', CasL32(@W, 5, 1), ' ', W);
+      X := 3;
+      WriteLn(Cas64(@X, 3, -3), ' ', X);
+      X := 77;
+      WriteLn(LoadAcq64(@X));
+      StoreRel32(@W, -8);
+      WriteLn(W)
+    end.
+    ''';
+var
+  Out_: string;
+  EC: Int;
+begin
+  if HostTarget().CPU <> cpuArm64 then
+  begin
+    Ignore('arm64 inline asm needs an arm64 host');
+    Exit;
+  end;
+  if not CompileAndRun(Src, Out_, EC) then
+  begin
+    Ignore('<toolchain-missing>');
+    Exit;
+  end;
+  AssertEquals(0, EC);
+  AssertEquals('40 42' + LineEnding + '4294967296 4294967297' + LineEnding +
+    '15 9' + LineEnding + '1 4294967297' + LineEnding + '12 6' + LineEnding +
+    '7 -1' + LineEnding + '5 9 9 9' + LineEnding + '3 -3' + LineEnding +
+    '77' + LineEnding + '-8' + LineEnding, Out_);
+end;
+
+procedure TInternalAsmE2ETests.TestInlineAsm_X86FencesAndLocked32_Run;
+const
+  Src = '''
+    program test_x86fences;
+    function AndLoop32(P: Pointer; V: Int32): Int32; assembler; nostackframe;
+    asm
+        movl (%rdi), %eax
+    .Lt_and_loop:
+        movl %eax, %ecx
+        andl %esi, %ecx
+        lock cmpxchgl %ecx, (%rdi)
+        jne .Lt_and_loop
+        ret
+    end;
+    function Xchg32(P: Pointer; V: Int32): Int32; assembler; nostackframe;
+    asm
+        mfence
+        lfence
+        sfence
+        xchgl %esi, (%rdi)
+        movl %esi, %eax
+        ret
+    end;
+    var
+      W: Int32;
+    begin
+      W := 15;
+      WriteLn(AndLoop32(@W, 6), ' ', W);
+      WriteLn(Xchg32(@W, -4), ' ', W)
+    end.
+    ''';
+var
+  Out_: string;
+  EC: Int;
+begin
+  if HostTarget().CPU <> cpuX86_64 then
+  begin
+    Ignore('x86-64 inline asm needs an x86-64 host');
+    Exit;
+  end;
+  if not CompileAndRun(Src, Out_, EC) then
+  begin
+    Ignore('<toolchain-missing>');
+    Exit;
+  end;
+  AssertEquals(0, EC);
+  AssertEquals('15 6' + LineEnding + '6 -4' + LineEnding, Out_);
 end;
 
 procedure TInternalAsmE2ETests.TestDebugOPDF_StringConstSpecialChars_AssemblesAndRuns;

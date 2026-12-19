@@ -23,6 +23,11 @@ are familiar, `SysUtils`, `Classes`, `Math`, `StrUtils`, `DateUtils`,
   `TMemoryInputStream` and `TMemoryOutputStream`, with `TStreamReader`
   for reading lines (ADR-0058)
 
+| `TFileStream` read and written at offsets (`Seek`, then `Read` or
+  `Write`), `FileFlush`, `LockFile`
+| `IO.Channels`: `TFileChannel`, with `ReadAt`, `WriteAt`, `SetSize`,
+  `Sync` (a durable flush) and `TryLock` (a whole-file advisory lock)
+
 | `TextFile`, `AssignFile`, `Reset`, `ReadLn(F, S)`
 | `TStreamReader` over a `TFileInputStream`; or
   `TStringList.LoadFromFile` and `SaveToFile` for a whole file
@@ -70,11 +75,20 @@ are familiar, `SysUtils`, `Classes`, `Math`, `StrUtils`, `DateUtils`,
 
 | `zipper`, `paszlib`, `System.Zip`, `System.ZLib`
 | `Compression.Zip`, `Compression.GZip`, `Compression.Deflate`;
-  `Compression.Checksums` for CRC-32 and Adler-32
+  `Compression.Checksums` for CRC-32, CRC-32C and Adler-32
 
 | `md5`, `sha1`, `System.Hash`
-| `Security.Crypto`: `Md5`, `Sha1`, `Sha256`, `Sha512`, `HmacSha256`, each
-  with a `...Hex` form
+| `Security.Crypto`: `Md5`, `Sha1`, `Sha256`, `Sha512`, `HmacSha256`,
+  `HmacSha512` and `Hmac` over any digest, each with a `...Hex` form;
+  `Security.Kdf` for PBKDF2 and HKDF; `Security.Random` for key, salt and
+  nonce bytes; `Security.Scram` for SCRAM-SHA-256 client and server
+  exchanges and PostgreSQL's SCRAM secrets; `Security.SaslPrep` for
+  SASLprep
+
+| DCPcrypt, `DCPrijndael`, LockBox
+| `Security.Aes` for the AES block cipher; `Security.Xts` for XTS-AES
+  (encrypting pages and sectors in place); `Security.Gcm` for AES-GCM
+  (authenticated encryption)
 
 | `CreateGUID`, `TGUID`
 | `UUID`: `TUuid.RandomUuid`, `TUuid.Parse`
