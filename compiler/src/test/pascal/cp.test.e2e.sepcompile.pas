@@ -424,6 +424,7 @@ type
       instances bare, and on arm64 spelled a dotted unit's vtable prefix
       with an underscore where the backend keeps the dot. }
     procedure TestDebugOpdf_StdlibGenericsAndDottedUnit_Links;
+    procedure TestDebugOpdf_ProgramClassSharingAUnitClassName_Links;
     { Regression (F1-followup cross-unit static members): a class with `static`
       members — a static var, a static method, and a static const — declared in
       one unit and used through the COMPILED .bif boundary from another unit.
@@ -6615,6 +6616,105 @@ begin
   Rc := RunBinary(ProgBin, Captured);
   AssertEquals('use_opdftop exit code', 0, Rc);
   AssertEquals('use_opdftop stdout', '18 44100' + #10, Captured)
+end;
+
+procedure TSepCompileTests.TestDebugOpdf_ProgramClassSharingAUnitClassName_Links;
+const
+  UnitSrc =
+    '''
+    unit Opdf.Pool;
+    interface
+    type
+      TWorker = class
+      public
+        function Id: Int32; virtual;
+      end;
+    function PoolWorkerId: Int32;
+    implementation
+    function TWorker.Id: Int32;
+    begin
+      Result := 1;
+    end;
+    function PoolWorkerId: Int32;
+    var
+      W: TWorker;
+    begin
+      W := TWorker.Create();
+      Result := W.Id();
+      W.Free();
+    end;
+    end.
+    ''';
+  ProgSrc =
+    '''
+    program UseOpdfPool;
+    uses SysUtils, Opdf.Pool;
+    type
+      TWorker = class
+      public
+        function Id: Int32; virtual;
+      end;
+    function TWorker.Id: Int32;
+    begin
+      Result := 2;
+    end;
+    var
+      W: TWorker;
+    begin
+      W := TWorker.Create();
+      WriteLn(IntToStr(PoolWorkerId()) + ' ' + IntToStr(W.Id()));
+      W.Free();
+    end.
+    ''';
+var
+  Dir, ProgPas, ProgBin, Mode: string;
+  Captured: string;
+  Rc, Pass: Int;
+begin
+  if not ToolchainAvailable() then
+  begin
+    Fail('toolchain missing — compiler or RTL not found');
+    Exit
+  end;
+  if not FileExists(BlaisePath()) then
+  begin
+    Fail('blaise binary missing at ' + BlaisePath());
+    Exit
+  end;
+
+  for Pass := 0 to 1 do
+  begin
+    if Pass = 0 then
+      Mode := 'incremental'
+    else
+      Mode := 'whole-program';
+    Dir := FScratch + '/opdf_samename_' + IntToStr(Pass);
+    ForceDirectories(Dir);
+    ProgPas := Dir + '/use_opdfpool.pas';
+    ProgBin := Dir + '/use_opdfpool';
+    WriteFile(Dir + '/opdf.pool.pas', UnitSrc);
+    WriteFile(ProgPas, ProgSrc);
+
+    if Pass = 0 then
+      Rc := RunBlaise(['--source', ProgPas, '--output', ProgBin,
+                       '--debug-opdf',
+                       '--unit-path', Dir,
+                       '--unit-path', ProjectRoot() + 'stdlib/src/main/pascal'],
+                      Captured)
+    else
+      Rc := RunBlaise(['--source', ProgPas, '--output', ProgBin,
+                       '--debug-opdf', '--no-incremental',
+                       '--unit-path', Dir,
+                       '--unit-path', ProjectRoot() + 'stdlib/src/main/pascal'],
+                      Captured);
+    AssertEquals(Mode + ' --debug-opdf exit code (out: ' + Captured + ')',
+      0, Rc);
+    AssertTrue(Mode + ' OPDF references only defined symbols (out: ' +
+      Captured + ')', Pos('undefined symbol', Captured) < 0);
+    Rc := RunBinary(ProgBin, Captured);
+    AssertEquals(Mode + ' use_opdfpool exit code', 0, Rc);
+    AssertEquals(Mode + ' use_opdfpool stdout', '1 2' + #10, Captured);
+  end;
 end;
 
 procedure TSepCompileTests.TestDebugOpdf_StdlibGenericsAndDottedUnit_Links;
