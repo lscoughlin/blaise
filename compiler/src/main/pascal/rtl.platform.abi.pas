@@ -105,6 +105,18 @@ function  _FsIsHidden(const Path: string): Int32;
 function  _FsMoveToTrash(const Path: string): Int32;
 function  _IsTerminal(Fd: Int32): Int32;
 
+{ Positioned and durable file I/O (TRtlPlatform.FsOpen and the rest).  Not
+  compiler builtins: stdlib's IO.Channels imports them via `external name`.
+  AWrite and ADataOnly are 0 or 1. }
+function  _FsOpen(const Path: string; AWrite, ADisposition: Int32): Int32;
+function  _FsPread(Fd: Int32; Buf: Pointer; Count, Offset: Int64): Int64;
+function  _FsPwrite(Fd: Int32; Buf: Pointer; Count, Offset: Int64): Int64;
+function  _FsFileSize(Fd: Int32): Int64;
+function  _FsTruncate(Fd: Int32; Size: Int64): Int32;
+function  _FsSync(Fd: Int32; ADataOnly: Int32): Int32;
+function  _FsLock(Fd: Int32; AMode: Int32): Int32;
+function  _FsSyncDir(const Path: string): Int32;
+
 { Child processes with three pipes (TRtlPlatform.Proc*).  Not compiler
   builtins: stdlib's IO.Process imports them via `external name`. }
 function  _ProcSpawn(const Exe, Args, Env, Cwd: string; UseEnv: Int32;
@@ -138,6 +150,12 @@ procedure _ProcessFree(Proc: Pointer);
 
 implementation
 
+{ runtime.arc.  A platform method returns its string owned (count 1), while
+  the compiler takes the result of a string built-in as unowned (count 0)
+  and retains it: handed on as it was, every ParamStr, ReadFile, GetEnvVar,
+  ... result kept a reference nobody released. }
+function _StringDisown(Ptr: Pointer): Pointer; external name '_StringDisown';
+
 function _ParamCount: Int32;
 begin
   Result := GRtlPlatform.ParamCount();
@@ -145,7 +163,7 @@ end;
 
 function _ParamStr(Index: Int32): Pointer;
 begin
-  Result := Pointer(GRtlPlatform.ParamStr(Index));
+  Result := _StringDisown(Pointer(GRtlPlatform.ParamStr(Index)));
 end;
 
 function _FileExists(const Path: string): Int32;
@@ -165,7 +183,7 @@ end;
 
 function _ReadFile(const Path: string): Pointer;
 begin
-  Result := Pointer(GRtlPlatform.ReadFile(Path));
+  Result := _StringDisown(Pointer(GRtlPlatform.ReadFile(Path)));
 end;
 
 type
@@ -260,7 +278,7 @@ end;
 
 function _GetCurrentDir: Pointer;
 begin
-  Result := Pointer(GRtlPlatform.GetCurrentDir());
+  Result := _StringDisown(Pointer(GRtlPlatform.GetCurrentDir()));
 end;
 
 function _SetCurrentDir(const Path: string): Int32;
@@ -270,17 +288,17 @@ end;
 
 function _ListDir(const Path: string): Pointer;
 begin
-  Result := Pointer(GRtlPlatform.ListDir(Path));
+  Result := _StringDisown(Pointer(GRtlPlatform.ListDir(Path)));
 end;
 
 function _GetTempDir: Pointer;
 begin
-  Result := Pointer(GRtlPlatform.GetTempDir());
+  Result := _StringDisown(Pointer(GRtlPlatform.GetTempDir()));
 end;
 
 function _GetTempFileName(const Dir, Prefix: string): Pointer;
 begin
-  Result := Pointer(GRtlPlatform.GetTempFileName(Dir, Prefix));
+  Result := _StringDisown(Pointer(GRtlPlatform.GetTempFileName(Dir, Prefix)));
 end;
 
 function _GetProcessID: Int32;
@@ -305,7 +323,7 @@ end;
 
 function _GetEnvVar(const Name: string): Pointer;
 begin
-  Result := Pointer(GRtlPlatform.GetEnvVar(Name));
+  Result := _StringDisown(Pointer(GRtlPlatform.GetEnvVar(Name)));
 end;
 
 procedure _Sleep(Ms: Int32);
@@ -469,6 +487,46 @@ end;
 function _IsTerminal(Fd: Int32): Int32;
 begin
   if GRtlPlatform.IsTerminal(Fd) then Result := 1 else Result := 0;
+end;
+
+function _FsOpen(const Path: string; AWrite, ADisposition: Int32): Int32;
+begin
+  Result := GRtlPlatform.FsOpen(Path, AWrite <> 0, ADisposition);
+end;
+
+function _FsPread(Fd: Int32; Buf: Pointer; Count, Offset: Int64): Int64;
+begin
+  Result := GRtlPlatform.FsPread(Fd, Buf, Count, Offset);
+end;
+
+function _FsPwrite(Fd: Int32; Buf: Pointer; Count, Offset: Int64): Int64;
+begin
+  Result := GRtlPlatform.FsPwrite(Fd, Buf, Count, Offset);
+end;
+
+function _FsFileSize(Fd: Int32): Int64;
+begin
+  Result := GRtlPlatform.FsFileSize(Fd);
+end;
+
+function _FsTruncate(Fd: Int32; Size: Int64): Int32;
+begin
+  Result := GRtlPlatform.FsTruncate(Fd, Size);
+end;
+
+function _FsSync(Fd: Int32; ADataOnly: Int32): Int32;
+begin
+  Result := GRtlPlatform.FsSync(Fd, ADataOnly <> 0);
+end;
+
+function _FsLock(Fd: Int32; AMode: Int32): Int32;
+begin
+  Result := GRtlPlatform.FsLock(Fd, AMode);
+end;
+
+function _FsSyncDir(const Path: string): Int32;
+begin
+  Result := GRtlPlatform.FsSyncDir(Path);
 end;
 
 function _ProcSpawn(const Exe, Args, Env, Cwd: string; UseEnv: Int32;
