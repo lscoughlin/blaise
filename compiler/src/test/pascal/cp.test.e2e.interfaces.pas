@@ -22,6 +22,7 @@ type
   protected
     procedure SetUp; override;
   published
+    procedure TestRun_OptionalClosureArgument;
     { a property that shares its name with an inherited parameterless method
       hides it for a bare read, on an interface and on a class receiver --
       the method stays reachable as X.Size().  The interface read called the
@@ -3459,6 +3460,36 @@ begin
   if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit end;
   AssertRunsOnAll(Src, 'GA' + LE + 'GBase' + LE, 0);
 end;
+procedure TE2EInterfaceTests.TestRun_OptionalClosureArgument;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertRunsOnAll('''
+    program P;
+    type
+      TCallback = reference to procedure;
+      IConsumer = interface
+        function Present(const Callback: TCallback): Boolean;
+      end;
+      TConsumer = class(IConsumer)
+        function Present(const Callback: TCallback): Boolean;
+      end;
+    function TConsumer.Present(const Callback: TCallback): Boolean;
+    begin
+      Result := Assigned(Callback)
+    end;
+    var
+      C: TConsumer;
+      I: IConsumer;
+      Callback: TCallback;
+    begin
+      C := TConsumer.Create();
+      I := C;
+      if C.Present(nil) or I.Present(nil) or I.Present(Callback) then Halt(1);
+      WriteLn('ok')
+    end.
+    ''', 'ok' + LE, 0);
+end;
+
 
 initialization
   RegisterTest(TE2EInterfaceTests);
