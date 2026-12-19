@@ -107,6 +107,15 @@ type
     function FsIsHidden(const APath: string): Boolean; override;
     function FsMoveToTrash(const APath: string): Int32; override;
     function IsTerminal(AFd: Int32): Boolean; override;
+    function FsOpen(const APath: string; AWrite: Boolean;
+      ADisposition: Int32): Int32; override;
+    function FsPread(AFd: Int32; ABuf: Pointer; ACount, AOffset: Int64): Int64; override;
+    function FsPwrite(AFd: Int32; ABuf: Pointer; ACount, AOffset: Int64): Int64; override;
+    function FsFileSize(AFd: Int32): Int64; override;
+    function FsTruncate(AFd: Int32; ASize: Int64): Int32; override;
+    function FsSync(AFd: Int32; ADataOnly: Boolean): Int32; override;
+    function FsLock(AFd: Int32; AMode: Int32): Int32; override;
+    function FsSyncDir(const APath: string): Int32; override;
 
     { Date/Time }
     function TimeNow: Int64; override;
@@ -220,6 +229,21 @@ function  libc_rename(OldPath, NewPath: PChar): Int32;                     exter
 function  libc_symlink(Target, LinkPath: PChar): Int32; external name 'symlink';
 function  libc_access(Path: PChar; Mode: Int32): Int32; external name 'access';
 function  libc_futimens(Fd: Int32; Times: Pointer): Int32; external name 'futimens';
+{ Positioned and durable I/O, for IO.Channels (FsOpen and the rest).  pread
+  and pwrite take a 64-bit offset on every 64-bit target, so the plain names
+  serve (glibc's pread is pread64 there). }
+function  libc_pread(Fd: Int32; Buf: Pointer; Count, Offset: Int64): Int64; external name 'pread';
+function  libc_pwrite(Fd: Int32; Buf: Pointer; Count, Offset: Int64): Int64; external name 'pwrite';
+function  libc_fsync(Fd: Int32): Int32; external name 'fsync';
+function  libc_fdatasync(Fd: Int32): Int32; external name 'fdatasync';
+function  libc_ftruncate(Fd: Int32; Length: Int64): Int32; external name 'ftruncate';
+function  libc_flock(Fd, Operation: Int32): Int32; external name 'flock';
+{ open(2) flag bits and the fcntl command that differ per target
+  (rtl.platform.layout.<os>): O_EXCL, O_CLOEXEC, and F_FULLFSYNC, which only
+  Darwin has (0 elsewhere). }
+function  _OExcl: Int32; external name '_OExcl';
+function  _OCloExec: Int32; external name '_OCloExec';
+function  _FFullFsync: Int32; external name '_FFullFsync';
 { UTIME_OMIT for this target (rtl.platform.layout.<os>). }
 function  _UtimeOmit: Int64; external name '_UtimeOmit';
 function  libc_getcwd(Buf: PChar; Size: Int64): PChar;                       external name 'getcwd';
@@ -275,6 +299,7 @@ function  libc_signal(Signum: Int32; Handler: Pointer): Pointer; external name '
   freestanding profile has no errno variable; its calls return -errno. }
 function  errno_GetOsErrno: Int; external name 'GetOsErrno';
 function  errno_Interrupted(N: Int64): Boolean; external name 'Interrupted';
+function  errno_WouldBlock(N: Int64): Boolean; external name 'WouldBlock';
 
 { ------------------------------------------------------------------ }
 { Underscore ABI stubs                                                 }
@@ -1247,6 +1272,122 @@ begin
 end;
 
 { ================================================================== }
+{ TRtlPlatformPosix — positioned and durable file I/O                 }
+{ ================================================================== }
+
+const
+  { flock(2) operations: the same on Linux, FreeBSD and Darwin. }
+  LOCK_SH = 1;
+  LOCK_EX = 2;
+  LOCK_NB = 4;
+  LOCK_UN = 8;
+  { 0666: the umask takes off what the user does not want. }
+  CHANNEL_FILE_MODE = 438;
+
+function TRtlPlatformPosix.FsOpen(const APath: string; AWrite: Boolean;
+  ADisposition: Int32): Int32;
+var
+  Flags: Int32;
+begin
+  if AWrite then
+    Flags := GPlatformLayout.O_RDWR()
+  else
+    Flags := GPlatformLayout.O_RDONLY();
+  Flags := Flags or _OCloExec();
+  case ADisposition of
+    1: Flags := Flags or GPlatformLayout.O_CREAT() or _OExcl();
+    2: Flags := Flags or GPlatformLayout.O_CREAT();
+  end;
+  repeat
+    Result := libc_open(StrData(Pointer(APath)), Flags, CHANNEL_FILE_MODE);
+  until not ((Result < 0) and errno_Interrupted(Result));
+end;
+
+function TRtlPlatformPosix.FsPread(AFd: Int32; ABuf: Pointer;
+  ACount, AOffset: Int64): Int64;
+begin
+  repeat
+    Result := libc_pread(AFd, ABuf, ACount, AOffset);
+  until not ((Result < 0) and errno_Interrupted(Result));
+end;
+
+function TRtlPlatformPosix.FsPwrite(AFd: Int32; ABuf: Pointer;
+  ACount, AOffset: Int64): Int64;
+begin
+  repeat
+    Result := libc_pwrite(AFd, ABuf, ACount, AOffset);
+  until not ((Result < 0) and errno_Interrupted(Result));
+end;
+
+function TRtlPlatformPosix.FsFileSize(AFd: Int32): Int64;
+var
+  St: TStatBuf;
+begin
+  Result := libc_fstat(AFd, @St);
+  if Result = 0 then
+    Result := GPlatformLayout.StatSize(@St);
+end;
+
+function TRtlPlatformPosix.FsTruncate(AFd: Int32; ASize: Int64): Int32;
+begin
+  repeat
+    Result := libc_ftruncate(AFd, ASize);
+  until not ((Result < 0) and errno_Interrupted(Result));
+end;
+
+{ Darwin's fsync only hands the data to the drive, which may keep it in its
+  cache; F_FULLFSYNC asks the drive to write it out.  A file system that
+  cannot (some network and FAT volumes) refuses it, and fsync is the best
+  left there.  Darwin has no metadata-free variant worth having, so
+  ADataOnly changes nothing on it. }
+function TRtlPlatformPosix.FsSync(AFd: Int32; ADataOnly: Boolean): Int32;
+begin
+  if _FFullFsync() <> 0 then
+  begin
+    Result := libc_fcntl(AFd, _FFullFsync(), 0);
+    if Result <> -1 then
+      Exit(0);
+  end;
+  repeat
+    if ADataOnly and (_FFullFsync() = 0) then
+      Result := libc_fdatasync(AFd)
+    else
+      Result := libc_fsync(AFd);
+  until not ((Result < 0) and errno_Interrupted(Result));
+end;
+
+function TRtlPlatformPosix.FsLock(AFd: Int32; AMode: Int32): Int32;
+var
+  Op: Int32;
+begin
+  case AMode of
+    1: Op := LOCK_SH or LOCK_NB;
+    2: Op := LOCK_EX or LOCK_NB;
+  else
+    Op := LOCK_UN;
+  end;
+  repeat
+    Result := libc_flock(AFd, Op);
+  until not ((Result < 0) and errno_Interrupted(Result));
+  if (Result < 0) and errno_WouldBlock(Result) then
+    Result := 1;
+end;
+
+function TRtlPlatformPosix.FsSyncDir(const APath: string): Int32;
+var
+  Fd: Int32;
+begin
+  Fd := FsOpen(APath, False, 0);
+  if Fd < 0 then
+    Exit(Fd);
+  Result := FsSync(Fd, False);
+  if Result < 0 then
+    libc_close(Fd)   { the sync's errno is the one to report }
+  else
+    Result := libc_close(Fd);
+end;
+
+{ ================================================================== }
 { TRtlPlatformPosix — Date/Time                                       }
 { ================================================================== }
 
@@ -1688,6 +1829,11 @@ begin
   libc_dup2(AStdin, 0);
   libc_dup2(AStdout, 1);
   libc_dup2(AStderr, 2);
+  { dup2 onto the descriptor itself (a pipe end that is already 0, 1 or 2,
+    when the parent had closed its own) leaves close-on-exec set }
+  libc_fcntl(0, SPAWN_F_SETFD, 0);
+  libc_fcntl(1, SPAWN_F_SETFD, 0);
+  libc_fcntl(2, SPAWN_F_SETFD, 0);
   R := 0;
   if ACwd <> nil then
     R := libc_chdir(ACwd);
@@ -1729,10 +1875,15 @@ begin
 end;
 
 { Pipes holds the read and write ends of the child's stdin, stdout, stderr
-  and the status pipe, in that order.  The parent's ends, and both ends of
-  the status pipe, are close-on-exec: a stdin write end leaked into another
-  child would keep this one from ever seeing the end of its input, and
-  end-of-file on the status pipe is how the parent learns exec succeeded. }
+  and the status pipe, in that order.  Every pipe descriptor is
+  close-on-exec: a stdin write end leaked into another child would keep
+  this one from ever seeing the end of its input; end-of-file on the status
+  pipe is how the parent learns exec succeeded; and the child's own ends
+  reach the program only as the 0, 1 and 2 that dup2 makes (which clears
+  the flag), since a copy left at its original number would be inherited by
+  every descendant and hold the parent's pipes open until the last of them
+  exits, even one that redirected its stdio (a daemon such as the
+  PostgreSQL postmaster pg_ctl starts). }
 function TRtlPlatformPosix.ProcSpawn(const AExe, AArgs, AEnv, ACwd: string;
   AUseEnv: Int32; AFds, AChild: Pointer): Int32;
 var
@@ -1758,11 +1909,8 @@ begin
     end;
     Opened := Opened + 1;
   end;
-  libc_fcntl(Pipes[1], SPAWN_F_SETFD, SPAWN_FD_CLOEXEC);
-  libc_fcntl(Pipes[2], SPAWN_F_SETFD, SPAWN_FD_CLOEXEC);
-  libc_fcntl(Pipes[4], SPAWN_F_SETFD, SPAWN_FD_CLOEXEC);
-  libc_fcntl(Pipes[6], SPAWN_F_SETFD, SPAWN_FD_CLOEXEC);
-  libc_fcntl(Pipes[7], SPAWN_F_SETFD, SPAWN_FD_CLOEXEC);
+  for I := 0 to 7 do
+    libc_fcntl(Pipes[I], SPAWN_F_SETFD, SPAWN_FD_CLOEXEC);
 
   ExeP := StrData(Pointer(AExe));
   ExeLen := StrLen(Pointer(AExe));

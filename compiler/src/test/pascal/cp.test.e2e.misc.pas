@@ -25,6 +25,13 @@ type
   published
     { GH #274: routines nested in a routine or a method take default
       arguments and may be overloaded, functions and procedures alike }
+    { An overload for the enumeration of the argument beats one for another
+      enumeration, or for a subrange of it; routines and methods. }
+    procedure TestRun_OverloadOnEnumerations;
+    { ADR-0152: an enumeration still converts to and from an integer and its
+      subranges, a cast converts between two enumerations, and an argument of
+      another enumeration reaches the integer overload }
+    procedure TestRun_EnumConversions;
     procedure TestRun_NestedRoutines_DefaultsAndOverloads;
     { BUG-20261128-x86-interface-result-from-class: a method call through an
       interface Result (returned by hidden pointer) used the pointer as Self
@@ -103,6 +110,20 @@ type
       field / element store at the end of such a chain
       (BUG-20261106-three-call-chain-stmt: the third link did not parse). }
     procedure TestRun_ThreeCallChainStmt;
+    { A statement that writes or calls through the pointer a method returns:
+      Self.P()^.X := V, Obj.P()^.A.M(), Obj.P()^ := R, after a call chain
+      and a function result (BUG-20261215-deref-call-stmt). }
+    procedure TestRun_DerefOfCallStmt;
+    { A program's own enum member is not made ambiguous by a same-named
+      member of an enum in a unit it does not use, loaded only through
+      another unit's implementation uses
+      (BUG-20261215-enum-member-unit-leak). }
+    procedure TestRun_EnumMember_UnusedUnitDoesNotLeak;
+    { A statement calling a method of a property of Self, unqualified:
+      Model.Clear() in the declaring class and in a descendant, through a
+      field and through a getter (BUG-20261215-property-receiver-call-stmt:
+      "Undeclared variable 'Model'"). }
+    procedure TestRun_PropertyReceiverCallStmt;
 
     { Constants }
     procedure TestRun_Const_IntegerConst;
@@ -172,6 +193,16 @@ type
       method and inherited calls take their omitted trailing arguments from
       the declared defaults (they failed to compile) }
     procedure TestRun_DefaultParam_MethodCallForms;
+    { an omitted default naming a constant of a unit the declaring unit uses
+      takes that constant's value, even when the caller does not use the unit
+      and declares a constant of the same name itself
+      (BUG-20261214-default-param-caller-scope) }
+    procedure TestRun_DefaultParam_ConstFromDeclaringUnit;
+    { a variable, parameter or field named like a used unit (System,
+      SysUtils) shadows the unit, as in Delphi, while the unit qualifier
+      still works where no such name is declared
+      (BUG-20261214-local-named-system-resolves-as-unit) }
+    procedure TestRun_DeclaredName_ShadowsUnit;
     { macOS: a program binding a C library (external 'z') links with the
       internal Mach-O linker and runs -- the library gets its own
       LC_LOAD_DYLIB and its imports its ordinal.  Every import used to be
@@ -359,6 +390,9 @@ type
     procedure TestRun_Const_Int64BitPattern;
     procedure TestRun_Const_UInt64BitPattern;
     procedure TestRun_Const_UntypedAboveInt64_IsUInt64;
+    { ...and such a constant passes to a UInt64 parameter
+      (BUG-20261215-uint64-const-arg). }
+    procedure TestRun_Const_UInt64AboveInt64_AsArgument;
     procedure TestRun_ArrayConst_Int64BitPattern;
 
     { Conditional compilation (issue #131): predefined BLAISE, DEFINE/UNDEF,
@@ -1213,6 +1247,189 @@ begin
   AssertEquals('chained read of zero-initialised field', '0' + LE, Output);
 end;
 
+procedure TE2EMiscTests.TestRun_EnumMember_UnusedUnitDoesNotLeak;
+const
+  BaseSrc =
+    '''
+        unit EnumLkA;
+        interface
+        type
+          TKindA = (kNone, kFile);
+        implementation
+        end.
+        ''';
+  MidSrc =
+    '''
+        unit EnumLkMid;
+        interface
+        function MidKind(): Int;
+        implementation
+        uses EnumLkA;
+        function MidKind(): Int;
+        begin
+          Result := Ord(kFile)
+        end;
+        end.
+        ''';
+  ProgSrc =
+    '''
+        program P;
+        uses EnumLkMid;
+        type
+          TKindB = (kFail, kNone);
+        var
+          K: TKindB;
+        begin
+          K := kFail;
+          WriteLn(MidKind(), ' ', K = kNone, ' ', Ord(kNone))
+        end.
+        ''';
+var
+  Output: string;
+  RCode: Int;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertTrue('compiles and runs: ' + Output,
+    CompileAndRunWithUnits(BaseSrc, MidSrc, ProgSrc, Output, RCode));
+  AssertEquals('kNone is the program''s own member', '1 False 1' + LineEnding,
+    Output);
+end;
+
+procedure TE2EMiscTests.TestRun_DerefOfCallStmt;
+const
+  Src = '''
+    program dcs;
+    type
+      TCounter = record
+        N: Int;
+        procedure Bump();
+      end;
+      TRec = record
+        X: Int;
+        A: TCounter;
+      end;
+      PRec = ^TRec;
+      TBox = class
+      private
+        FRec: TRec;
+      public
+        function Ptr(): PRec;
+        function Me(): TBox;
+        procedure SetX(AValue: Int);
+      end;
+    procedure TCounter.Bump();
+    begin
+      N := N + 1;
+    end;
+    function TBox.Ptr(): PRec;
+    begin
+      Result := @FRec;
+    end;
+    function TBox.Me(): TBox;
+    begin
+      Result := Self;
+    end;
+    procedure TBox.SetX(AValue: Int);
+    begin
+      Self.Ptr()^.X := AValue;
+    end;
+    var
+      B: TBox;
+      R: TRec;
+    function Box(): TBox;
+    begin
+      Result := B;
+    end;
+    begin
+      B := TBox.Create();
+      B.SetX(7);
+      Write(B.Ptr()^.X, ' ');
+      B.Ptr()^.X := 42;
+      Write(B.Ptr()^.X, ' ');
+      B.Ptr()^.A.Bump();
+      B.Me().Ptr()^.A.Bump();
+      Write(B.Ptr()^.A.N, ' ');
+      B.Me().Ptr()^.X := 9;
+      Write(B.Ptr()^.X, ' ');
+      Box().Ptr()^.X := 11;
+      Write(B.Ptr()^.X, ' ');
+      R.X := 5;
+      R.A.N := 6;
+      B.Ptr()^ := R;
+      WriteLn(B.Ptr()^.X, ' ', B.Ptr()^.A.N);
+    end.
+  ''';
+begin
+  AssertRunsOnAll(Src, '7 42 2 9 11 5 6' + LineEnding, 0);
+end;
+
+procedure TE2EMiscTests.TestRun_PropertyReceiverCallStmt;
+const
+  Src = '''
+    program prc;
+    type
+      TModel = class
+      public
+        N: Int;
+        procedure Add(AValue: Int);
+        function Twice(): Int;
+      end;
+      TBase = class
+      private
+        FModel: TModel;
+        FOther: TModel;
+        function GetOther(): TModel;
+      public
+        constructor Create();
+        procedure Bump();
+        property Model: TModel read FModel;
+        property Other: TModel read GetOther;
+      end;
+      TSub = class(TBase)
+      public
+        procedure Bump2();
+      end;
+    procedure TModel.Add(AValue: Int);
+    begin
+      N := N + AValue;
+    end;
+    function TModel.Twice(): Int;
+    begin
+      Result := N * 2;
+    end;
+    constructor TBase.Create();
+    begin
+      FModel := TModel.Create();
+      FOther := TModel.Create();
+    end;
+    function TBase.GetOther(): TModel;
+    begin
+      Result := FOther;
+    end;
+    procedure TBase.Bump();
+    begin
+      Model.Add(1);
+      Other.Add(10);
+    end;
+    procedure TSub.Bump2();
+    begin
+      Model.Add(100);
+      Other.Add(1000);
+      Model.Twice();
+    end;
+    var
+      S: TSub;
+    begin
+      S := TSub.Create();
+      S.Bump();
+      S.Bump2();
+      WriteLn(S.Model.N, ' ', S.Other.N);
+    end.
+  ''';
+begin
+  AssertRunsOnAll(Src, '101 1010' + LineEnding, 0);
+end;
+
 procedure TE2EMiscTests.TestRun_ThreeCallChainStmt;
 const
   Src = '''
@@ -1916,6 +2133,121 @@ begin
     CompileNativeCLI(SrcBad, False, '', BinFile, ToolOut) <> 0);
   AssertTrue('names the symbol: ' + ToolOut,
     (Pos('undefined symbol ''_kqeueu''', ToolOut) >= 0));
+end;
+
+procedure TE2EMiscTests.TestRun_DeclaredName_ShadowsUnit;
+const
+  Src =
+    '''
+        program P;
+        uses SysUtils;
+        type
+          TBox = class
+            N: Int;
+            function Count(): Int;
+          end;
+          TOwner = class
+            SysUtils: TBox;
+            function Run(): Int;
+          end;
+        function TBox.Count(): Int;
+        begin
+          Result := N
+        end;
+        function TOwner.Run(): Int;
+        begin
+          Result := SysUtils.Count()
+        end;
+        function Twice(System: TBox): Int;
+        begin
+          Result := 2 * System.Count()
+        end;
+        var
+          System: TBox;
+          O: TOwner;
+        begin
+          System := TBox.Create();
+          System.N := 7;
+          O := TOwner.Create();
+          O.SysUtils := System;
+          WriteLn(System.Count(), ' ', Twice(System), ' ', O.Run(), ' ',
+            SysUtils.IntToStr(5))
+        end.
+        ''';
+begin
+  AssertRunsOnAll(Src, '7 14 7 5' + LineEnding, 0);
+end;
+
+procedure TE2EMiscTests.TestRun_DefaultParam_ConstFromDeclaringUnit;
+const
+  BaseSrc =
+    '''
+        unit DefBase;
+        interface
+        const
+          DEF_ANSWER = 42;
+        implementation
+        end.
+        ''';
+  DefSrc =
+    '''
+        unit DefUser;
+        interface
+        uses DefBase;
+        type
+          IDefTwice = interface
+            function Twice(N: Int; M: Int = DEF_ANSWER): Int;
+          end;
+          TDefObj = class(TObject, IDefTwice)
+            function Scale(N: Int; M: Int = DEF_ANSWER): Int;
+            function Twice(N: Int; M: Int = DEF_ANSWER): Int;
+          end;
+        function DefAdd(N: Int; M: Int = DEF_ANSWER): Int;
+        function DefSub(N: Int; M: Int = -DEF_ANSWER): Int;
+        implementation
+        function TDefObj.Scale(N: Int; M: Int): Int;
+        begin
+          Result := N * M
+        end;
+        function TDefObj.Twice(N: Int; M: Int): Int;
+        begin
+          Result := 2 * N + M
+        end;
+        function DefAdd(N: Int; M: Int): Int;
+        begin
+          Result := N + M
+        end;
+        function DefSub(N: Int; M: Int): Int;
+        begin
+          Result := N + M
+        end;
+        end.
+        ''';
+  ProgSrc =
+    '''
+        program P;
+        uses DefUser;
+        const
+          DEF_ANSWER = 1;
+        var
+          O: TDefObj;
+          I: IDefTwice;
+        begin
+          O := TDefObj.Create();
+          I := O;
+          WriteLn(DefAdd(1), ' ', DefSub(1), ' ', O.Scale(2), ' ', I.Twice(3),
+            ' ', DEF_ANSWER)
+        end.
+        ''';
+var
+  Output: string;
+  RCode: Int;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertTrue('compiles and runs: ' + Output,
+    CompileAndRunWithUnits(BaseSrc, DefSrc, ProgSrc, Output, RCode));
+  AssertEquals('defaults take the declaring unit''s constant',
+    '43 -41 84 48 1' + LineEnding, Output);
 end;
 
 procedure TE2EMiscTests.TestRun_DefaultParam_MethodCallForms;
@@ -3098,6 +3430,30 @@ const
 begin
   if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
   AssertRunsOnAll(Src, '9259542123273814144' + LE, 0);
+end;
+
+procedure TE2EMiscTests.TestRun_Const_UInt64AboveInt64_AsArgument;
+const
+  Src = '''
+    program P;
+    const
+      IDLE = High(UInt64);
+      TOP = UInt64($8000000000000000);
+      TYPED: UInt64 = High(UInt64);
+    procedure Take(AValue: UInt64);
+    begin
+      WriteLn(AValue);
+    end;
+    begin
+      Take(IDLE);
+      Take(TOP);
+      Take(TYPED);
+    end.
+    ''';
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertRunsOnAll(Src, '18446744073709551615' + LE + '9223372036854775808' +
+    LE + '18446744073709551615' + LE, 0);
 end;
 
 procedure TE2EMiscTests.TestRun_ArrayConst_Int64BitPattern;
@@ -5842,6 +6198,80 @@ begin
   AssertRunsOnAll(Src,
     '42 abab 56 16 12' + #10 + '11' + #10 + '0' + #10 + 'm int 3' + #10 +
     'm str x 7' + #10 + 'm str y 1' + #10, 0);
+end;
+
+procedure TE2EMiscTests.TestRun_OverloadOnEnumerations;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertRunsOnAll('''
+    program P;
+    type
+      TEn = (eA, eB, eC);
+      TOther = (xA, xB);
+      TSub = eB..eC;
+      TC = class
+        static function G(X: TEn): string; overload;
+        static function G(X: TOther): string; overload;
+      end;
+    static function TC.G(X: TEn): string; begin Result := 'en' end;
+    static function TC.G(X: TOther): string; begin Result := 'other' end;
+    function F(X: TEn): string; overload; begin Result := 'en' end;
+    function F(X: TOther): string; overload; begin Result := 'other' end;
+    function F(X: TSub): string; overload; begin Result := 'sub' end;
+    function F(X: Int): string; overload; begin Result := 'int' end;
+    var
+      E: TEn;
+      O: TOther;
+      U: TSub;
+    begin
+      E := eC;
+      O := xB;
+      U := eB;
+      WriteLn(F(E), ' ', F(O), ' ', F(U), ' ', F(1), ' ', F(xA));
+      WriteLn(TC.G(E), ' ', TC.G(O))
+    end.
+    ''', 'en other sub int other' + LineEnding + 'en other' + LineEnding, 0);
+end;
+
+procedure TE2EMiscTests.TestRun_EnumConversions;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertRunsOnAll('''
+    program P;
+    type
+      TEn = (eA, eB, eC);
+      TOther = (xA, xB, xC);
+      TSub = eB..eC;
+      TEnSet = set of TEn;
+    const
+      K = eC;
+      CE: TEn = K;
+      CA: array[0..1] of TEn = (K, eB);
+      CS: TEnSet = [K, eA];
+    function F(X: TEn): string; overload; begin Result := 'en' end;
+    function F(X: Int): string; overload; begin Result := 'int' end;
+    var
+      E: TEn;
+      O: TOther;
+      U: TSub;
+      I: Int32;
+    begin
+      O := xC;
+      E := TEn(O);
+      U := E;
+      I := E;
+      WriteLn(Ord(E), ' ', Ord(U), ' ', I, ' ', E = U, ' ', I = E);
+      E := 1;
+      WriteLn(Ord(E), ' ', Ord(E) < Ord(O), ' ', E + O);
+      WriteLn(F(E), ' ', F(U), ' ', F(O));
+      WriteLn(Ord(CE), ' ', Ord(CA[0]), ' ', Ord(CA[1]), ' ', eC in CS, ' ', eB in CS);
+      for I in CS do Write(I, ' ');
+      for E in CS do Write(Ord(E), ' ');
+      WriteLn()
+    end.
+    ''', '2 2 2 True True' + LineEnding + '1 True 3' + LineEnding +
+    'en en int' + LineEnding + '2 2 1 True False' + LineEnding +
+    '0 2 0 2 ' + LineEnding, 0);
 end;
 
 initialization

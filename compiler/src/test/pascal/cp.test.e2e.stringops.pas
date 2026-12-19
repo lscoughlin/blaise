@@ -26,6 +26,14 @@ type
       field-backed property and a static variable -- each copy-on-write, so
       a string shared with another variable keeps its own bytes }
     procedure TestRun_ByteWriteIntoStringFieldsAndElements;
+    { BUG-20261217-const-string-byte-addr: @S[I] on a const string
+      parameter (direct, from a nested routine, from a closure that captured
+      the argument) and on a field of a const record parameter leaves the
+      caller's reference count alone; it released a reference the parameter
+      never owned ("_StringRelease corrupted header").  A by-value parameter
+      and a variable are still made unique: a write through the pointer
+      leaves the string's other holder alone. }
+    procedure TestRun_ConstParamByteAddr_KeepsCallerReference;
     { S[N] := B on a string a nested routine or a closure captures, and on a
       var parameter a nested routine captures -- copy-on-write, so the copy
       taken before the write keeps its bytes (arm64 refused the captured
@@ -37,6 +45,14 @@ type
       lowered it ("address-of on this expression" / "unsupported TAddrOfExpr
       form"), and the semantic pass typed it ^Integer. }
     procedure TestRun_AddrOfStringByte_CopyOnWrite;
+    { GH #280: the string a built-in returns has one owner once stored.  The
+      float conversions and the platform functions (ParamStr, ReadFile,
+      GetCurrentDir, GetEnvironmentVariable, ListDir, ...) handed back a
+      reference of their own that nothing released, so each call leaked. }
+    procedure TestRun_StringBuiltinResults_HaveOneOwner;
+    { CurrentExceptionMessage had a symbol and a lowering but no type: every
+      use was "Cannot find declaration for function" }
+    procedure TestRun_CurrentExceptionMessage;
     procedure TestRun_StringBuiltins_Combined;
     procedure TestRun_StringOps_Length;
     procedure TestRun_StringOps_Pos;
@@ -1369,6 +1385,168 @@ const
 begin
   if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
   AssertRunsOnAll(Src, 'zb ab cw' + LE + 'zb aq cw' + LE, 0);
+end;
+
+procedure TE2EStringOpsTests.TestRun_ConstParamByteAddr_KeepsCallerReference;
+const
+  Src =
+    '''
+    program P;
+    type
+      TProc = reference to procedure;
+      TR = record S: string; N: Int; end;
+      TW = record R: TR; end;
+
+    function RC(const S: string): Int32;
+    begin
+      Result := PInt32(Pointer(PByte(Pointer(S)) - 12))^;
+    end;
+
+    function ConstByte(const S: string): Byte;
+    begin
+      Result := PByte(@S[1])^;
+    end;
+
+    function ValueByte(S: string): Byte;
+    begin
+      Result := PByte(@S[1])^;
+    end;
+
+    function FieldByte(const R: TR): Byte;
+    begin
+      Result := PByte(@R.S[1])^;
+    end;
+
+    function DeepByte(const W: TW): Byte;
+    begin
+      Result := PByte(@W.R.S[0])^;
+    end;
+
+    function NestedByte(const S: string): Byte;
+      function Inner: Byte;
+      begin
+        Result := PByte(@S[0])^;
+      end;
+    begin
+      Result := Inner();
+    end;
+
+    procedure Run(AProc: TProc);
+    begin
+      AProc();
+    end;
+
+    procedure Use(const S: string);
+    begin
+      Run(procedure begin ConstByte(S); end);
+    end;
+
+    var
+      A, B: string;
+      R: TR;
+      W: TW;
+      Q: PByte;
+      K0, K: Int32;
+      X: Byte;
+    begin
+      A := Copy('xyz', 0, 2);
+      B := A;
+      K0 := RC(A);
+      X := ConstByte(A); K := RC(A); WriteLn('const ', X, ' ', K - K0);
+      X := ValueByte(A); K := RC(A); WriteLn('value ', X, ' ', K - K0);
+      X := NestedByte(A); K := RC(A); WriteLn('nested ', X, ' ', K - K0);
+      R.S := A;
+      W.R.S := A;
+      K0 := RC(A);
+      X := FieldByte(R); K := RC(A); WriteLn('field ', X, ' ', K - K0);
+      X := DeepByte(W); K := RC(A); WriteLn('deep ', X, ' ', K - K0);
+      W.R.S := '';
+      R.S := '';
+      K0 := RC(A);
+      Use(A);
+      Use(A);
+      K := RC(A);
+      WriteLn('closure ', A, ' ', K - K0);
+      Q := @A[0];
+      Q^ := 65;
+      WriteLn(A, ' ', B);
+    end.
+    ''';
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertRunsOnAll(Src,
+    'const 121 0' + LE + 'value 121 0' + LE + 'nested 120 0' + LE +
+    'field 121 0' + LE + 'deep 120 0' + LE + 'closure xy 0' + LE +
+    'Ay xy' + LE, 0);
+end;
+
+procedure TE2EStringOpsTests.TestRun_StringBuiltinResults_HaveOneOwner;
+const
+  Src = '''
+    program P;
+    uses SysUtils;
+    type
+      PInt32 = ^Int32;
+    var
+      S: string;
+      D: Float64;
+      F: Float32;
+    { the reference count sits 12 bytes before the first character }
+    procedure Check(const AName: string);
+    begin
+      if Pointer(S) = nil then
+        WriteLn(AName, ' is empty')
+      else if PInt32(Pointer(S) - 12)^ <> 1 then
+        WriteLn(AName, ' has count ', PInt32(Pointer(S) - 12)^);
+    end;
+    begin
+      D := 1.5;
+      F := 2.5;
+      S := DoubleToStr(D); Check('DoubleToStr');
+      S := SingleToStr(F); Check('SingleToStr');
+      D := 0.0;
+      S := DoubleToStr(D); Check('DoubleToStr(0)');
+      S := ParamStr(0); Check('ParamStr');
+      S := GetCurrentDir(); Check('GetCurrentDir');
+      S := GetTempDir(); Check('GetTempDir');
+      S := GetEnvVar('PATH'); Check('GetEnvVar');
+      S := GetEnvironmentVariable('PATH'); Check('GetEnvironmentVariable');
+      S := GetTempFileName(GetTempDir(), 'gh280'); Check('GetTempFileName');
+      WriteFile(S, 'some text');
+      S := ReadFile(S); Check('ReadFile');
+      WriteLn(S);
+      S := ListDir(GetTempDir()); Check('ListDir');
+      S := IntToStr(7); Check('IntToStr');
+      S := S + 'x'; Check('concatenation');
+      S := Format('%g', [2.5]); Check('Format');
+      WriteLn(S, ' ', F, ' ', DoubleToStr(0.25) + '!');
+    end.
+    ''';
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertRunsOnAll(Src, 'some text' + LE + '2.5 2.5 0.25!' + LE, 0);
+end;
+
+procedure TE2EStringOpsTests.TestRun_CurrentExceptionMessage;
+const
+  Src = '''
+    program P;
+    uses SysUtils;
+    var
+      S: string;
+    begin
+      try
+        raise Exception.Create('first ' + IntToStr(1));
+      except
+        S := CurrentExceptionMessage();
+        WriteLn(CurrentExceptionMessage());
+      end;
+      WriteLn(S);
+    end.
+    ''';
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertRunsOnAll(Src, 'first 1' + LE + 'first 1' + LE, 0);
 end;
 
 initialization

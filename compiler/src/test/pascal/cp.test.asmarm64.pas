@@ -41,6 +41,24 @@ type
     procedure TestCrc32;
     { A CRC operand of the wrong width is an error, not a wrong instruction. }
     procedure TestCrc32_WrongRegisterWidth_Raises;
+    { The AES instructions (FEAT_AES) on vN.16b operands; encodings taken
+      from the system assembler (clang -c, objdump). }
+    procedure TestAesRounds;
+    { pmull/pmull2 (FEAT_PMULL), the 64x64 -> 128 carry-less multiply. }
+    procedure TestPmull;
+    { Vector eor/and/orr on all 128 bits. }
+    procedure TestVectorLogic;
+    { The 64-bit element moves umov (mov xD, vN.d[i]) and ins
+      (mov vD.d[i], xN). }
+    procedure TestVectorElementMoves;
+    { ldr/str of a 128-bit q register: scaled, unscaled, pre- and
+      post-indexed. }
+    procedure TestQRegisterLoadStore;
+    { rev, the general-register byte swap. }
+    procedure TestRev;
+    { A vector operand of the wrong arrangement or kind is an error, not a
+      wrong instruction. }
+    procedure TestVectorOperands_WrongShape_Raises;
     procedure TestLogicAndShifts;
     { Logical (bitmask) immediates: every element size 2..64, rotated runs,
       both register widths -- encodings taken from the system assembler. }
@@ -75,6 +93,12 @@ type
     procedure TestDataDirective_LabelDifference;
     procedure TestCsetAndConditionals;
     procedure TestLseAtomics;
+    { Sync.Atomics: every LSE read-modify-write in each ordering suffix
+      (none, A, L, AL), in both widths, and the load-acquire, store-release
+      and barrier instructions the memory orders lower to }
+    procedure TestLseAtomics_EveryOrderingSuffix;
+    procedure TestLoadAcquireStoreRelease;
+    procedure TestDmbBarriers;
     procedure TestErrors_HaveLineNumbers;
     { stp/ldp of FP registers (the d0..d3 save around a call, d8..d15) use
       the SIMD&FP pair encoding.  They were encoded as the integer pair:
@@ -227,6 +251,71 @@ begin
   AssertAsmRaises('crc32b w0, w1, x2');
   AssertAsmRaises('crc32w x0, w1, w2');
   AssertAsmRaises('crc32x w0, x1, x2');
+end;
+
+procedure TArm64AsmTests.TestAesRounds;
+begin
+  AssertWord('aese v0.16b, v16.16b', Int32($4E284A00));
+  AssertWord('aesd v1.16b, v31.16b', Int32($4E285BE1));
+  AssertWord('aesmc v0.16b, v0.16b', Int32($4E286800));
+  AssertWord('aesimc v2.16b, v3.16b', Int32($4E287862));
+end;
+
+procedure TArm64AsmTests.TestPmull;
+begin
+  AssertWord('pmull v2.1q, v0.1d, v16.1d', Int32($0EF0E002));
+  AssertWord('pmull2 v3.1q, v1.2d, v17.2d', Int32($4EF1E023));
+end;
+
+procedure TArm64AsmTests.TestVectorLogic;
+begin
+  AssertWord('eor v0.16b, v0.16b, v30.16b', Int32($6E3E1C00));
+  AssertWord('eor v31.16b, v1.16b, v2.16b', Int32($6E221C3F));
+  AssertWord('and v1.16b, v2.16b, v3.16b', Int32($4E231C41));
+  AssertWord('orr v1.16b, v2.16b, v3.16b', Int32($4EA31C41));
+  { the scalar forms are unchanged }
+  AssertWord('eor x0, x1, x2', Int32($CA020020));
+end;
+
+procedure TArm64AsmTests.TestVectorElementMoves;
+begin
+  AssertWord('mov x8, v2.d[0]', Int32($4E083C48));
+  AssertWord('mov x9, v2.d[1]', Int32($4E183C49));
+  AssertWord('umov x10, v31.d[1]', Int32($4E183FEA));
+  AssertWord('mov v4.d[1], x5', Int32($4E181CA4));
+  AssertWord('ins v4.d[0], x30', Int32($4E081FC4));
+end;
+
+procedure TArm64AsmTests.TestQRegisterLoadStore;
+begin
+  AssertWord('ldr q16, [x0]', Int32($3DC00010));
+  AssertWord('ldr q30, [x0, #224]', Int32($3DC0381E));
+  AssertWord('str q1, [x3, #16]', Int32($3D800461));
+  AssertWord('ldr q0, [x2], #16', Int32($3CC10440));
+  AssertWord('str q0, [x3], #16', Int32($3C810460));
+  AssertWord('ldr q5, [x1, #-16]!', Int32($3CDF0C25));
+  { a negative offset takes the unscaled ldur form }
+  AssertWord('ldr q5, [x1, #-16]', Int32($3CDF0025));
+end;
+
+procedure TArm64AsmTests.TestRev;
+begin
+  AssertWord('rev x6, x6', Int32($DAC00CC6));
+  AssertWord('rev x7, x30', Int32($DAC00FC7));
+  AssertWord('rev w1, w2', Int32($5AC00841));
+end;
+
+procedure TArm64AsmTests.TestVectorOperands_WrongShape_Raises;
+begin
+  AssertAsmRaises('aese v0.2d, v1.16b');
+  AssertAsmRaises('aesmc v0.16b, x1');
+  AssertAsmRaises('pmull v2.1q, v0.2d, v1.2d');
+  AssertAsmRaises('pmull2 v2.1q, v0.1d, v1.1d');
+  AssertAsmRaises('eor v0.16b, v1.16b, x2');
+  AssertAsmRaises('mov x0, v1.d[2]');
+  AssertAsmRaises('mov w0, v1.d[0]');
+  AssertAsmRaises('rev x0, w1');
+  AssertAsmRaises('ldrb q0, [x1]');
 end;
 
 procedure TArm64AsmTests.TestLogicAndShifts;
@@ -713,6 +802,86 @@ begin
   AssertWord('swpal w1, w2, [x0]', Int32($B8E18002));
   AssertWord('casal x1, x2, [x0]', Int32($C8E1FC02));
   AssertWord('casal w1, w2, [x0]', Int32($88E1FC02));
+end;
+
+procedure TArm64AsmTests.TestLseAtomics_EveryOrderingSuffix;
+begin
+  { LDADD/LDCLR/LDEOR/LDSET/SWP/CAS with no suffix (relaxed), A (acquire),
+    L (release) and AL (acq_rel, seq_cst): bit 23 is A, bit 22 is R (L) for
+    the memory operations; CAS has L at bit 22 and o0 (release) at bit 15.
+    Reference encodings from clang -c -arch arm64 and objdump. }
+  AssertWord('ldadd w1, w9, [x0]', Int32($B8210009));
+  AssertWord('ldadda w1, w9, [x0]', Int32($B8A10009));
+  AssertWord('ldaddl w1, w9, [x0]', Int32($B8610009));
+  AssertWord('ldaddal w1, w9, [x0]', Int32($B8E10009));
+  AssertWord('ldclr w1, w9, [x0]', Int32($B8211009));
+  AssertWord('ldclra w1, w9, [x0]', Int32($B8A11009));
+  AssertWord('ldclrl w1, w9, [x0]', Int32($B8611009));
+  AssertWord('ldclral w1, w9, [x0]', Int32($B8E11009));
+  AssertWord('ldeor w1, w9, [x0]', Int32($B8212009));
+  AssertWord('ldeora w1, w9, [x0]', Int32($B8A12009));
+  AssertWord('ldeorl w1, w9, [x0]', Int32($B8612009));
+  AssertWord('ldeoral w1, w9, [x0]', Int32($B8E12009));
+  AssertWord('ldset w1, w9, [x0]', Int32($B8213009));
+  AssertWord('ldseta w1, w9, [x0]', Int32($B8A13009));
+  AssertWord('ldsetl w1, w9, [x0]', Int32($B8613009));
+  AssertWord('ldsetal w1, w9, [x0]', Int32($B8E13009));
+  AssertWord('swp w1, w9, [x0]', Int32($B8218009));
+  AssertWord('swpa w1, w9, [x0]', Int32($B8A18009));
+  AssertWord('swpl w1, w9, [x0]', Int32($B8618009));
+  AssertWord('swpal w1, w9, [x0]', Int32($B8E18009));
+  AssertWord('cas w10, w2, [x0]', Int32($88AA7C02));
+  AssertWord('casa w10, w2, [x0]', Int32($88EA7C02));
+  AssertWord('casl w10, w2, [x0]', Int32($88AAFC02));
+  AssertWord('casal w10, w2, [x0]', Int32($88EAFC02));
+  AssertWord('ldadd x1, x9, [x0]', Int32($F8210009));
+  AssertWord('ldadda x1, x9, [x0]', Int32($F8A10009));
+  AssertWord('ldaddl x1, x9, [x0]', Int32($F8610009));
+  AssertWord('ldaddal x1, x9, [x0]', Int32($F8E10009));
+  AssertWord('ldclr x1, x9, [x0]', Int32($F8211009));
+  AssertWord('ldclra x1, x9, [x0]', Int32($F8A11009));
+  AssertWord('ldclrl x1, x9, [x0]', Int32($F8611009));
+  AssertWord('ldclral x1, x9, [x0]', Int32($F8E11009));
+  AssertWord('ldeor x1, x9, [x0]', Int32($F8212009));
+  AssertWord('ldeora x1, x9, [x0]', Int32($F8A12009));
+  AssertWord('ldeorl x1, x9, [x0]', Int32($F8612009));
+  AssertWord('ldeoral x1, x9, [x0]', Int32($F8E12009));
+  AssertWord('ldset x1, x9, [x0]', Int32($F8213009));
+  AssertWord('ldseta x1, x9, [x0]', Int32($F8A13009));
+  AssertWord('ldsetl x1, x9, [x0]', Int32($F8613009));
+  AssertWord('ldsetal x1, x9, [x0]', Int32($F8E13009));
+  AssertWord('swp x1, x9, [x0]', Int32($F8218009));
+  AssertWord('swpa x1, x9, [x0]', Int32($F8A18009));
+  AssertWord('swpl x1, x9, [x0]', Int32($F8618009));
+  AssertWord('swpal x1, x9, [x0]', Int32($F8E18009));
+  AssertWord('cas x10, x2, [x0]', Int32($C8AA7C02));
+  AssertWord('casa x10, x2, [x0]', Int32($C8EA7C02));
+  AssertWord('casl x10, x2, [x0]', Int32($C8AAFC02));
+  AssertWord('casal x10, x2, [x0]', Int32($C8EAFC02));
+  AssertWord('ldaddal x27, x28, [x29]', Int32($F8FB03BC));
+end;
+
+procedure TArm64AsmTests.TestLoadAcquireStoreRelease;
+begin
+  { LDAR and STLR, both widths, with a high base register and sp.
+    Reference encodings from clang -c -arch arm64 and objdump. }
+  AssertWord('ldar w0, [x0]', Int32($88DFFC00));
+  AssertWord('stlr w1, [x0]', Int32($889FFC01));
+  AssertWord('ldar x0, [x0]', Int32($C8DFFC00));
+  AssertWord('stlr x1, [x0]', Int32($C89FFC01));
+  AssertWord('ldar x3, [x17]', Int32($C8DFFE23));
+  AssertWord('stlr w5, [sp]', Int32($889FFFE5));
+end;
+
+procedure TArm64AsmTests.TestDmbBarriers;
+begin
+  { DMB with the inner-shareable options the fences use (ISH, ISHLD) and the
+    others GNU as accepts (ISHST, SY): CRm is the option.
+    Reference encodings from clang -c -arch arm64 and objdump. }
+  AssertWord('dmb ish', Int32($D5033BBF));
+  AssertWord('dmb ishld', Int32($D50339BF));
+  AssertWord('dmb ishst', Int32($D5033ABF));
+  AssertWord('dmb sy', Int32($D5033FBF));
 end;
 
 procedure TArm64AsmTests.TestErrors_HaveLineNumbers;
