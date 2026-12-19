@@ -36,6 +36,18 @@ type
     procedure TestTerminate;
     procedure TestLargeOutputOnBothPipes;
     procedure TestReadTimesOut;
+    { a grandchild that redirects its own stdio away must not hold the
+      child's pipes open: the child-side pipe ends were left open in the
+      child after dup2, so every descendant inherited them and ReadToEnd
+      waited until the last one exited (pg_ctl start never returned while
+      the postmaster it launched ran) }
+    procedure TestGrandchildDoesNotHoldThePipes;
+    { an empty result from Read means its timeout ran out: one pipe reaching
+      end-of-file while the other is still open is not output, so Read keeps
+      waiting for the rest of the time (a loaded FreeBSD 15 guest saw
+      stdout's end-of-file a poll ahead of stderr's, and the grandchild test
+      took the empty result for a timeout) }
+    procedure TestReadWaitsPastOnePipesEndOfFile;
     procedure TestRunHelper;
     { TSubprocess.Environment and the SysUtils environment listing }
     procedure TestEnvironmentReplacesTheParents;
@@ -216,6 +228,56 @@ begin
   AssertEquals(2000 * 101, Length(LF(Out_)));
   AssertEquals(2000 * 101, Length(LF(Err)));
   AssertEquals(0, P.WaitForExit());
+end;
+
+procedure TIOProcessTests.TestGrandchildDoesNotHoldThePipes;
+var
+  P: TSubprocess;
+  Out_, Err, All: string;
+  AtEof, TimedOut: Boolean;
+begin
+  if OnWindows() then
+  begin
+    Ignore('POSIX descriptor inheritance');
+    Exit;
+  end;
+  P := TSubprocess.Create('/bin/sh');
+  P.Args.Add('-c');
+  P.Args.Add('sleep 6 </dev/null >/dev/null 2>&1 & echo started');
+  P.Start();
+  All := '';
+  AtEof := False;
+  TimedOut := False;
+  while not AtEof and not TimedOut do
+    if not P.Read(3000, Out_, Err) then
+      AtEof := True
+    else if (Out_ = '') and (Err = '') then
+      TimedOut := True
+    else
+      All := All + Out_;
+  AssertEquals('output', 'started' + #10, All);
+  AssertTrue('end of file while the grandchild still runs', AtEof);
+  AssertEquals('exit code', 0, P.WaitForExit());
+end;
+
+procedure TIOProcessTests.TestReadWaitsPastOnePipesEndOfFile;
+var
+  P: TSubprocess;
+  Out_, Err: string;
+begin
+  if OnWindows() then
+  begin
+    Ignore('POSIX shell');
+    Exit;
+  end;
+  P := TSubprocess.Create('/bin/sh');
+  P.Args.Add('-c');
+  P.Args.Add('exec >&-; sleep 1; echo late >&2');
+  P.Start();
+  AssertTrue('still open', P.Read(10000, Out_, Err));
+  AssertEquals('no output', '', Out_);
+  AssertEquals('stderr arrives within the timeout', 'late' + #10, Err);
+  AssertEquals('exit code', 0, P.WaitForExit());
 end;
 
 procedure TIOProcessTests.TestReadTimesOut;
