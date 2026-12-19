@@ -392,11 +392,12 @@ type
     { AParams (owned TIntfParamInfo list, may be nil) passes to the type. }
     procedure AddMethod(const AName: string; const AReturnTypeName: string;
                         const AParamIsVar: string = '';
-                        AParams: TObjectList = nil);
+                        AParams: TObjectList = nil; AResultType: TTypeDesc = nil);
     function  HasMethod(const AName: string): Boolean;
     function  MethodCount: Int;
     function  MethodName(AIndex: Int): string;
     function  MethodReturnTypeName(AIndex: Int): string;
+    function  MethodResultType(AIndex: Int): TTypeDesc;
     function  MethodIndex(const AName: string): Int;
     function  MethodParamIsVar(AMethodIndex: Int; AParamIndex: Int): Boolean;
     function  MethodParamVarFlagsStr(AMethodIndex: Int): string;
@@ -407,6 +408,7 @@ type
     function  CloneMethodParams(AMethodIndex: Int): TObjectList;
     { number of methods registered under AName (an inherited method that is
       redeclared appears twice) }
+    function  MethodSignature(AIndex: Int): string;
     function  MethodNameCount(const AName: string): Int;
     procedure AddProperty(AInfo: TPropertyInfo);
     { Walks the parent chain — a child interface sees inherited properties. }
@@ -469,6 +471,7 @@ type
       result means this class does not declare AName (walk to Parent). }
     procedure AddMethodSym(const AName, AEmitName: string);
     function  FindMethodSym(const AName: string): string;
+    function  InterfaceImpl(AIntf: TInterfaceTypeDesc; AIndex: Int): string;
     { Record / find a static var, member constant or nested type this type
       itself declares; nil when it declares none of the name. }
     procedure AddMember(const AName: string; ASym: TSymbol);
@@ -1145,6 +1148,8 @@ type
   routine is its LocalKey, for the same reason; any other type is its Name.
   BUG-20261103-generic-arg-same-name-cross-unit. }
 function TypeKeyName(AType: TTypeDesc): string;
+function InterfaceParamKey(const AName: string; AType: TTypeDesc;
+  AVar, AConst, AOpen: Boolean): string;
 
 { AText, a diagnostic, with each local type's key written as its name:
   'array of TRec$1' reads 'array of TRec'. }
@@ -1655,6 +1660,23 @@ begin
     Result := '';
 end;
 
+function TRecordTypeDesc.InterfaceImpl(AIntf: TInterfaceTypeDesc;
+  AIndex: Int): string;
+var
+  Key: string;
+  Owner: TRecordTypeDesc;
+begin
+  Key := AIntf.MethodSignature(AIndex);
+  Owner := Self;
+  while Owner <> nil do
+  begin
+    Result := Owner.FindMethodSym(Key);
+    if Result <> '' then Exit;
+    Owner := Owner.Parent;
+  end;
+  Result := '';
+end;
+
 procedure TRecordTypeDesc.AddMember(const AName: string; ASym: TSymbol);
 begin
   FMembers.SetItem(LowerCase(AName), ASym);
@@ -1870,10 +1892,10 @@ end;
 
 procedure TInterfaceTypeDesc.AddMethod(const AName: string;
   const AReturnTypeName: string; const AParamIsVar: string;
-  AParams: TObjectList);
+  AParams: TObjectList; AResultType: TTypeDesc);
 begin
   FMethods.Add(AName);
-  FReturnTypes.Add(AReturnTypeName);
+  FReturnTypes.AddObject(AReturnTypeName, AResultType);
   FParamIsVar.Add(AParamIsVar);
   FParamInfos.Add(AParams);
 end;
@@ -1899,6 +1921,40 @@ begin
     Result.Add(TIntfParamInfo(Src.Items[I]).Clone());
 end;
 
+function InterfaceParamKey(const AName: string; AType: TTypeDesc;
+  AVar, AConst, AOpen: Boolean): string;
+begin
+  Result := '|';
+  if AVar then Result := Result + 'var ';
+  if AConst then Result := Result + 'const ';
+  if AOpen then Result := Result + 'array of ';
+  if AOpen and (AType is TOpenArrayTypeDesc) then
+    AType := TOpenArrayTypeDesc(AType).ElementType;
+  if AType <> nil then Result := Result + TypeKeyName(AType)
+  else Result := Result + AName;
+end;
+
+function TInterfaceTypeDesc.MethodSignature(AIndex: Int): string;
+var
+  Params: TObjectList;
+  P: TIntfParamInfo;
+  I: Int;
+begin
+  Result := MethodName(AIndex) + ':';
+  if MethodResultType(AIndex) <> nil then
+    Result := Result + TypeKeyName(MethodResultType(AIndex))
+  else
+    Result := Result + MethodReturnTypeName(AIndex);
+  Params := MethodParams(AIndex);
+  if Params = nil then Exit;
+  for I := 0 to Params.Count - 1 do
+  begin
+    P := TIntfParamInfo(Params.Items[I]);
+    Result := Result + InterfaceParamKey(P.TypeName, P.TypeDesc, P.IsVar,
+      P.IsConst, P.IsOpenArray);
+  end;
+end;
+
 function TInterfaceTypeDesc.MethodNameCount(const AName: string): Int;
 var
   I: Int;
@@ -1911,7 +1967,7 @@ end;
 
 function TInterfaceTypeDesc.HasMethod(const AName: string): Boolean;
 begin
-  Result := FMethods.IndexOf(AName) >= 0;
+  Result := MethodIndex(AName) >= 0;
 end;
 
 function TInterfaceTypeDesc.MethodCount: Int;
@@ -1929,9 +1985,19 @@ begin
   Result := FReturnTypes.Strings[AIndex];
 end;
 
+function TInterfaceTypeDesc.MethodResultType(AIndex: Int): TTypeDesc;
+begin
+  Result := TTypeDesc(FReturnTypes.Objects[AIndex]);
+end;
+
 function TInterfaceTypeDesc.MethodIndex(const AName: string): Int;
+var
+  I: Int;
 begin
   Result := FMethods.IndexOf(AName);
+  if (Result >= 0) or (Pos(':', AName) = 0) then Exit;
+  for I := 0 to MethodCount() - 1 do
+    if SameText(MethodSignature(I), AName) then Exit(I);
 end;
 
 function TInterfaceTypeDesc.MethodParamIsVar(AMethodIndex: Int;

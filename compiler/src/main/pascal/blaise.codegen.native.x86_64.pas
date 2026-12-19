@@ -5721,7 +5721,7 @@ var
   RC: TRecReturnClass;
 begin
   Result := '';
-  if not Self.ResolveItabEntry(AClassRT, AIntf, AIntf.MethodName(AIndex),
+  if not Self.ResolveItabEntry(AClassRT, AIntf, AIndex,
     VSlot, Sym, RetType) then
     Exit;
   if VSlot < 0 then

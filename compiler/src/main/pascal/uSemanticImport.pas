@@ -801,7 +801,7 @@ begin
           IntfDesc.Parent.MethodName(I),
           IntfDesc.Parent.MethodReturnTypeName(I),
           IntfDesc.Parent.MethodParamVarFlagsStr(I),
-          IntfDesc.Parent.CloneMethodParams(I));
+          IntfDesc.Parent.CloneMethodParams(I), IntfDesc.Parent.MethodResultType(I));
     end;
   end;
 
@@ -809,7 +809,7 @@ begin
   begin
     M := TMethodDecl(IntfDef.Methods.Items[I]);
     IntfDesc.AddMethod(M.Name, M.ReturnTypeName, ParamVarFlags(M),
-      ImportIntfParamInfos(M, ATable, AUnitName));
+      ImportIntfParamInfos(M, ATable, AUnitName), ResolveTypeName(M.ReturnTypeName, ATable));
   end;
 
   { Register interface properties.  Accessors are always interface methods
@@ -1080,6 +1080,8 @@ begin
         how a free routine looks, and arm64's statement-call path dropped
         Self for an inherited method imported from a cached .bif. }
       MDecl.OwnerTypeName := AEntry.Name;
+      if not MDecl.IsStatic then
+        RT.AddMethodSym(InterfaceImplSignature(MDecl), MDecl.ResolvedEmitName);
       { an itab thunk dispatching through the slot needs the result type }
       if (MDecl.VTableSlot >= 0) and not MDecl.IsConstructor then
         RT.SetVTableRetType(MDecl.VTableSlot, MDecl.ResolvedReturnType);

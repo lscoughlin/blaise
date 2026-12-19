@@ -20390,7 +20390,7 @@ begin
             is reached through this (possibly static-class) itab
             (BUG-20261215-intf-virtual-dispatch); any other method binds to
             its symbol. }
-          if ResolveItabEntry(ClassRT, ID, ID.MethodName(K), VSlot, MSym,
+          if ResolveItabEntry(ClassRT, ID, K, VSlot, MSym,
             RetType) then
           begin
             if VSlot >= 0 then
