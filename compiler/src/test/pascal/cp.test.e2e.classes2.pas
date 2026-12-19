@@ -36,6 +36,9 @@ type
     { metaclass values in static- and dynamic-array elements, written by
       element store and by a literal, read back and compared }
     procedure TestRun_MetaclassArrayElements;
+    { nil in a class reference: assigned, passed, as a parameter's default,
+      compared, and a field reset to it }
+    procedure TestRun_MetaclassNil;
     { Class and record array consts written with a named array type
       (const CA: TArr = (...), const CN: TNames = (...)), read qualified, bare
       inside a method, passed as an open array and iterated.  The declaration was
@@ -67,6 +70,9 @@ type
     procedure TestRun_MultiTypeBlock_BothClassesWork;
     procedure TestRun_ForwardClass_CaseDifferentSpelling_RunsClean;
     procedure TestRun_ForwardClass_InUnitImplementation_RunsClean;
+    { a forward class or interface hides a used unit's type of its name, as
+      a full declaration does ("Duplicate type name 'TNode'") }
+    procedure TestRun_ForwardTypes_HideAUsedUnitsTypes;
     { A const, var or type section straight after a method heading in a class
       is the class's, unless a `begin` follows it (an inline body's locals). }
     procedure TestRun_ClassSectionsAfterMethod_RunsClean;
@@ -284,6 +290,13 @@ type
       arm64 re-resolved the cast's name in the program's table, found
       nothing, and stopped with an internal error }
     procedure TestRun_CastThroughImplSectionAlias;
+    { a method declared 'reintroduce; virtual;' takes a NEW slot that hides
+      the ancestor's: a call through the descendant's type reaches it, an
+      override below it fills that slot, and a call through the ancestor's
+      type keeps the ancestor's slot.  Both resolved the name to the
+      ancestor's slot, so the reintroduced method was unreachable and the
+      override replaced the ancestor's method instead }
+    procedure TestRun_ReintroducedVirtual_TakesNewSlot;
   end;
 
 implementation
@@ -1283,6 +1296,71 @@ begin
   if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
   AssertTrue('compile+run', CompileAndRun(SrcMultiTypeBlock, Output, RCode));
   AssertEquals('TCounter(3).Float64 = 6', '6', Trim(Output));
+end;
+
+procedure TE2EClasses2Tests.TestRun_ForwardTypes_HideAUsedUnitsTypes;
+const
+  UnitSrc = '''
+    unit forwardhideu;
+    interface
+    type
+      TNode = class X: Int; end;
+      IShow = interface procedure Hide(); end;
+    implementation
+    end.
+    ''';
+  Src = '''
+    program P;
+    uses forwardhideu;
+    type
+      IShow = interface;
+      TNode = class;
+      TView = class(TObject, IShow)
+        Node: TNode;
+        procedure Show();
+      end;
+      IShow = interface
+        procedure Show();
+      end;
+      TNode = class
+        A, B: Int;
+        View: TView;
+      end;
+
+    procedure TView.Show();
+    begin
+      WriteLn(Node.B);
+    end;
+
+    var
+      N: TNode;
+      S: IShow;
+      U: forwardhideu.TNode;
+    begin
+      N := TNode.Create();
+      N.View := TView.Create();
+      N.View.Node := TNode.Create();
+      N.View.Node.B := 5;
+      S := N.View;
+      S.Show();
+      U := forwardhideu.TNode.Create();
+      U.X := 7;
+      WriteLn(U.X);
+    end.
+    ''';
+var
+  Outp: string;
+  Code: Int;
+begin
+  if not ToolchainAvailable() then
+  begin
+    Ignore('no toolchain');
+    Exit;
+  end;
+  AssertTrue('compile', CompileAndRunWithUnit('forwardhideu', UnitSrc, Src,
+    Outp, Code));
+  AssertEquals('exit code', 0, Code);
+  AssertEquals('output', '5' + LineEnding + '7' + LineEnding, Outp);
 end;
 
 procedure TE2EClasses2Tests.TestRun_ForwardClass_CaseDifferentSpelling_RunsClean;
@@ -4177,6 +4255,48 @@ begin
 end;
 
 
+procedure TE2EClasses2Tests.TestRun_MetaclassNil;
+const
+  Src = '''
+    program P;
+    type
+      TA = class end;
+      TB = class(TA) end;
+      TAC = class of TA;
+      THolder = class
+        Cls: TAC;
+      end;
+    var
+      C: TAC;
+      H: THolder;
+
+    function Describe(AC: TAC = nil): string;
+    begin
+      if AC = nil then
+        Result := 'nil'
+      else if AC = TB then
+        Result := 'TB'
+      else
+        Result := 'TA';
+    end;
+
+    begin
+      C := TB;
+      Write(Describe(C), ' ');
+      C := nil;
+      Write(Describe(C), ' ', C = nil, ' ');
+      Write(Describe(nil), ' ', Describe(), ' ', Describe(TA), ' ');
+      H := THolder.Create();
+      H.Cls := TB;
+      H.Cls := nil;
+      WriteLn(H.Cls = nil)
+    end.
+    ''';
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertRunsOnAll(Src, 'TB nil True nil nil TA True' + LE, 0);
+end;
+
 procedure TE2EClasses2Tests.TestRun_CallReceiverEvaluatedBeforeArgs;
 const
   Src = '''
@@ -4356,6 +4476,43 @@ begin
     CompileAndRunWithUnit('CastU', UnitSrc, Src, Outp, Rc));
   AssertEquals('exit code', 0, Rc);
   AssertEquals('stdout', 'True 4464' + LineEnding, Outp);
+end;
+
+procedure TE2EClasses2Tests.TestRun_ReintroducedVirtual_TakesNewSlot;
+const
+  Src =
+    '''
+    program Reint;
+    type
+      TBase = class
+        function Tag(): string; virtual;
+      end;
+      TC = class(TBase)
+        function Tag(): string; reintroduce; virtual;
+      end;
+      TD = class(TC)
+        function Tag(): string; override;
+      end;
+    function TBase.Tag(): string; begin Result := 'Base'; end;
+    function TC.Tag(): string; begin Result := 'C'; end;
+    function TD.Tag(): string; begin Result := 'D'; end;
+    var
+      B: TBase;
+      C: TC;
+    begin
+      C := TC.Create();
+      Write(C.Tag(), ' ');
+      C := TD.Create();
+      Write(C.Tag(), ' ');
+      B := TD.Create();
+      Write(B.Tag(), ' ');
+      B := TC.Create();
+      WriteLn(B.Tag());
+    end.
+    ''';
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit end;
+  AssertRunsOnAll(Src, 'C D Base Base' + LineEnding, 0);
 end;
 
 initialization

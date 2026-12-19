@@ -19,8 +19,9 @@ unit async.io;
 //
 // Deadlines (optional per call) arm a helper fiber via the L1 timer heap; when
 // it fires it resumes the parked I/O fiber and the call returns ETIMEDOUT
-// instead of hanging.  Cancellation observed on resume raises EFiberCancelled
-// (the L1 contract).
+// instead of hanging.  The two may run on different workers at the same time,
+// so one atomic step decides which of them ended the wait.  Cancellation
+// observed on resume raises EFiberCancelled (the L1 contract).
 //
 // NATIVE BACKEND ONLY (depends on async.fibers).  OS divergences resolve at
 // link time: the reactor via async.fibers' adapter seam (epoll/kqueue), errno
@@ -92,7 +93,7 @@ function ResolveHostFiber(const AHost: string; APort: UInt16): TResolvedAddrs;
 implementation
 
 uses
-  SysUtils, async.fibers, async.reactor, async.sync, runtime.atomic;
+  SysUtils, async.fibers, async.reactor, async.sync, Sync.Atomics;
 
 { WouldBlock/Interrupted/FdExhausted are the P3 errno abstraction
   (runtime.errno.*), swapped per build profile at link time. }
@@ -129,9 +130,13 @@ function c_getsockopt(AFd, ALevel, AOptName: Int32; AOptVal, AOptLen: Pointer): 
 function c_getpeername(AFd: Int32; AAddr, AAddrLen: Pointer): Int32;
   external name 'getpeername';
 
+function c_poll(AFds: Pointer; ANFds: Int64; ATimeout: Int32): Int32;
+  external name 'poll';
+
 const
   F_GETFL     = 3;
   F_SETFL     = 4;
+  POLLOUT     = $0004;
 
 { OS-divergent socket/fcntl constants from the per-target
   rtl.platform.layout.<os> seam (Linux/FreeBSD values differ for all four). }
@@ -160,6 +165,8 @@ function SO_ERROR_: Int32;     external name '_SoError';
 
 type
   PInteger = ^Int32;
+  PInt32 = ^Int32;
+  PInt16 = ^Int16;
 
 procedure SetNonBlocking(AFd: Int);
 var
@@ -177,42 +184,71 @@ end;
   Deadline helper
   --------------------------------------------------------------------------- }
 
-{ Shared context between an I/O fiber and its optional deadline helper.
-  Heap-allocated so both fibers reference the same flags across parks. }
+const
+  { TDeadlineCtx.Outcome }
+  DL_PENDING = 0;
+  DL_IO_DONE = 1;          { the wait ended before its deadline }
+  DL_FIRED = 2;            { the deadline passed first }
+
+{ Shared between an I/O fiber and its deadline helper, which may outlive the
+  wait: on several workers the helper can still be about to run, or halfway
+  through firing, when the I/O fiber has gone on.  So each side holds its own
+  reference, and exactly one of them decides the outcome. }
 type
   TDeadlineCtx = class
   public
     IoTask: TFiberTask;      { the fiber doing the I/O; resumed on timeout }
-    Fired: Boolean;          { the deadline elapsed }
-    Cancel: Boolean;         { the I/O finished first; helper should exit }
     Millis: Int64;
+    Outcome: TAtomicInt32;   { DL_*, settled once by a compare-exchange }
+    function Settle(AOutcome: Int32): Boolean;
+    procedure RunHelper;
   end;
 
-{ The helper fiber: sleep the deadline, then (if not cancelled) flag Fired and
-  resume the I/O fiber.  If FiberSleep raises EFiberCancelled (the I/O side
-  cancelled us because the op completed), just exit. }
-procedure DeadlineHelper(AArg: Pointer);
+{ Settle the wait as AOutcome; False when the other side was first. }
+function TDeadlineCtx.Settle(AOutcome: Int32): Boolean;
 var
-  Ctx: TDeadlineCtx;
+  Expected: Int32;
 begin
-  Ctx := TDeadlineCtx(AArg);
+  Expected := DL_PENDING;
+  Result := Self.Outcome.CompareExchange(Expected, AOutcome);
+end;
+
+{ The helper fiber: sleep the deadline, then resume the I/O fiber unless its
+  wait has ended.  Cancelled (the wait ended first), it just exits. }
+procedure TDeadlineCtx.RunHelper;
+begin
   try
-    FiberSleep(Ctx.Millis);
+    FiberSleep(Self.Millis);
   except
     on E: EFiberCancelled do
-      Exit;                  { I/O completed first; nothing to do }
+      Exit;
   end;
-  if not Ctx.Cancel then
-  begin
-    Ctx.Fired := True;
-    FiberResume(Ctx.IoTask);
-  end;
+  if Self.Settle(DL_FIRED) then
+    FiberResume(Self.IoTask);
+end;
+
+{ Spawn ACtx's helper.  The closure holds a reference to ACtx for as long as
+  the helper runs; a raw Pointer argument held none, and the helper of a wait
+  that ended quickly ran on a freed context (GH #280). }
+function SpawnDeadlineHelper(ACtx: TDeadlineCtx): TFiberTask;
+var
+  Body: TFiberClosure;
+begin
+  Body := procedure
+    begin
+      ACtx.RunHelper();
+    end;
+  Result := SpawnFiber(Body);
 end;
 
 { Park the current fiber waiting for AInterest on AFd, honouring an optional
-  deadline.  Returns True if the fd became ready, False if the deadline fired
-  (the caller then returns IO_ETIMEDOUT).  ADeadlineMs <= 0 means no deadline.
-  Assumes CurrentFiberTask <> nil (a scheduler is running). }
+  deadline.  Returns False if the deadline fired (the caller then returns
+  IO_ETIMEDOUT), else True: the fd is probably ready.  A fiber can be resumed
+  without cause (see FiberParkCurrent), so the caller must retry its
+  operation and wait again when it still would block.  ADeadlineMs <= 0 means
+  no deadline.  Assumes CurrentFiberTask <> nil (a scheduler is running).
+  However the wait ends, EFiberCancelled included, the fd is unregistered and
+  the helper retired. }
 function ParkForIo(AFd: Int; AInterest: TIoInterests; ADeadlineMs: Int64): Boolean;
 var
   R: TReactor;
@@ -220,6 +256,7 @@ var
   Helper: TFiberTask;
   Me: TFiberTask;
 begin
+  Result := True;
   R := GetReactor();
   Me := CurrentFiberTask();
   Ctx := nil;
@@ -228,28 +265,25 @@ begin
   begin
     Ctx := TDeadlineCtx.Create();
     Ctx.IoTask := Me;
-    Ctx.Fired := False;
-    Ctx.Cancel := False;
     Ctx.Millis := ADeadlineMs;
-    Helper := SpawnFiber(@DeadlineHelper, Pointer(Ctx));
+    Helper := SpawnDeadlineHelper(Ctx);
   end;
-  R.Add(AFd, AInterest, Pointer(Me));
-  FiberParkCurrent();          { resumed by reactor readiness or the helper }
-  R.Remove(AFd);
-  if Ctx <> nil then
-  begin
-    Result := not Ctx.Fired;
-    { Whichever side we are on, retire the helper: if it already fired it is
-      finishing; if the fd woke us first, cancel its sleep so it exits. }
-    Ctx.Cancel := True;
-    if not Ctx.Fired then
-      FiberCancel(Helper);
-    { Ctx is owned here; it stays referenced by the helper task until the
-      helper finishes, but the helper only reads Fired/Cancel/Millis which are
-      set.  ARC frees Ctx when both references drop. }
-  end
-  else
-    Result := True;
+  try
+    R.Add(AFd, AInterest, Pointer(Me));
+    try
+      FiberParkCurrent();        { resumed by reactor readiness or the helper }
+    finally
+      R.Remove(AFd);
+    end;
+  finally
+    if Ctx <> nil then
+    begin
+      if Ctx.Settle(DL_IO_DONE) then
+        FiberCancel(Helper)
+      else
+        Result := False;
+    end;
+  end;
 end;
 
 { Wait for AInterest on AFd, honouring an optional deadline: park the fiber
@@ -367,9 +401,21 @@ begin
   Result := FiberAcceptT(AListenFd, 0);
 end;
 
+{ True when AFd is writable (or failed) at this moment. }
+function FdWritable(AFd: Int): Boolean;
+var
+  Pfd: array[0..7] of Byte;      { struct pollfd: fd, events, revents }
+begin
+  PInt32(@Pfd[0])^ := Int32(AFd);
+  PInt16(@Pfd[4])^ := POLLOUT;
+  PInt16(@Pfd[6])^ := 0;
+  Result := c_poll(@Pfd[0], 1, 0) <> 0;
+end;
+
 function FiberConnectT(AFd: Int; AAddr: Pointer; AAddrLen: Int; ADeadlineMs: Int64): Int;
 var
   Rc, SoErr, OptLen: Int;
+  Deadline, Left: Int64;
   WrOnly: TIoInterests;
   Peer: array[0..127] of Byte;
   PeerLen: Int32;
@@ -387,8 +433,21 @@ begin
     scheduler this waits in poll(2) -- before, a plain program gave up here on
     EINPROGRESS (BUG-20261106-http-client-plain-connect). }
   WrOnly := [ioWrite];
-  if not WaitForIo(AFd, WrOnly, ADeadlineMs) then
-    Exit(IO_ETIMEDOUT);
+  Left := ADeadlineMs;
+  Deadline := MonotonicNowNs() + ADeadlineMs * Int64(1000000);
+  { There is no operation to retry here, so ask whether the socket really is
+    writable: a wait may end without cause, and reading the outcome of a
+    connect still in progress took it for a failure. }
+  repeat
+    if not WaitForIo(AFd, WrOnly, Left) then
+      Exit(IO_ETIMEDOUT);
+    if ADeadlineMs > 0 then
+    begin
+      Left := (Deadline - MonotonicNowNs()) div Int64(1000000);
+      if Left <= 0 then
+        Left := 1;
+    end;
+  until FdWritable(AFd);
   SoErr := 0;
   OptLen := 4;
   if c_getsockopt(AFd, SOL_SOCKET_(), SO_ERROR_(), @SoErr, @OptLen) <> 0 then
@@ -418,6 +477,8 @@ function pthread_detach(Thread: Int64): Int32;
 function c_pipe(AFds: Pointer): Int32; external name 'pipe';
 function c_write(AFd: Int32; ABuf: Pointer; ALen: Int64): Int64;
   external name 'write';
+function c_read(AFd: Int32; ABuf: Pointer; ALen: Int64): Int64;
+  external name 'read';
 
 type
   { One lookup in flight.  Shared by the parked fiber and the helper thread;
@@ -431,7 +492,7 @@ type
     Port: UInt16;
     Addrs: TResolvedAddrs;
     WriteFd: Int;
-    Done: Int32;                  { set atomically once the helper is finished }
+    Done: TAtomicInt32;           { set once the helper is finished }
     constructor Create(const AHost: string; APort: UInt16; AWriteFd: Int);
   end;
 
@@ -440,7 +501,7 @@ begin
   Host := AHost;
   Port := APort;
   WriteFd := AWriteFd;
-  Done := 0;
+  Done.Store(0);
 end;
 
 procedure ResolveThreadEntry(Arg: Pointer);
@@ -453,7 +514,7 @@ begin
   B := 1;
   c_write(Job.WriteFd, @B, 1);    { wakes the parked fiber; Addrs is final }
   CloseSocket(Job.WriteFd);
-  _AtomicAddInt32(@Job.Done, 1);
+  Job.Done.Store(1, moRelease);
 end;
 
 function ResolveHostFiber(const AHost: string; APort: UInt16): TResolvedAddrs;
@@ -462,6 +523,7 @@ var
   Fds: array[0..1] of Int32;
   Tid: Int64;
   Cancelled: Boolean;
+  B: Byte;
 begin
   if CurrentFiberTask() = nil then
     Exit(GResolveFunc(AHost, APort));
@@ -479,14 +541,16 @@ begin
   pthread_detach(Tid);
   Cancelled := False;
   try
-    ParkForIo(Fds[0], [ioRead], 0);
+    { until the helper's byte is there: a wait may end without cause }
+    while WouldBlock(c_read(Fds[0], @B, 1)) do
+      ParkForIo(Fds[0], [ioRead], 0);
   except
     Cancelled := True;
   end;
   { The helper has written (or is about to) and then closes its end; only then
     is it safe to drop ours, or its write would hit a closed pipe. }
   if Cancelled then
-    while Job.Done = 0 do
+    while Job.Done.Load(moAcquire) = 0 do
       WaitFd(-1, False, 5);
   CloseSocket(Fds[0]);
   if Cancelled then

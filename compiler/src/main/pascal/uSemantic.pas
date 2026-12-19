@@ -51,9 +51,8 @@ type
     FTable:                TSymbolTable;
     FProg:                 TProgram;      { current program being analysed; set in Analyse }
     FCurrentUnit:          TUnit;        { current unit being analysed; nil during program analysis }
-    FMethodIndex:          TStringList;  { 'TypeName.MethodName' → TMethodDecl (not owned) }
     FProcIndex:            TStringList;  { 'ProcName' → TMethodDecl (not owned) }
-    { Overload groups: same keys as FProcIndex/FMethodIndex, but each entry's
+    { Overload groups: same keys as FProcIndex, or 'Type.Method'; each entry's
       Object is a TObjectList(False) holding EVERY decl registered under that
       key, in insertion order.  Lets per-call-site overload resolution fetch
       all candidates with one hashed IndexOf instead of a full scan of the
@@ -130,7 +129,6 @@ type
                                            '__closure_<n>' thunk names }
     FArrowTrialDepth:     Int;       { > 0 while ArrowBodyFits type-checks
                                            a '->' body against one overload }
-    FGenericMethodTemplates: TStringList; { 'OwnerType.Method' → TMethodDecl template (not owned) — generic methods with method-level <T> }
     FLoopDepth:            Int;      { depth of enclosing while/for — Break only legal if > 0 }
     FScopeDepth:           Int;      { mirrors FTable scope depth; used to detect main-level globals }
     FCurrentClass:         TRecordTypeDesc;  { class being analysed (set in AnalyseMethodDecl) }
@@ -180,7 +178,7 @@ type
     FEnumNameRoutines:     TStringList;
     FDeferredConsts:       TObjectList;  { not owned: scalar TConstDecls that wait for
                                            the block's types (FoldScalarConst) }
-    { frames of bare static-var names BindInstanceStaticVars bound, innermost
+    { frames of bare static-var names BindTypeStaticVars bound, innermost
       last (owned TBoundStaticFrame); hidden while a nested instantiation's
       bodies are analysed }
     FBoundStatics: TObjectList;
@@ -248,13 +246,6 @@ type
       the first call that omits it, but its names are in the declaring
       file, so none is recorded at the call. }
     FXrefSuspended:        Int;
-    FMethodOwnerHint:      string;       { receiver owning-unit hint for the NEXT
-                                           ResolveMethodOverload call, consumed and
-                                           cleared at its start.  Disambiguates a
-                                           method on a cross-unit same-named type to
-                                           the receiver's actual unit.  A field, not
-                                           a parameter, to keep ResolveMethodOverload
-                                           within the 6-register call ABI. }
     FCurrentEnclosingDecl: TMethodDecl;  { the innermost standalone proc/func currently being analysed;
                                            nil at program level.  Used to set EnclosingDecl on nested procs. }
     FUnitIfaces:           TStringList;  { owned list (case-insensitive) — keys are unit
@@ -356,7 +347,7 @@ type
     function BenignDuplicateExternal(ANew: TMethodDecl): Boolean;
 
     { Overload-group plumbing (see FProcGroups/FMethodGroups).  Every
-      FProcIndex/FMethodIndex AddObject must go through the Add*GroupEntry
+      FProcIndex AddObject must go through the Add*GroupEntry
       sibling so the groups stay complete; FProcIndex.Objects[] rewrites go
       through ReplaceProcIndexObject so the group sees the swap. }
     procedure AddGroupEntry(AGroups: TStringList; const AKey: string;
@@ -370,6 +361,7 @@ type
     procedure BuildUsesChain(AUsedUnits: TStringList);
 
     { Generic type instantiation: resolves 'TBox<Integer>' on demand. }
+    function  FindDerivedType(const AName: string): TTypeDesc;
     function  FindTypeOrInstantiate(const AName: string): TTypeDesc;
     { The 'class of' metaclass descriptor for the class ABase, created on
       first use.  Keyed on the descriptor, not the name: a program class
@@ -390,7 +382,8 @@ type
     function  InstantiateGenericInterfaceCore(const ATypeName: string): TInterfaceTypeDesc;
     function  InstantiateGenericProcTypeCore(const ATypeName: string): TProceduralTypeDesc;
     function  InstantiateGenericFuncCore(const AInstName: string): TMethodDecl;
-    function  InstantiateGenericMethodCore(const AOwnerType, AInstName: string): TMethodDecl;
+    function  InstantiateGenericMethodCore(AOwner: TRecordTypeDesc;
+                                           const AInstName: string): TMethodDecl;
     { Record the uses chain AUnit's own implementation sees. }
     procedure RegisterUnitChain(const AUnit: string; AIntfUses, AImplUses: TStringList);
     { Make ADeclUnit's uses chain the active one and open a generic view of it
@@ -475,13 +468,15 @@ type
     { Generic method instantiation: resolves 'Pick<Integer>' on an owner class
       on demand, preserving the implicit Self.  Returns the monomorphised
       TMethodDecl (with ResolvedEmitName set), or nil if not a generic method. }
-    function  InstantiateGenericMethod(const AOwnerType, AInstName: string): TMethodDecl;
+    function  InstantiateGenericMethod(AOwner: TRecordTypeDesc;
+                                       const AInstName: string): TMethodDecl;
     { The instance of generic method AInstName ('Pick<Int>') reached through
-      type ATypeName: the template is looked up on ATypeName and then on each
+      AType: the template is looked up on AType and then on each
       ancestor, and instantiated on the type that declares it.  nil when
       AInstName carries no type arguments or no type in the chain declares
       such a generic method. }
-    function  GenericMethodInstanceVia(const ATypeName, AInstName: string): TMethodDecl;
+    function  GenericMethodInstanceVia(AType: TRecordTypeDesc;
+      const AInstName: string): TMethodDecl;
 
     procedure AnalyseBlock(ABlock: TBlock; AIsProgramTop: Boolean = False);
     function FoldScalarConst(CD: TConstDecl): TTypeDesc;
@@ -492,6 +487,7 @@ type
     function  ResolveSetConstValue(ACD: TConstDecl; AIsInterface: Boolean;
       AVarSet: TTypeDesc): TSetTypeDesc;
     function  ResolveSetMemberOrd(const AMember: string; ACD: TConstDecl;
+                                  AWritten: TTypeDesc;
                                   var AEnumDesc: TEnumTypeDesc): Int;
     procedure AnalyseArrayConstDecls(ABlock: TBlock; AIsInterface: Boolean = False);
     { Build the (possibly nested) static-array type for a range-indexed array
@@ -579,20 +575,19 @@ type
     { A readable name for the indexed thing, for use in a diagnostic, or ''
       when the base is not a simple named entity. }
     function  IndexBaseDescr(AExpr: TASTExpr): string;
-    { Reject a compile-time-constant static-array index that falls outside the
-      declared bounds (BUG-20260921-const-array-index-out-of-bounds,
+    { Reject an index whose type is not the array's index enumeration, when it
+      has one (ADR-0152), and a compile-time-constant index that falls outside
+      the declared bounds (BUG-20260921-const-array-index-out-of-bounds,
       ADR-0133).  A non-constant index is checked at run time instead
       (CheckedIndex, ADR-0144).  ADescr names the array in the diagnostic
       (may be empty). }
-    procedure CheckConstArrayIndexInRange(AIndexExpr: TASTExpr;
-                                          AArrType: TTypeDesc;
-                                          const ADescr: string;
-                                          ALine, ACol: Int);
+    procedure CheckArrayIndex(AIndexExpr: TASTExpr; AArrType: TTypeDesc;
+      const ADescr: string; ALine, ACol: Int);
     { The index to use for AIndex into an array of type AArrType (ADR-0144):
       AIndex itself when no check is needed, else an index check
       (INDEX_CHECK_NAME) around it.  A static array's index is checked
       against its declared bounds unless it is a constant (which
-      CheckConstArrayIndexInRange has checked); an open array's always,
+      CheckArrayIndex has checked); an open array's always,
       against High(AOpenName).  A dynamic array checks its own (ADR-0134). }
     function  CheckedIndex(AIndex: TASTExpr; AArrType: TTypeDesc;
                            const AOpenName: string): TASTExpr;
@@ -640,8 +635,41 @@ type
       the named, inline, inferred-const and 'in [...]' set forms. }
     procedure CheckEnumSetBase(AEnum: TEnumTypeDesc; const AName: string;
                                ALine, ACol: Int);
-    function  ResolveArrayBound(const ABoundText: string): Int;
+    function  ResolveArrayBound(const ABoundText: string;
+      out AEnum: TTypeDesc): Int;
+    { The bounds ALowText..AHighText of an array dimension, and the enumeration
+      they belong to: nil for a range of integers or Booleans. }
+    procedure ResolveArrayRange(const ALowText, AHighText: string;
+      out ALow, AHigh: Int; out AEnum: TTypeDesc);
+    { Analyse AIndex, the index of an array of type AArrType; a member name
+      that several enumerations share follows the array's. }
+    function  AnalyseArrayIndex(var AIndex: TASTExpr;
+      AArrType: TTypeDesc): TTypeDesc;
     function  ResolveSubrangeSetType(const ASubrange: string): TSetTypeDesc;
+    procedure ResolveStringConstArrayElems(ACD: TConstDecl; AElemType: TTypeDesc);
+    { Fold the element texts of array constant or initialiser ACD, whose
+      scalar element type is AElemType, to the values the data section
+      takes. }
+    procedure FoldConstArrayElements(ACD: TConstDecl; AElemType: TTypeDesc);
+    { The constant AName names, when the text is qualified (TEnum.Member,
+      TFoo.Max, Unit.K): a constant identifier or member access, analysed.
+      nil for an unqualified name; an error when it names no constant.  The
+      caller frees it. }
+    function  QualifiedConstRef(const AName: string;
+      ALine, ACol: Int): TASTExpr;
+    { AExpr, a member access in a constant expression, names a scalar
+      constant; it is analysed when it has not been. }
+    function  IsConstMember(AExpr: TASTExpr): Boolean;
+    { The data text of a constant named AElem, of type AType with value AInt
+      or AStr, as an element of type AElemType. }
+    function  ConstElemText(const AElem: string; AElemType, AType: TTypeDesc;
+      AInt: Int64; const AStr: string; ALine, ACol: Int): string;
+    { Resolve a bare enum member that is the whole value AExpr of a constant
+      of type ATyp, as an assignment to that type does. }
+    procedure HintConstMember(AExpr: TASTExpr; ATyp: TTypeDesc);
+    { ResolveEnumMember for a name that may be qualified by its type. }
+    function  EnumMemberNamed(const AName: string;
+      AExpectedType: TTypeDesc): TEnumMemberRef;
     function  ResolveConstArrayElem(const AElem: string; AElemType: TTypeDesc;
                                     ALine, ACol: Int): string;
     procedure AnalyseTypeDecls(ABlock: TBlock);
@@ -660,6 +688,26 @@ type
     procedure AnalyseMethodDecl(AMethod: TMethodDecl; AClassType: TRecordTypeDesc);
     procedure AnalyseStandaloneDecls(ABlock: TBlock);
     procedure RegisterGenericFuncTemplate(ADecl: TMethodDecl);
+    { Check generic routine ABody against ADecl, its interface or 'forward'
+      declaration, and give it what only ADecl says: constraints and default
+      values. }
+    procedure CompleteGenericDecl(ABody, ADecl: TMethodDecl);
+    { Report ADecl, a second generic routine of its name.  AQualifier is
+      '' or, for a method, its type's name and a dot. }
+    procedure ReportDuplicateGenericRoutine(ADecl: TMethodDecl;
+      const AQualifier: string);
+    { Report a 'forward' declaration in ABlock, a program's or a unit's
+      implementation, whose body never follows. }
+    procedure CheckForwardsImplemented(ABlock: TBlock);
+    { Generic routine AName of the current unit or program has a body. }
+    function GenericRoutineHasBody(const AName: string): Boolean;
+    { Report generic routine AUnit.IntfBlock.ProcDecls[AIndex] when the
+      interface declares its name already. }
+    procedure CheckGenericIntfRoutineUnique(AUnit: TUnit; AIndex: Int);
+    { Report the second of two generic methods of one name in AMethods, the
+      methods of type ATypeName; nil is no methods. }
+    procedure CheckGenericMethodsUnique(const ATypeName: string;
+      AMethods: TObjectList);
     procedure AnalyseStandaloneBodies(ABlock: TBlock);
     procedure AnalyseStandaloneDecl(ADecl: TMethodDecl);
     { AWithResult: an enclosing function's Result is capturable -- true
@@ -824,8 +872,8 @@ type
       on no-match or ambiguity.  AArgs may be nil to fall back to
       first-name-match (used by paths that need the decl before args
       are analysed, e.g. zero-arg lookups). }
-    function  ResolveMethodOverload(const ATypeName, AMethodName: string;
-      AArgs: TObjectList; ALine, ACol: Int): TMethodDecl;
+    function  ResolveMethodOverload(AType: TRecordTypeDesc;
+      const AMethodName: string; AArgs: TObjectList; ALine, ACol: Int): TMethodDecl;
     { Score a pre-gathered arity-matched candidate list against AArgs and
       apply the tie-breakers (highest summed score, then fewer defaulted
       slots, then more exact matches).  Shared by ResolveMethodOverload and
@@ -843,9 +891,9 @@ type
     function  ResolveOperatorOverload(AKind: TOperatorKind;
       ALType, ARType: TTypeDesc; AArgs: TObjectList;
       ALine, ACol: Int): TMethodDecl;
-    { Append every `class operator` of AKind declared on ATypeName or an
+    { Append every `class operator` of AKind declared on AType or an
       ancestor to ACandidates, skipping nodes already present. }
-    procedure GatherOperatorCandidates(const ATypeName: string;
+    procedure GatherOperatorCandidates(AType: TRecordTypeDesc;
       AKind: TOperatorKind; ACandidates: TObjectList);
     { Operator fallback for AnalyseBinaryExpr.  Runs only after every built-in
       rule has declined and at least one operand is a record or class.  On a
@@ -867,6 +915,21 @@ type
       a TBinaryExpr in those slots would match none of it.  Use this wherever
       an expression slot can hold a record- or class-valued expression. }
     function  AnalyseExprSlot(var ASlot: TASTExpr): TTypeDesc;
+    { As AnalyseExprSlot, for a value bound for a variable, field or property
+      of type ATarget: an array constant given to a dynamic array becomes the
+      conversion that copies it (AdaptArrayConst). }
+    function  AnalyseValueSlot(var ASlot: TASTExpr;
+      ATarget: TTypeDesc): TTypeDesc;
+    { True when AExpr, analysed, names an array constant that converts to the
+      dynamic array type ATarget (ADR-0151): the same element type, and an
+      index that starts at 0 as a dynamic array's does. }
+    function  ArrayConstConverts(ATarget: TTypeDesc;
+      AExpr: TASTExpr): Boolean;
+    { Replace AExpr by its conversion to ATarget when ArrayConstConverts. }
+    procedure AdaptArrayConst(var AExpr: TASTExpr; ATarget: TTypeDesc);
+    { The same for argument AIdx of a call. }
+    procedure AdaptArrayConstArg(AArgs: TObjectList; AIdx: Int;
+      ATarget: TTypeDesc);
     { Rebind ASlot if it is a lowered TBinaryExpr; no-op otherwise. }
     procedure UnwrapLoweredOperator(var ASlot: TASTExpr);
     { AnalyseExprSlot for an element of an owned expression list (argument
@@ -880,6 +943,9 @@ type
     function  InstanceMethodKey(AMethods: TObjectList; AIndex: Int): string;
     procedure CheckImplMatchesDecl(AImpl, ADecl: TMethodDecl;
       const AImplSig: string);
+    { Reject an implementation that renames or reorders the parameters of its
+      declaration; the two already have the same parameter count. }
+    procedure CheckImplParamNames(AImpl, ADecl: TMethodDecl);
     function  ImplSpellingMatches(AImpl, ADecl: TMethodDecl): Boolean;
     procedure ReportImplSpellingMismatch(AImpl, ADecl: TMethodDecl);
     { Two overloads of one name whose parameters are the same types (an alias
@@ -966,8 +1032,9 @@ type
     procedure WarnLoopSharedCaptures(AThunk: TMethodDecl);
     function  ForInCopyRoot(AExpr: TASTExpr): string;
     { The variable whose own storage AExpr is part of: AExpr itself, or a
-      field or static-array element of a record or static array reached
-      through no class, pointer, property or call.  '' when there is none. }
+      field or static-array element of a record or static array, a byte of
+      a string or an element of an open array, reached through no class,
+      pointer, property or call.  '' when there is none. }
     function  ValueStorageRoot(AExpr: TASTExpr): string;
     { True when AName is a constant that has storage: a record constant or an
       array constant.  Its storage is read-only. }
@@ -975,6 +1042,29 @@ type
     { True when AExpr is part of the storage of a record or array constant }
     function  IsConstStorage(AExpr: TASTExpr): Boolean;
     procedure RejectConstStorageWrite(const AName: string; ALine, ACol: Int);
+    { The const parameter whose own storage AExpr is, or is part of (as
+      ValueStorageRoot walks it, through record fields and the elements of a
+      static array, open array or string), or nil.  The object, pointee or
+      dynamic-array elements a const parameter refers to are not its
+      storage: they stay writable (ADR-0150). }
+    function  ConstParamRoot(AExpr: TASTExpr): TSymbol;
+    { True when ASym is a const parameter, or an anonymous method's captured
+      copy of one: read-only either way (ADR-0150) }
+    function  IsReadOnlyParam(ASym: TSymbol): Boolean;
+    { Records on the lifted thunk AThunk the const parameters of the
+      enclosing routines that its body could capture }
+    procedure NoteCapturableConstParams(AThunk: TMethodDecl);
+    { True when the record-field write AAssign stores outside the record:
+      R.D[I] := V on a dynamic-array field, or R.O[I] := V through a class
+      or interface field's default property }
+    function  FieldWriteReachesShared(AAssign: TFieldAssignment;
+      AFld: TFieldInfo): Boolean;
+    { An error when ASym is a const parameter: its slot borrows the caller's
+      value and is read-only (ADR-0150).  RejectConstParamAssign is for an
+      assignment, RejectConstParamByRef for a var or out argument or a
+      built-in that modifies its argument. }
+    procedure RejectConstParamAssign(ASym: TSymbol; ALine, ACol: Int);
+    procedure RejectConstParamByRef(ASym: TSymbol; ALine, ACol: Int);
     procedure WarnIfForInElementWrite(AStmt: TStaticSubscriptAssign);
     { Enforce the lvalue constraint on every var/out actual of a resolved method
       call, and emit the BUG-001 for-in warning for each.  Method-call paths
@@ -1003,6 +1093,12 @@ type
       AParamNames, AArgs: TStringList): TObjectList;
     function ResolveIntfParam(AInfo: TIntfParamInfo): TTypeDesc;
     procedure AnalyseCaseStmt(AStmt: TCaseStmt);
+    { A call of static method AExpr.Name on AType, ATypeName as written: the
+      arguments, the overload and the checks. }
+    function AnalyseStaticCallOn(AExpr: TMethodCallExpr; AType: TRecordTypeDesc;
+      const ATypeName: string): TTypeDesc;
+    function OperatorOwner(AMDecl: TMethodDecl;
+      ALType, ARType: TTypeDesc): TRecordTypeDesc;
     function  AnalyseMethodCallExpr(AExpr: TMethodCallExpr): TTypeDesc;
     function  AnalyseFuncCallExpr(AExpr: TFuncCallExpr): TTypeDesc;
     { Concat(A, B, ...) on strings or dynamic arrays of one type: lowered to
@@ -1040,8 +1136,9 @@ type
       ALine, ACol: Int): TASTExpr;
     function  AnalysedRecvIdent(const AName: string;
       ALine, ACol: Int): TASTExpr;
-    function  StorageName(ASym: TSymbol; ALine, ACol: Int): string;
-    function  IsStaticVarOf(const ATypeName, AName: string): Boolean;
+    function  StorageName(ASym: TSymbol; ALine, ACol: Int;
+      AQualified: Boolean = False): string;
+    function  IsStaticVarOf(AType: TTypeDesc; const AName: string): Boolean;
     function  BuildStaticSetterCall(AOwner: TRecordTypeDesc; AProp: TPropertyInfo;
       AIndex, AValue: TASTExpr; ANode: TASTNode): TASTStmt;
     procedure LowerStaticPropWrite(AAssign: TFieldAssignment;
@@ -1074,7 +1171,9 @@ type
     function  BuildSetterCall(ARecv: TASTExpr; AProp: TPropertyInfo;
       AIndex, AValue: TASTExpr; ANode: TASTNode): TASTStmt;
     function  BuildIndexedGetterCall(AAccess: TFieldAccessExpr): TASTExpr;
-    procedure AnalyseIntfPropIndex(AProp: TPropertyInfo; AIndex: TASTExpr;
+    procedure AnalysePropIndex(var AIndex: TASTExpr; AProp: TPropertyInfo;
+      ALine, ACol: Int);
+    procedure AnalyseIntfPropIndex(AProp: TPropertyInfo; var AIndex: TASTExpr;
       const AIntfName, APropName: string; ALine, ACol: Int);
     procedure LowerIntfPropWrite(AAssign: TFieldAssignment;
       AIntf: TInterfaceTypeDesc; ARecvSym: TSymbol);
@@ -1136,6 +1235,7 @@ type
       "Cannot infer" diagnostic instead of reaching codegen untyped. }
     procedure FinishArrowArgs(AArgs: TObjectList; AMDecl: TMethodDecl);
     function  AnalyseAnonMethodExpr(AExpr: TAnonMethodExpr): TTypeDesc;
+    function  IsBorrowedSlot(AExpr: TASTExpr): Boolean;
     procedure InheritEnclosingConsts(ADecl: TMethodDecl);
     procedure AnalyseVarDeclStmt(AStmt: TVarDeclStmt);
     procedure PromoteAnonCaptures(AThunk: TMethodDecl);
@@ -1233,7 +1333,16 @@ type
 
     procedure AnalyseCompoundBody(ABody: TCompoundStmt);
     procedure LowerUnitSection(AUnit: TUnit; AFinal: Boolean);
-    function  FindMethodDecl(const ATypeName, AMethodName: string): TMethodDecl;
+    { The methods named AMethodName that AType itself declares.  Methods are
+      indexed by the type's name, so those of another unit's type of that
+      name are left out. }
+    function  MethodsDeclaredBy(AType: TRecordTypeDesc;
+      const AMethodName: string): TObjectList;
+    { The first method AMethodName of AType or its nearest ancestor that has
+      one.  AType is the type itself, not its name, which another unit's type
+      may share; the same goes for the other lookups of a receiver's methods. }
+    function  FindMethodDecl(AType: TRecordTypeDesc;
+      const AMethodName: string): TMethodDecl;
     { Walks ART's class hierarchy upward and returns the class that actually
       declares accessor AMethodName (ART itself when none does, e.g. an
       abstract or forward accessor).  Property accessors are mangled as
@@ -1244,11 +1353,19 @@ type
       property need not be visible where it is used. }
     function  PropAccessorOwnerDesc(ART: TRecordTypeDesc;
       const AMethodName: string): TRecordTypeDesc;
+    { The method or field behind property AProp of AOwner reads and writes a
+      value of the property's type, and takes its index. }
+    procedure CheckPropertyAccessors(AOwner: TRecordTypeDesc;
+      AProp: TPropertyInfo; ALine, ACol: Int);
+    procedure CheckAccessorMethod(AOwner: TRecordTypeDesc;
+      AProp: TPropertyInfo; const AMethodName: string; AIsRead: Boolean;
+      ALine, ACol: Int);
     { Returns the vtable slot of property accessor AMethodName as seen from
-      the static receiver type ATypeName, or -1 when the accessor is not
+      the static receiver type AType, or -1 when the accessor is not
       virtual (a static call).  A virtual accessor must dispatch through the
       vtable so an overridden getter/setter is reached. }
-    function  PropAccessorVSlot(const ATypeName, AMethodName: string): Int;
+    function  PropAccessorVSlot(AType: TRecordTypeDesc;
+      const AMethodName: string): Int;
     { Attribute helpers.  AttrMatches performs the Delphi-style suffix-drop
       lookup: [Weak] and [WeakAttribute] both resolve to the recognised
       attribute 'Weak'.  HasWeakAttribute scans an attribute list for
@@ -1276,6 +1393,11 @@ type
     procedure TransferDefaultValues(AFrom, AInto: TMethodDecl);
     procedure AnalyseDefaultValueExpr(APar: TMethodParam;
       const AContext: string; ALine, ACol: Int);
+    { AnalyseDefaultValueExpr in the view of ADeclUnit, the unit that
+      declared the parameter: a default names constants as that unit sees
+      them, not as the calling unit does. }
+    procedure AnalyseDefaultInDeclUnit(APar: TMethodParam;
+      const ADeclUnit, AContext: string; ALine, ACol: Int);
     function  CloneDefaultExprNode(ASrc: TASTExpr): TASTExpr;
     { A set-constant parameter default ([], [mShift], [lo..hi]): every element
       a literal or named constant, typed against the formal's set. }
@@ -1283,7 +1405,7 @@ type
       AExpr: TArrayLiteralExpr; ALine, ACol: Int);
     function  IsDefaultSetConstNode(AExpr: TASTExpr): Boolean;
     procedure AppendDefaultArg(AArgs: TObjectList; Par: TMethodParam;
-      const AContext: string; ALine, ACol: Int);
+      const AContext, ADeclUnit: string; ALine, ACol: Int);
     procedure AppendDefaultArgs(AArgs: TObjectList; ADecl: TMethodDecl;
       const AContext: string; ALine, ACol: Int);
 
@@ -1323,6 +1445,11 @@ type
       const AContext: string; ALine, ACol: Int);
     procedure CheckArgConventions(ACand: TMethodDecl; AArgs: TObjectList;
       const AName: string; ALine, ACol: Int);
+    { A constant of type AActual folded into a slot of type AExpected: the
+      folding paths keep only the ordinal, so they reject a value of another
+      enumeration here, as CheckTypesMatch does for an expression. }
+    procedure CheckConstEnumeration(AExpected, AActual: TTypeDesc;
+      const AContext: string; ALine, ACol: Int);
     procedure CheckTypesMatch(AExpected, AActual: TTypeDesc;
       const AContext: string; ALine, ACol: Int);
     { Returns True if AActual is AExpected or a subclass of AExpected. }
@@ -1336,12 +1463,16 @@ type
     { IFoo(X): a checked conversion, accepted where X converts to IFoo }
     procedure AnalyseInterfaceCast(AExpr: TFuncCallExpr; AIntf: TTypeDesc);
     procedure UseSiteError(const AMsg: string);
-    procedure BindInstanceStaticVars(const AInstName: string;
-      AFields: TObjectList);
-    procedure UnbindInstanceStaticVars;
+    { Bind the bare names of the static vars of AType and its ancestors in the
+      current scope, around a method body.  A static var is otherwise defined
+      under its bare name once for the program, and of several that share a
+      name that is the first -- a method of TB wrote TA's Count.  Paired with
+      UnbindTypeStaticVars. }
+    procedure BindTypeStaticVars(AType: TRecordTypeDesc);
+    procedure UnbindTypeStaticVars;
     function  HideBoundStatics: TObjectList;
     procedure RestoreBoundStatics(AHidden: TObjectList);
-    procedure DefineGenericStaticVar(const AInstName: string;
+    procedure DefineGenericStaticVar(AInst: TRecordTypeDesc;
       AFDecl: TFieldDecl; const AFldName: string; AType: TTypeDesc;
       const ADeclUnit: string);
     procedure RegisterGenericInstanceMembers(const AInstName, ADeclUnit: string;
@@ -1487,6 +1618,10 @@ type
       backend resolving the bare name could only find the last-wins winner,
       so the qualified or shadowed unit's slot was unreachable. }
     function ContestedVarEmitName(ASym: TSymbol; AQualified: Boolean): string;
+    { The type or variable a receiver written Unit.Name names (Unit.TFoo.F :=
+      X, Unit.V.M()), or nil for any other receiver.  The caller takes it for
+      the receiver, as it does one written without the unit. }
+    function QualifiedRecvSym(ARecv: TASTExpr): TSymbol;
 
     { Define a type name with the same cross-unit last-found-wins rule as
       DefineGlobalLastWins: a collision against a type owned by a DIFFERENT
@@ -1533,6 +1668,12 @@ type
     { How many enums declare a member of this name.  >1 means a bare,
       context-free reference is ambiguous and must be qualified. }
     function EnumMemberCandidateCount(const AName: string): Int;
+    { True when ARef's enum is visible from the unit being analysed, so its
+      members are candidates for a bare member name.  FEnumMemberIndex holds
+      every enum the compilation has loaded, but, as for any other name, a
+      unit the current one does not use contributes none (GH #248), and nor
+      does a routine whose body is not being analysed. }
+    function EnumRefVisible(ARef: TEnumMemberRef): Boolean;
 
     { Comma-separated names of every enum that declares a member AName, in
       declaration order — used to spell out an ambiguity in diagnostics. }
@@ -1553,8 +1694,9 @@ type
     function EnumArgHint(const AName: string; AArity, APos: Int;
                          const AMember: string): TTypeDesc;
     { Like EnumArgHint but walks the method overload set up the inheritance
-      chain of ATypeName (mirrors ResolveMethodOverload's candidate walk). }
-    function EnumMethodArgHint(const ATypeName, AMethodName: string;
+      chain of AType (mirrors ResolveMethodOverload's candidate walk). }
+    function EnumMethodArgHint(AType: TRecordTypeDesc;
+                               const AMethodName: string;
                                AArity, APos: Int;
                                const AMember: string): TTypeDesc;
     { True if AArg is a bare identifier that names an enum member and is not a
@@ -1567,8 +1709,9 @@ type
       Foo's parameter enum even when meVal is shared by several enums, and
       keeps the no-warning path for an otherwise-ambiguous bare member. }
     procedure HintBareEnumArgs(const AName: string; AArgs: TObjectList);
-    { As HintBareEnumArgs, for a method call on a receiver of type ATypeName. }
-    procedure HintBareEnumMethodArgs(const ATypeName, AMethodName: string;
+    { As HintBareEnumArgs, for a method call on a receiver of type AType. }
+    procedure HintBareEnumMethodArgs(AType: TRecordTypeDesc;
+                                     const AMethodName: string;
                                      AArgs: TObjectList);
 
     { Reserve a module name in the current scope (issue #84).  Defines
@@ -1634,7 +1777,16 @@ type
     { True when '<ATypeName>.<AMemberName>' names a registered const member.
       Lets a qualified member-const read be told apart from a constructor
       call on a non-class type, which otherwise share a syntax. }
-    function IsTypeConstMember(const ATypeName, AMemberName: string): Boolean;
+    function IsTypeConstMember(AType: TTypeDesc; const AMemberName: string): Boolean;
+    { The static var, member constant or nested type AName that AType itself
+      declares, or nil.  Found through the type, not by the name 'TFoo.Name':
+      another unit's type may share that name. }
+    function MemberOf(AType: TTypeDesc; const AName: string): TSymbol;
+    { MemberOf AType or, failing that, of its nearest ancestor that has one. }
+    function InheritedMember(AType: TTypeDesc; const AName: string): TSymbol;
+    { The type that declares property AProp: ARecvType or its ancestor. }
+    function PropDeclaringType(ARecvType: TRecordTypeDesc;
+      AProp: TPropertyInfo): TRecordTypeDesc;
 
     { Resolve a bare const member name against AFromClass and its ancestors,
       returning the symbol registered under the qualified key, or nil.  Member
@@ -1762,7 +1914,7 @@ type
     without side effects; never escapes ArrowBodyFits. }
   EArrowTrialAbort = class(Exception);
 
-  { The bare static-var names BindInstanceStaticVars defined in one scope
+  { The bare static-var names BindTypeStaticVars defined in one scope
     (Syms not owned: the scope owns them while they are defined in it). }
   TBoundStaticFrame = class
   public
@@ -1784,6 +1936,9 @@ type
     PinSyms:    TObjectList;   { owns the pinned TSymbols }
     DeclUnit:   string;        { the unit declaring the generic viewed }
     InstName:   string;        { the instance (or routine instance) viewed }
+    { A default argument's view: positions in it are the call site's, in
+      the unit being analysed, so errors name no generic view. }
+    AtCallSite: Boolean;
   end;
 
 { Split the argument list of a generic instance name -- the text between
@@ -1850,11 +2005,10 @@ end;
   through the RTL also drops the last libc dependency in this path, so a --static
   (libc-free) build of the compiler links without strtod. }
 function _StrToDouble(S: Pointer): Float64; external name '_StrToDouble';
-function _DoubleToStr(V: Float64): string; external name '_DoubleToStr';
 
 function RawDoubleToStr(V: Float64): string;
 begin
-  Result := _DoubleToStr(V);
+  Result := DoubleToStr(V);
 end;
 
 { The suffix for an "Undeclared function/procedure" error when the name
@@ -2013,8 +2167,6 @@ begin
   inherited Create();
   FBoundStatics := TObjectList.Create(True);
   FTable                := TSymbolTable.Create();
-  FMethodIndex          := TStringList.Create();
-  FMethodIndex.CaseSensitive := False;
   FProcIndex            := TStringList.Create();
   FProcIndex.CaseSensitive := False;
   FProcGroups           := TStringList.Create();
@@ -2029,8 +2181,6 @@ begin
   FEnumOrderCounter     := 0;
   FGenericFuncTemplates := TStringList.Create();
   FGenericFuncTemplates.CaseSensitive := False;
-  FGenericMethodTemplates := TStringList.Create();
-  FGenericMethodTemplates.CaseSensitive := False;
   FCurrentUsesChain     := TStringList.Create();
   FCurrentUsesChain.CaseSensitive := False;
   FUnitChains           := TStringList.Create();
@@ -2125,7 +2275,6 @@ begin
   FUnitChains.Free();
   FCurrentUsesChain.Free();
   FGenericFuncTemplates.Free();
-  FGenericMethodTemplates.Free();
   { Releasing the keep-alive releases every group list; the group string
     lists themselves only hold raw pointers. }
   FGroupKeepAlive.Free();
@@ -2134,7 +2283,6 @@ begin
   FProcGroups.Free();
   FMethodGroups.Free();
   FProcIndex.Free();
-  FMethodIndex.Free();
   FTable.Free();
   inherited Destroy();
 end;
@@ -2203,7 +2351,12 @@ var
 begin
   Depth := 0;
   if FGenericViews <> nil then
+  begin
     Depth := FGenericViews.Count;
+    while (Depth > 0) and
+          TGenericViewFrame(FGenericViews.Items[Depth - 1]).AtCallSite do
+      Depth := Depth - 1;
+  end;
   Self.SemanticErrorInView(AMsg, ALine, ACol, Depth);
 end;
 
@@ -2224,7 +2377,7 @@ var
   Msg: string;
   View: TGenericViewFrame;
 begin
-  Msg := AMsg;
+  Msg := WithoutLocalKeys(AMsg);
   { A name that failed only because its unit is not in the uses clause (GH
     #248): say which unit declares it.  A classic name hidden in
     ClassicPascalTypes gets the D11 hint instead, which names that unit; one
@@ -2248,7 +2401,7 @@ begin
   begin
     View := TGenericViewFrame(FGenericViews.Items[AViewDepth - 1]);
     Msg := Format('%s at line %d col %d in %s (instantiated as %s',
-      [Msg, ALine, ACol, View.DeclUnit, View.InstName]);
+      [Msg, ALine, ACol, View.DeclUnit, WithoutLocalKeys(View.InstName)]);
     if FCurrentUnitName <> '' then
       Msg := Msg + ' in ' + FCurrentUnitName;
     raise ESemanticError.Create(Msg + ')');
@@ -2281,10 +2434,27 @@ begin
     SemanticError(
       Format('A generic type may not declare a nested type (''%s'')',
         [ATD.Name]), ATD.Line, ATD.Col);
+  if (ATD.Def is TGenericTypeDef) and
+     (TGenericTypeDef(ATD.Def).ClassDef <> nil) then
+    CheckGenericMethodsUnique(ATD.Name,
+      TGenericTypeDef(ATD.Def).ClassDef.Methods)
+  else if (ATD.Def is TGenericRecordDef) and
+          (TGenericRecordDef(ATD.Def).RecordDef <> nil) then
+    CheckGenericMethodsUnique(ATD.Name,
+      TGenericRecordDef(ATD.Def).RecordDef.Methods);
   if FCurrentUnitName <> '' then
     CurUnit := FCurrentUnitName
   else
     CurUnit := '<program>';
+  { A second template of the name was registered and never found: every use
+    bound the first.  Templates have no scope of their own, so this includes
+    one declared inside another routine. }
+  if (FTable.FindGeneric(ATD.Name) <> nil) and
+     (FTable.FindGeneric(ATD.Name) <> ATD.Def) and
+     SameText(FTable.GenericDeclUnit(ATD.Name), CurUnit) then
+    SemanticError(Format('Duplicate generic type name ''%s'': a generic type ' +
+      'has one declaration in a unit or program, wherever it is declared; ' +
+      'rename one of them', [ATD.Name]), ATD.Line, ATD.Col);
   PrevUnit := FTable.RegisterGeneric(ATD.Name, ATD.Def, CurUnit);
   if PrevUnit <> '' then
     SemanticError(GenericCollisionMsg('Generic type', ATD.Name, PrevUnit, CurUnit),
@@ -2320,9 +2490,10 @@ var
 begin
   if FCurrentUnitName <> '' then
     Full := Format('Warning: %s at line %d col %d in %s',
-      [AMsg, ALine, ACol, FCurrentUnitName])
+      [WithoutLocalKeys(AMsg), ALine, ACol, FCurrentUnitName])
   else
-    Full := Format('Warning: %s at line %d col %d', [AMsg, ALine, ACol]);
+    Full := Format('Warning: %s at line %d col %d',
+      [WithoutLocalKeys(AMsg), ALine, ACol]);
   FWarnings.Add(Full);
   if not GQuietWarnings then
     WriteLn(StdErr, Full);
@@ -2418,6 +2589,9 @@ begin
     else if (AExpectedType is TSetTypeDesc) and
             (TSetTypeDesc(AExpectedType).BaseType is TEnumTypeDesc) then
       WantEnum := TEnumTypeDesc(TSetTypeDesc(AExpectedType).BaseType);
+    { the index lists the members under the enumeration, not its subranges }
+    if WantEnum <> nil then
+      WantEnum := WantEnum.Host();
   end;
 
   Best  := nil;
@@ -2426,9 +2600,14 @@ begin
   begin
     if not SameText(FEnumMemberIndex.Strings[I], AName) then Continue;
     Ref := TEnumMemberRef(FEnumMemberIndex.Objects[I]);
-    { Context hit: an enum the caller asked for wins outright. }
+    { Context hit: an enum the caller asked for wins outright, even from a
+      unit this one does not use -- the expected type names it, as in
+      F(rmHalfUp) for a parameter of an enum declared by a unit F's unit
+      uses. }
     if (WantEnum <> nil) and (Ref.EnumDesc = WantEnum) then
       Exit(Ref);
+    { Without that, only enums visible from here are candidates. }
+    if not Self.EnumRefVisible(Ref) then Continue;
     Inc(Count);
     { Track the latest-declared candidate for the context-free fallback. }
     if (Best = nil) or (Ref.Order > Best.Order) then
@@ -2475,6 +2654,11 @@ begin
   CoerceRoutineToTarget(AExpr, AExpectedType);
   Result := AnalyseExprHintedNoUnwrap(AExpr, AExpectedType);
   Self.UnwrapLoweredOperator(AExpr);
+  if Self.ArrayConstConverts(AExpectedType, AExpr) then
+  begin
+    Self.AdaptArrayConst(AExpr, AExpectedType);
+    Result := AExpectedType;
+  end;
 end;
 
 function TSemanticAnalyser.AnalyseExprHintedNoUnwrap(AExpr: TASTExpr;
@@ -2509,13 +2693,30 @@ begin
   end;
 end;
 
+function TSemanticAnalyser.EnumRefVisible(ARef: TEnumMemberRef): Boolean;
+var
+  U: string;
+begin
+  { a routine's own enum is visible in that routine only }
+  if ARef.EnumDesc.LocalKey <> '' then
+    Exit(FTable.IsLocalTypeInScope(ARef.EnumDesc));
+  U := ARef.EnumDesc.OwningUnit;
+  { A builtin or program-scope enum, a unit the uses chains do not know (the
+    RTL), or a generic body, which may name any type through its arguments
+    (as in TSymbolTable.LookupCore), is not judged. }
+  Result := (U = '') or (FGenericViews.Count > 0) or
+    (FTable.SuppressVisibility > 0) or (FUnitChains.IndexOf(U) < 0) or
+    Self.IsUnitVisible(U);
+end;
+
 function TSemanticAnalyser.EnumMemberCandidateCount(const AName: string): Int;
 var
   I: Int;
 begin
   Result := 0;
   for I := 0 to FEnumMemberIndex.Count - 1 do
-    if SameText(FEnumMemberIndex.Strings[I], AName) then
+    if SameText(FEnumMemberIndex.Strings[I], AName) and
+       Self.EnumRefVisible(TEnumMemberRef(FEnumMemberIndex.Objects[I])) then
       Inc(Result);
 end;
 
@@ -2526,7 +2727,8 @@ var
 begin
   Result := '';
   for I := 0 to FEnumMemberIndex.Count - 1 do
-    if SameText(FEnumMemberIndex.Strings[I], AName) then
+    if SameText(FEnumMemberIndex.Strings[I], AName) and
+       Self.EnumRefVisible(TEnumMemberRef(FEnumMemberIndex.Objects[I])) then
     begin
       Ref := TEnumMemberRef(FEnumMemberIndex.Objects[I]);
       if Result <> '' then
@@ -2586,53 +2788,40 @@ begin
   Result := Found;
 end;
 
-function TSemanticAnalyser.EnumMethodArgHint(const ATypeName, AMethodName: string;
-  AArity, APos: Int; const AMember: string): TTypeDesc;
+function TSemanticAnalyser.EnumMethodArgHint(AType: TRecordTypeDesc;
+  const AMethodName: string; AArity, APos: Int;
+  const AMember: string): TTypeDesc;
 var
-  CurrName: string;
-  Sym:      TSymbol;
-  RT:       TRecordTypeDesc;
-  Grp:      TObjectList;
+  Walk:     TRecordTypeDesc;
+  Methods:  TObjectList;
   K:        Int;
-  Cand:     TMethodDecl;
   Enum:     TTypeDesc;
-  Found:    TTypeDesc;
   SawHiding: Boolean;
 begin
-  Result   := nil;
-  Found    := nil;
-  CurrName := ATypeName;
+  Result := nil;
+  Walk := AType;
   { Walk the inheritance chain exactly as ResolveMethodOverload does: a
     non-`overload` method at a level hides inherited same-named methods. }
-  while CurrName <> '' do
+  while Walk <> nil do
   begin
-    Grp := GroupOf(FMethodGroups, CurrName + '.' + AMethodName);
+    Methods := MethodsDeclaredBy(Walk, AMethodName);
     SawHiding := False;
-    if Grp <> nil then
-      for K := 0 to Grp.Count - 1 do
-      begin
-        Cand := TMethodDecl(Grp.Items[K]);
-        if not Cand.IsOverload then SawHiding := True;
-        Enum := EnumOfParamAccepting(Cand, AArity, APos, AMember);
-        if Enum <> nil then
-        begin
-          if Found = nil then
-            Found := Enum
-          else if Found <> Enum then
-            Exit(nil);
-        end;
-      end;
-    if SawHiding then Break;
-    Sym := FTable.Lookup(CurrName);
-    if (Sym <> nil) and (Sym.TypeDesc is TRecordTypeDesc) then
+    for K := 0 to Methods.Count - 1 do
     begin
-      RT := TRecordTypeDesc(Sym.TypeDesc);
-      if RT.Parent <> nil then CurrName := RT.Parent.Name else Break;
-    end
-    else
-      Break;
+      if not TMethodDecl(Methods.Items[K]).IsOverload then SawHiding := True;
+      Enum := EnumOfParamAccepting(TMethodDecl(Methods.Items[K]), AArity, APos,
+        AMember);
+      if Enum <> nil then
+      begin
+        if Result = nil then
+          Result := Enum
+        else if Result <> Enum then
+          Exit(nil);
+      end;
+    end;
+    if SawHiding then Break;
+    Walk := Walk.Parent;
   end;
-  Result := Found;
 end;
 
 function TSemanticAnalyser.BareEnumArgCandidate(AArg: TASTExpr): Boolean;
@@ -2642,8 +2831,10 @@ begin
   if TIdentExpr(AArg).IsConstant then Exit;
   { A real symbol of that name always wins. }
   if FTable.Lookup(TIdentExpr(AArg).Name) <> nil then Exit;
-  { Only worth steering when the name is a known enum member. }
-  Result := EnumMemberCandidateCount(TIdentExpr(AArg).Name) > 0;
+  { Only worth steering when the name is a member of some loaded enum --
+    any, not only the visible ones: the parameter type, not this unit's
+    uses, then says which enum is meant. }
+  Result := FEnumMemberIndex.IndexOf(TIdentExpr(AArg).Name) >= 0;
 end;
 
 procedure TSemanticAnalyser.HintBareEnumArgs(const AName: string;
@@ -2664,8 +2855,8 @@ begin
   end;
 end;
 
-procedure TSemanticAnalyser.HintBareEnumMethodArgs(const ATypeName,
-  AMethodName: string; AArgs: TObjectList);
+procedure TSemanticAnalyser.HintBareEnumMethodArgs(AType: TRecordTypeDesc;
+  const AMethodName: string; AArgs: TObjectList);
 var
   I:    Int;
   Arg:  TASTExpr;
@@ -2676,7 +2867,7 @@ begin
   begin
     Arg := TASTExpr(AArgs.Items[I]);
     if not BareEnumArgCandidate(Arg) then Continue;
-    Hint := EnumMethodArgHint(ATypeName, AMethodName, AArgs.Count, I,
+    Hint := EnumMethodArgHint(AType, AMethodName, AArgs.Count, I,
       TIdentExpr(Arg).Name);
     if Hint <> nil then
       TryResolveBareEnumIdent(Arg, Hint);
@@ -2844,7 +3035,7 @@ end;
   type defines the slot (weak, so the linker keeps one), exactly as the
   instance's methods are (BUG-004).  Reachable bare inside the instance's
   methods and qualified as TCnt<Int>.Count, like a plain class's. }
-procedure TSemanticAnalyser.DefineGenericStaticVar(const AInstName: string;
+procedure TSemanticAnalyser.DefineGenericStaticVar(AInst: TRecordTypeDesc;
   AFDecl: TFieldDecl; const AFldName: string; AType: TTypeDesc;
   const ADeclUnit: string);
 var
@@ -2852,68 +3043,70 @@ var
   Sym: TSymbol;
   Owner: string;
 begin
-  EmitName := 'gsv_' + CodegenMangle(AInstName) + '_' + AFldName;
+  EmitName := 'gsv_' + CodegenMangle(AInst.Name) + '_' + AFldName;
   FTable.NoteClassVarEmit(EmitName);
   AFDecl.ClassVarEmitName := EmitName;
   if (ADeclUnit <> '') and (ADeclUnit <> '<program>') then
     Owner := ADeclUnit
   else
     Owner := FCurrentUnitName;
-  Sym := TSymbol.Create(AInstName + '.' + AFldName, skVariable, AType);
+  Sym := TSymbol.Create(AInst.Name + '.' + AFldName, skVariable, AType);
   Sym.IsGlobal := True;
   Sym.IsClassVar := True;
   Sym.GlobalEmitName := EmitName;
   Sym.Visibility := AFDecl.Visibility;
-  Sym.OwnerTypeName := AInstName;
+  Sym.OwnerTypeName := AInst.Name;
   Sym.OwningUnit := Owner;
-  if not FTable.DefineGlobal(Sym) then
+  if FTable.DefineGlobal(Sym) then
+    AInst.AddMember(AFldName, Sym)
+  else
     Sym.Free();
 end;
 
-{ Bind the bare names of a generic instance's static vars in the current
-  (type-parameter) scope while its method bodies are analysed, so Count,
-  O.N := V, D[0] := V and every other bare-name path reach the instance's
-  one slot, as a plain class's bare static-var symbol does -- without a
-  global bare name that two instances (TCnt<Int>, TCnt<string>) would
-  share. }
-procedure TSemanticAnalyser.BindInstanceStaticVars(const AInstName: string;
-  AFields: TObjectList);
+procedure TSemanticAnalyser.BindTypeStaticVars(AType: TRecordTypeDesc);
 var
-  I, K: Int;
-  F: TFieldDecl;
-  QSym, Sym: TSymbol;
+  I: Int;
+  Walk: TRecordTypeDesc;
+  Member, Sym: TSymbol;
   Frame: TBoundStaticFrame;
 begin
-  { one frame per call, even when empty: UnbindInstanceStaticVars pops it }
+  { one frame per call, even when empty: UnbindTypeStaticVars pops it }
   Frame := TBoundStaticFrame.Create();
   Frame.Scope := FTable.CurrentScope;
   FBoundStatics.Add(Frame);
-  if AFields = nil then Exit;
-  for I := 0 to AFields.Count - 1 do
+  Walk := AType;
+  while Walk <> nil do
   begin
-    F := TFieldDecl(AFields.Items[I]);
-    if not F.IsClassVar then Continue;
-    for K := 0 to F.Names.Count - 1 do
+    for I := 0 to Walk.Members.Count - 1 do
     begin
-      QSym := FTable.Lookup(AInstName + '.' + F.Names.Strings[K]);
-      if (QSym = nil) or not QSym.IsClassVar then Continue;
-      Sym := TSymbol.Create(F.Names.Strings[K], skVariable, QSym.TypeDesc);
+      Member := Walk.Members.Values[I];
+      if not Member.IsClassVar then Continue;
+      Sym := TSymbol.Create(StrCopyTail(Member.Name, Length(Walk.Name) + 1),
+        skVariable, Member.TypeDesc);
       Sym.IsGlobal := True;
       Sym.IsClassVar := True;
-      Sym.GlobalEmitName := QSym.GlobalEmitName;
-      Sym.Visibility := QSym.Visibility;
-      Sym.OwnerTypeName := QSym.OwnerTypeName;
-      Sym.OwningUnit := QSym.OwningUnit;
+      Sym.GlobalEmitName := Member.GlobalEmitName;
+      Sym.Visibility := Member.Visibility;
+      Sym.OwnerTypeName := Member.OwnerTypeName;
+      Sym.OwningUnit := Member.OwningUnit;
+      { refused when a descendant's static var of the name is bound already }
       if FTable.Define(Sym) then
-        Frame.Syms.Add(Sym)
+      begin
+        Frame.Syms.Add(Sym);
+        { an inherited instance's slot: this unit must list the instance, so
+          it defines the slot weak and registers it }
+        if Walk.GenericInst <> nil then
+          Self.NoteInstanceUse(Walk.GenericInst);
+      end
       else
         Sym.Free();
     end;
+    Walk := Walk.Parent;
   end;
 end;
 
 { The innermost frame's bare names go with its scope, popped right after. }
-procedure TSemanticAnalyser.UnbindInstanceStaticVars;
+procedure TSemanticAnalyser.UnbindTypeStaticVars;
 begin
   if FBoundStatics.Count > 0 then
     FBoundStatics.Delete(FBoundStatics.Count - 1);
@@ -3265,11 +3458,16 @@ var
 begin
   if AExpr is TIntLiteral then
     Exit(Self.LiteralFitsIntType(TIntLiteral(AExpr), AType));
-  Result := Self.TryEvalConstIntExpr(AExpr, V) and ValueFitsIntType(V, AType);
-  { a UInt64-typed constant above High(Int64) reads back negative }
-  if Result and (AExpr.ResolvedType <> nil) and
-     (AExpr.ResolvedType.Kind = tyUInt64) and (V < 0) then
-    Result := AType.Kind = tyUInt64;
+  if not Self.TryEvalConstIntExpr(AExpr, V) then
+    Exit(False);
+  { A UInt64-typed constant above High(Int64) reads back negative: only a
+    UInt64 formal holds it.  This must be decided before ValueFitsIntType,
+    which judges the negative bit pattern and found it fitting nothing,
+    not even UInt64 (BUG-20261215-uint64-const-arg). }
+  if (AExpr.ResolvedType <> nil) and (AExpr.ResolvedType.Kind = tyUInt64) and
+     (V < 0) then
+    Exit(AType.Kind = tyUInt64);
+  Result := ValueFitsIntType(V, AType);
 end;
 
 function TSemanticAnalyser.IsNonNegativeInt(AExpr: TASTExpr): Boolean;
@@ -3370,7 +3568,7 @@ end;
 function DynArrayTypesMatch(A, B: TTypeDesc): Boolean;
 begin
   if (A = nil) or (B = nil) then Exit(False);
-  if A = B then Exit(True);
+  if SameType(A, B) then Exit(True);
   if (A.Kind <> tyDynArray) or (B.Kind <> tyDynArray) then Exit(False);
   Result := DynArrayTypesMatch(TDynArrayTypeDesc(A).ElementType,
     TDynArrayTypeDesc(B).ElementType);
@@ -3424,10 +3622,64 @@ begin
     Result := Result + ' of object';
 end;
 
+{ True when A and B have the values of one enumeration: the same type, or
+  subranges of it. }
+function SameEnumeration(A, B: TTypeDesc): Boolean;
+begin
+  Result := (A = B) or
+    ((A is TEnumTypeDesc) and (B is TEnumTypeDesc) and
+     (TEnumTypeDesc(A).Host() = TEnumTypeDesc(B).Host()));
+end;
+
+{ The index of the last '.' in AName, or -1. }
+function LastDotPos(const AName: string): Int;
+begin
+  Result := Length(AName) - 1;
+  while (Result >= 0) and (StrAt(AName, Result) <> Ord('.')) do
+    Result := Result - 1;
+end;
+
+{ The ordinal of constant reference ARef (TSemanticAnalyser.QualifiedConstRef). }
+function ConstRefInt(ARef: TASTExpr): Int64;
+begin
+  if ARef is TIdentExpr then
+    Exit(TIdentExpr(ARef).ConstValue);
+  Result := TFieldAccessExpr(ARef).ConstValue;
+end;
+
+{ The text of a string or float constant reference. }
+function ConstRefString(ARef: TASTExpr): string;
+begin
+  if ARef is TIdentExpr then
+    Exit(TIdentExpr(ARef).ConstString);
+  Result := TFieldAccessExpr(ARef).ConstString;
+end;
+
+{ The end of a type-mismatch message for a static array given to a dynamic
+  array of the same elements, which looks as if it should convert: what does
+  (ADR-0151).  '' for any other pair of types. }
+function StaticToDynArrayHint(AExpected, AActual: TTypeDesc): string;
+begin
+  Result := '';
+  if (AExpected.Kind = tyDynArray) and (AActual.Kind = tyStaticArray) and
+     SameType(TDynArrayTypeDesc(AExpected).ElementType,
+       TStaticArrayTypeDesc(AActual).ElementType) then
+    Result := ': only an array constant whose index starts at 0 converts to ' +
+      'a dynamic array; copy a variable''s elements explicitly';
+end;
+
+procedure TSemanticAnalyser.CheckConstEnumeration(AExpected,
+  AActual: TTypeDesc; const AContext: string; ALine, ACol: Int);
+begin
+  if (AExpected <> nil) and (AActual <> nil) and
+     (AExpected.Kind = tyEnum) and (AActual.Kind = tyEnum) then
+    Self.CheckTypesMatch(AExpected, AActual, AContext, ALine, ACol);
+end;
+
 procedure TSemanticAnalyser.CheckTypesMatch(AExpected, AActual: TTypeDesc;
   const AContext: string; ALine, ACol: Int);
 begin
-  if AExpected = AActual then
+  if SameType(AExpected, AActual) then
     Exit;
   { A nil actual type means the right-hand expression could not be typed —
     e.g. a bare empty set literal '[]' used outside a set context.  Report it
@@ -3437,9 +3689,10 @@ begin
       ALine, ACol);
   if AExpected = nil then
     Exit;
-  { nil is compatible with any class, interface, pointer, PChar, string,
-    procedural or dynamic-array type (nil empties a dynamic array) }
-  if (AActual.Kind = tyNil) and (AExpected.Kind in [tyClass, tyInterface, tyPointer, tyPChar, tyString, tyProcedural, tyDynArray]) then
+  { nil is compatible with any class, class-reference, interface, pointer,
+    PChar, string, procedural or dynamic-array type (nil empties a dynamic
+    array) }
+  if (AActual.Kind = tyNil) and (AExpected.Kind in [tyClass, tyMetaClass, tyInterface, tyPointer, tyPChar, tyString, tyProcedural, tyDynArray]) then
     Exit;
   { Two pointer types are compatible when:
       - either is untyped (Pointer), or
@@ -3448,7 +3701,8 @@ begin
   begin
     if (TPointerTypeDesc(AExpected).BaseType = nil) or
        (TPointerTypeDesc(AActual).BaseType = nil) or
-       (TPointerTypeDesc(AExpected).BaseType = TPointerTypeDesc(AActual).BaseType) then
+       SameType(TPointerTypeDesc(AExpected).BaseType,
+         TPointerTypeDesc(AActual).BaseType) then
       Exit;
   end;
   { Metaclass-of-TBase accepts metaclass-of-TDerived (TDerived is-a TBase). }
@@ -3467,8 +3721,16 @@ begin
   if (AActual.Kind = tyPointer) and (AExpected.Kind = tyMetaClass) and
      (TPointerTypeDesc(AActual).BaseType = nil) then
     Exit;
-  { enum ↔ enum (same type) already handled by = check above;
-    enum ↔ integer: allow assignment between enum and integer types }
+  { Two enumerations match only when their values are of one enumeration;
+    an enumeration and a number match either way (ADR-0152). }
+  if (AExpected.Kind = tyEnum) and (AActual.Kind = tyEnum) then
+  begin
+    if not SameEnumeration(AExpected, AActual) then
+      SemanticError(Format('Type mismatch in %s: expected ''%s'' but got ''%s''',
+        [AContext, ShownTypeName(AExpected), ShownTypeName(AActual)]),
+        ALine, ACol);
+    Exit;
+  end;
   if (AExpected.Kind = tyEnum) and AActual.IsNumeric() then Exit;
   if (AActual.Kind  = tyEnum) and AExpected.IsNumeric() then Exit;
   { set ↔ set: two set types over the same base enum are the same type, even
@@ -3531,15 +3793,15 @@ begin
   { Open-array forwarding: both must be tyOpenArray with the same element type }
   if (AExpected.Kind = tyOpenArray) and (AActual.Kind = tyOpenArray) then
   begin
-    if TOpenArrayTypeDesc(AExpected).ElementType =
-       TOpenArrayTypeDesc(AActual).ElementType then
+    if SameType(TOpenArrayTypeDesc(AExpected).ElementType,
+         TOpenArrayTypeDesc(AActual).ElementType) then
       Exit;
   end;
   { Static array coerced to open-array: element types must match }
   if (AExpected.Kind = tyOpenArray) and (AActual.Kind = tyStaticArray) then
   begin
-    if TOpenArrayTypeDesc(AExpected).ElementType =
-       TStaticArrayTypeDesc(AActual).ElementType then
+    if SameType(TOpenArrayTypeDesc(AExpected).ElementType,
+         TStaticArrayTypeDesc(AActual).ElementType) then
       Exit;
   end;
   { Dynamic array coerced to open-array: element types must match.  A dynamic
@@ -3547,8 +3809,8 @@ begin
     expects, so `S(dyn)` where S(a: array of T) is valid. }
   if (AExpected.Kind = tyOpenArray) and (AActual.Kind = tyDynArray) then
   begin
-    if TOpenArrayTypeDesc(AExpected).ElementType =
-       TDynArrayTypeDesc(AActual).ElementType then
+    if SameType(TOpenArrayTypeDesc(AExpected).ElementType,
+         TDynArrayTypeDesc(AActual).ElementType) then
       Exit;
   end;
   { Procedural-type assignability: signatures must match (return type,
@@ -3597,8 +3859,9 @@ begin
          TProceduralTypeDesc(AActual).RoutineName]),
       ALine, ACol);
   SemanticError(
-    Format('Type mismatch in %s: expected ''%s'' but got ''%s''',
-      [AContext, ShownTypeName(AExpected), ShownTypeName(AActual)]),
+    Format('Type mismatch in %s: expected ''%s'' but got ''%s''%s',
+      [AContext, ShownTypeName(AExpected), ShownTypeName(AActual),
+       StaticToDynArrayHint(AExpected, AActual)]),
     ALine, ACol);
 end;
 
@@ -4563,7 +4826,7 @@ begin
   Walk := AOwner;
   while Walk <> nil do
   begin
-    Sym := FTable.Lookup(Walk.Name + '.' + N);
+    Sym := Self.MemberOf(Walk, N);
     if (Sym <> nil) and (Sym.Kind in [skConstant, skVariable]) then
     begin
       U := Sym.OwningUnit;
@@ -4604,7 +4867,7 @@ begin
         Exit;
       end;
     end;
-    M := FindMethodDecl(FCurrentClass.Name, AName);
+    M := FindMethodDecl(FCurrentClass, AName);
     if M <> nil then
     begin
       U := FCurrentClass.OwningUnit;
@@ -4741,7 +5004,10 @@ begin
       the template is registered through FGenericFuncTemplates by
       AnalyseStandaloneDecl on the impl side. }
     if MDecl.TypeParams <> nil then
+    begin
+      CheckGenericIntfRoutineUnique(AUnit, I);
       Continue;
+    end;
 
     for J := 0 to MDecl.Params.Count - 1 do
     begin
@@ -4794,6 +5060,7 @@ var
   ParType:  TTypeDesc;
   Sym:      TSymbol;
   VDecl:    TVarDecl;
+  Missing:  Boolean;
 begin
   { Register impl-section TYPE declarations BEFORE linking class method bodies,
     so a class declared in the implementation section has its methods registered
@@ -5015,15 +5282,20 @@ begin
     begin
       MDecl   := TMethodDecl(AUnit.IntfBlock.ProcDecls.Items[I]);
       if MDecl.IsExternal then Continue;
-      { Generic free routines: impl lives in FGenericFuncTemplates. }
-      if MDecl.TypeParams <> nil then Continue;
-      ImplIdx := IndexOfImplFor(MDecl);
-      if (ImplIdx < 0) or
-         (TMethodDecl(FProcIndex.Objects[ImplIdx]).Body = nil) then
+      if MDecl.TypeParams <> nil then
+        Missing := not GenericRoutineHasBody(MDecl.Name)
+      else
+      begin
+        ImplIdx := IndexOfImplFor(MDecl);
+        Missing := (ImplIdx < 0) or
+          (TMethodDecl(FProcIndex.Objects[ImplIdx]).Body = nil);
+      end;
+      if Missing then
         SemanticError(
           Format('Interface function ''%s'' has no implementation', [MDecl.Name]),
           MDecl.Line, MDecl.Col);
     end;
+    CheckForwardsImplemented(AUnit.ImplBlock);
 
     { Analyse standalone implementation bodies (skip class method impls
       and generic free routines, whose bodies only re-type-check at
@@ -5078,7 +5350,6 @@ end;
 procedure TSemanticAnalyser.RegisterImportedMethod(const ATypeName: string;
                                                     ADecl: TMethodDecl);
 begin
-  FMethodIndex.AddObject(ATypeName + '.' + ADecl.Name, ADecl);
   AddGroupEntry(FMethodGroups, ATypeName + '.' + ADecl.Name, ADecl);
 end;
 
@@ -5086,9 +5357,11 @@ end;
   under its canonical name (FindTypeOrInstantiate), any other name as is. }
 function TSemanticAnalyser.LookupDeclaredType(const AName: string): TTypeDesc;
 begin
-  if StrPos('<', AName) >= 0 then
-    Result := FindTypeOrInstantiate(AName)
-  else
+  { Unit.TFoo too: the table knows the name after the dot only }
+  if (StrPos('<', AName) >= 0) or (StrPos('.', AName) >= 0) then
+    Exit(FindTypeOrInstantiate(AName));
+  Result := Self.FindDerivedType(AName);
+  if Result = nil then
     Result := FTable.FindType(AName);
 end;
 
@@ -5632,12 +5905,62 @@ begin
       ALine, ACol);
 end;
 
-function TSemanticAnalyser.IsTypeConstMember(const ATypeName,
-                                             AMemberName: string): Boolean;
+function TSemanticAnalyser.MemberOf(AType: TTypeDesc;
+                                    const AName: string): TSymbol;
+begin
+  Result := nil;
+  if not (AType is TRecordTypeDesc) then Exit;
+  Result := TRecordTypeDesc(AType).FindMember(AName);
+  { a generic instance's are defined globally under the instance's name,
+    which one type in the program has }
+  if (Result = nil) and (StrPos('<', AType.Name) >= 0) then
+    Result := FTable.Lookup(AType.Name + '.' + AName);
+end;
+
+function TSemanticAnalyser.InheritedMember(AType: TTypeDesc;
+                                           const AName: string): TSymbol;
+var
+  RT: TRecordTypeDesc;
+  Fld: TFieldInfo;
+begin
+  Result := nil;
+  if not (AType is TRecordTypeDesc) then Exit;
+  RT := TRecordTypeDesc(AType);
+  while RT <> nil do
+  begin
+    Result := Self.MemberOf(RT, AName);
+    if Result <> nil then
+    begin
+      { a generic ancestor's static var (TSub = class(TCnt<Int>)): this unit
+        must list the instance, so it defines the slot }
+      if Result.IsClassVar and (RT.GenericInst <> nil) then
+        Self.NoteInstanceUse(RT.GenericInst);
+      Exit;
+    end;
+    { a field hides an ancestor's member of its name }
+    Fld := RT.FindField(AName);
+    if (Fld <> nil) and SameText(Fld.DeclaringType, RT.Name) then
+      Exit;
+    RT := RT.Parent;
+  end;
+end;
+
+function TSemanticAnalyser.PropDeclaringType(ARecvType: TRecordTypeDesc;
+  AProp: TPropertyInfo): TRecordTypeDesc;
+begin
+  Result := ARecvType;
+  while (Result <> nil) and not SameText(Result.Name, AProp.DeclaringType) do
+    Result := Result.Parent;
+  if Result = nil then
+    Result := ARecvType;
+end;
+
+function TSemanticAnalyser.IsTypeConstMember(AType: TTypeDesc;
+                                             const AMemberName: string): Boolean;
 var
   Sym: TSymbol;
 begin
-  Sym := FTable.Lookup(ATypeName + '.' + AMemberName);
+  Sym := Self.InheritedMember(AType, AMemberName);
   Result := (Sym <> nil) and (Sym.Kind = skConstant);
 end;
 
@@ -5656,7 +5979,7 @@ begin
     RT := FCurrentMethodOwner;
   while RT <> nil do
   begin
-    Result := FTable.Lookup(RT.Name + '.' + AName);
+    Result := Self.MemberOf(RT, AName);
     if (Result <> nil) and (Result.Kind = skVariable) and Result.IsClassVar then
     begin
       { a generic instance's slot reached from a descendant (TSub =
@@ -5685,7 +6008,7 @@ begin
     RT := FCurrentMethodOwner;
   while RT <> nil do
   begin
-    Result := FTable.Lookup(RT.Name + '.' + AName);
+    Result := Self.MemberOf(RT, AName);
     if (Result <> nil) and (Result.Kind = skConstant) then
       Exit;
     Result := nil;
@@ -5723,7 +6046,7 @@ begin
     RT := FNestedTypeOwner;
   while RT <> nil do
   begin
-    Result := FTable.Lookup(RT.Name + '.' + AName);
+    Result := Self.MemberOf(RT, AName);
     if (Result <> nil) and (Result.Kind = skType) then
       Exit;
     Result := nil;
@@ -5777,16 +6100,19 @@ begin
       onto it so InstantiateGenericMethod clones a complete template. }
     if Decl.TypeParams <> nil then
     begin
-      Key := Decl.OwnerTypeName + '.' + Decl.Name;
-      K   := FGenericMethodTemplates.IndexOf(Key);
-      if K < 0 then
+      Match := nil;
+      OwnerSym := FTable.Lookup(Decl.OwnerTypeName);
+      if (OwnerSym <> nil) and (OwnerSym.TypeDesc is TRecordTypeDesc) then
+        Match := TMethodDecl(
+          TRecordTypeDesc(OwnerSym.TypeDesc).FindGenericMethod(Decl.Name));
+      if Match = nil then
         SemanticError(
           Format('Generic method ''%s'' is not declared in class ''%s''',
             [Decl.Name, Decl.OwnerTypeName]),
           Decl.Line, Decl.Col);
-      Match := TMethodDecl(FGenericMethodTemplates.Objects[K]);
       if not ImplSpellingMatches(Decl, Match) then
         ReportImplSpellingMismatch(Decl, Match);
+      CheckImplParamNames(Decl, Match);
       if Match.Body <> nil then
         SemanticError(
           Format('Generic method ''%s.%s'' already has an inline body',
@@ -5887,6 +6213,7 @@ begin
         Format('Method ''%s.%s'' already has an inline body',
           [Decl.OwnerTypeName, Decl.Name]),
         Decl.Line, Decl.Col);
+    CheckImplParamNames(Decl, Match);
     { Transfer the body; after this, AnalyseMethodBodies will find and analyse it }
     Match.Body := Decl.Body;
     Decl.Body  := nil;
@@ -5980,6 +6307,7 @@ begin
         Format('Method ''%s'' is not declared in generic type ''%s''',
           [Decl.Name, Decl.OwnerTypeName]),
         Decl.Line, Decl.Col);
+    CheckImplParamNames(Decl, MDecl);
     if MDecl.Body <> nil then
       SemanticError(
         Format('Method ''%s.%s'' already has a body',
@@ -6150,14 +6478,13 @@ begin
             Viewed := EnterGenericView(GRI.DefUnitName, GRI.TypeName, False,
               Hidden);
             { another instance's bound static-var names must not leak into these
-              bodies (BindInstanceStaticVars) }
+              bodies (BindTypeStaticVars) }
             HiddenStatics := Self.HideBoundStatics();
             FTable.PushScope();
             for K := 0 to ParamNames.Count - 1 do
               FActiveTypeParams.Add(ParamNames.Strings[K]);
             try
               BindTypeParams(ParamNames, Args);
-              Self.BindInstanceStaticVars(GRI.TypeName, GRI.RecordDef.Fields);
               for J := 0 to RepairedIndices.Count - 1 do
               begin
                 MIdx := StrToInt(RepairedIndices.Strings[J]);
@@ -6168,7 +6495,6 @@ begin
             finally
               for K := 0 to ParamNames.Count - 1 do
                 FActiveTypeParams.Delete(FActiveTypeParams.Count - 1);
-              Self.UnbindInstanceStaticVars();
               FTable.PopScope();
               Self.RestoreBoundStatics(HiddenStatics);
               if Viewed then
@@ -6233,14 +6559,13 @@ begin
             Viewed := EnterGenericView(GI.DefUnitName, GI.TypeName, False,
               Hidden);
             { another instance's bound static-var names must not leak into these
-              bodies (BindInstanceStaticVars) }
+              bodies (BindTypeStaticVars) }
             HiddenStatics := Self.HideBoundStatics();
             FTable.PushScope();
             for K := 0 to ParamNames.Count - 1 do
               FActiveTypeParams.Add(ParamNames.Strings[K]);
             try
               BindTypeParams(ParamNames, Args);
-              Self.BindInstanceStaticVars(GI.TypeName, GI.ClassDef.Fields);
               for J := 0 to RepairedIndices.Count - 1 do
               begin
                 MIdx := StrToInt(RepairedIndices.Strings[J]);
@@ -6251,7 +6576,6 @@ begin
             finally
               for K := 0 to ParamNames.Count - 1 do
                 FActiveTypeParams.Delete(FActiveTypeParams.Count - 1);
-              Self.UnbindInstanceStaticVars();
               FTable.PopScope();
               Self.RestoreBoundStatics(HiddenStatics);
               if Viewed then
@@ -6440,7 +6764,7 @@ begin
         replace it with the concrete type name. }
       Sym := FTable.Lookup(Arg);
       if (Sym <> nil) and (Sym.Kind = skType) and (Sym.TypeDesc <> nil) then
-        Arg := TypeKeyName(Sym.TypeDesc);
+        Arg := TypeKeyName(PlainType(Sym.TypeDesc));
       if OutArgs = '' then
         OutArgs := Arg
       else
@@ -6482,8 +6806,8 @@ begin
       ArgType := FindTypeOrInstantiate(Arg);
       if (ArgType <> nil) and (ArgType.Name <> '') then
       begin
-        if AQualify and not SameText(TypeKeyName(ArgType), Arg) then
-          Arg := TypeKeyName(ArgType)
+        if AQualify and not SameText(TypeKeyName(PlainType(ArgType)), Arg) then
+          Arg := TypeKeyName(PlainType(ArgType))
         else if not AQualify and not SameText(ArgType.Name, Arg) then
           Arg := ArgType.Name;
       end;
@@ -6851,19 +7175,143 @@ begin
   Result := Sym.TypeDesc;
 end;
 
-function TSemanticAnalyser.FindTypeOrInstantiate(const AName: string): TTypeDesc;
+{ The type a derived spelling ('array of E', 'array[L..H] of E', '^E',
+  'class of E', 'set of E') names, created on first use; nil for any other
+  name, or when E is unknown.  E is resolved here, in the current scope, and its identity names
+  the result: the spelling alone does not, as 'array of T' is a different type
+  under T=string and T=TObject, and 'array of TRec' in two routines that each
+  declare a TRec. }
+function TSemanticAnalyser.FindDerivedType(const AName: string): TTypeDesc;
 var
   BaseName: string;
   BaseType: TTypeDesc;
-  PT:       TPointerTypeDesc;
-  Sym:      TSymbol;
   DDotPos, RBrPos, OfPos: Int;
   LStr, HStr, ElemName, IdxName: string;
-  CanonName: string;
   LVal, HVal: Int;
   IdxTD: TTypeDesc;
-  SAT: TStaticArrayTypeDesc;
-  DAT: TDynArrayTypeDesc;
+begin
+  { Dynamic array: 'array of TypeName' — create on demand. }
+  if (Length(AName) > 9) and (StrHead(AName, 9) = 'array of ') then
+  begin
+    ElemName := StrCopyTail(AName, 9);
+    BaseType := FindTypeOrInstantiate(ElemName);
+    if BaseType <> nil then
+      Result := FTable.DynArrayTypeFor(BaseType);
+    Exit;
+  end;
+  { Ordinal-indexed static array: 'array[@TEnum] of TypeName'.  A single bare
+    ordinal marker only — an enum-typed multi-dim dimension is encoded as a
+    range 'array[@L:TEnum..@H:TEnum]' (GH #182) and must fall through to the
+    range-indexed 'array[L..H]' branch below.  The '..'-absence test is scoped
+    to the INDEX brackets (StrHead up to the first ']'), because the ELEMENT
+    type may legitimately contain '..' — e.g. 'array[@TEnum] of array[0..1]',
+    the nested form, must still take THIS single-dim ordinal branch. }
+  if (Length(AName) > 8) and (StrHead(AName, 7) = 'array[@') and
+     (StrPos('..', StrHead(AName, StrPos(']', AName))) < 0) then
+  begin
+    RBrPos   := StrPos(']', AName);
+    OfPos    := StrPos(' of ', AName);
+    IdxName  := StrCopyFrom(AName, 7, RBrPos - 7);
+    ElemName := StrCopyTail(AName, OfPos + 4);
+    IdxTD    := FTable.FindType(IdxName);
+    BaseType := FindTypeOrInstantiate(ElemName);
+    { The index type supplies the range (OrdinalIndexRange): a full enum
+      spans its MIN..MAX declared ordinal, NOT 0..N-1, which mis-sized the
+      array whenever ordinals were assigned explicitly
+      (BUG-20260922-explicit-ordinal-enum-array-bounds); an enum or integer
+      subrange its own bounds (GH #182); Boolean 0..1 (GH #181); an 8- or
+      16-bit integer type its whole range.  Fold to array[lo..hi] of T. }
+    if not Self.OrdinalIndexRange(IdxTD, LVal, HVal) then
+      Self.RejectArrayIndexType(IdxName, IdxTD);
+    if BaseType <> nil then
+    begin
+      if (IdxTD.Kind = tyEnum) and not IdxTD.IsSubrange then
+        Self.WarnIfEnumIndexSparse(IdxTD,
+          Format('array[%s]', [IdxTD.Name]), 0, 0);
+      Result := FTable.StaticArrayTypeFor(BaseType, LVal, HVal,
+        IndexEnumOf(IdxTD));
+    end;
+    Exit;
+  end;
+  { Range-indexed static array: 'array[L..H] of TypeName' — create on demand.
+    L and H may be integer literals, named constants, or constant
+    expressions (e.g. N-1).  ResolveArrayBound folds them to integers. }
+  if (Length(AName) > 6) and (StrHead(AName, 6) = 'array[') then
+  begin
+    DDotPos  := StrPos('..', AName);
+    RBrPos   := StrPos(']', AName);
+    OfPos    := StrPos(' of ', AName);
+    LStr     := StrCopyFrom(AName, 6, DDotPos - 6);
+    HStr     := StrCopyFrom(AName, DDotPos + 2, RBrPos - DDotPos - 2);
+    ElemName := StrCopyTail(AName, OfPos + 4);
+    BaseType := FindTypeOrInstantiate(ElemName);
+    if BaseType <> nil then
+    begin
+      Self.ResolveArrayRange(LStr, HStr, LVal, HVal, IdxTD);
+      Result := FTable.StaticArrayTypeFor(BaseType, LVal, HVal, IdxTD);
+    end;
+    Exit;
+  end;
+  { Typed pointer: '^TypeName' — create on demand. }
+  if (Length(AName) > 1) and (StrAt(AName, 0) = Ord('^')) then
+  begin
+    BaseName := StrCopyTail(AName, 1);
+    BaseType := FindTypeOrInstantiate(BaseName);
+    if BaseType <> nil then
+      Result := FTable.PointerTypeFor(BaseType);
+    Exit;
+  end;
+  { Metaclass: 'class of TypeName' — create on demand. }
+  if (Length(AName) > 9) and (StrHead(AName, 9) = 'class of ') then
+  begin
+    BaseName := StrCopyTail(AName, 9);
+    BaseType := FindTypeOrInstantiate(BaseName);
+    if (BaseType <> nil) and (BaseType.Kind = tyClass) then
+      Result := Self.MetaClassFor(BaseType);
+    Exit;
+  end;
+  { Inline set type: 'set of TypeName' — create on demand.  The element type
+    must be an enum (up to 256 members) or a small ordinal type (Byte,
+    Boolean).  An inferred set constant has the same descriptor (set types
+    compare structurally regardless). }
+  if (Length(AName) > 7) and (StrHead(AName, 7) = 'set of ') then
+  begin
+    BaseName := StrCopyTail(AName, 7);
+    { Integer-subrange base type 'set of lo..hi' (e.g. set of 0..255).  Like
+      Delphi/FPC, the element ordinals are the integer values themselves and the
+      type is capped at 256 elements (ordinals 0..255).  Resolve and validate
+      the bounds, then build an ordinal set sized by the high bound — reusing the
+      same Byte-set machinery (bits 0..hi). }
+    if StrPos('..', BaseName) >= 0 then
+    begin
+      Result := Self.ResolveSubrangeSetType(BaseName);
+      Exit;
+    end;
+    { Anonymous enum element 'set of (a,b,c)' — synthesise the enum from the
+      encoded member list; otherwise resolve a named element type. }
+    if (BaseName <> '') and (StrAt(BaseName, 0) = Ord('(')) then
+      BaseType := Self.SynthAnonEnum(BaseName)
+    else
+      BaseType := FindTypeOrInstantiate(BaseName);
+    if (BaseType <> nil) and (BaseType.Kind = tyEnum) then
+    begin
+      Self.CheckEnumSetBase(TEnumTypeDesc(BaseType), BaseType.Name, 0, 0);
+      Result := FTable.SetTypeFor(BaseType);
+    end
+    else if (BaseType <> nil) and (BaseType.Kind in [tyByte, tyBoolean]) then
+      Result := FTable.SetTypeFor(BaseType)
+    else if BaseType <> nil then
+      SemanticError(Format(
+        'Set base type ''%s'' must be an enumeration, Byte, or Boolean',
+        [BaseType.Name]), 0, 0);
+    Exit;
+  end;
+end;
+
+function TSemanticAnalyser.FindTypeOrInstantiate(const AName: string): TTypeDesc;
+var
+  Sym:      TSymbol;
+  CanonName: string;
   I, LtPos, DotPos: Int;
 begin
   { Inline procedural type 'procedure(...)' / 'function(...):T' (GH #222).
@@ -6871,6 +7319,10 @@ begin
     parameter types) that the qualified-name scan below would misread. }
   if Self.IsInlineProcTypeName(AName) then
     Exit(Self.InstantiateInlineProcType(AName));
+  { Before any lookup by name: a derived spelling may be registered over
+    another scope's element type of the same name. }
+  Result := Self.FindDerivedType(AName);
+  if Result <> nil then Exit;
   { Unit-qualified type 'Unit.TypeName' — resolve against that specific unit's
     own exports FIRST, before the flat FindType below (which strips the
     qualifier and binds the tail through the uses chain, i.e. to the cross-unit
@@ -6913,189 +7365,6 @@ begin
   Sym := LookupMemberType(FCurrentClass, AName);
   if (Sym <> nil) and (Sym.TypeDesc <> nil) then
     Exit(Sym.TypeDesc);
-  { Dynamic array: 'array of TypeName' — create on demand.  Key cache by
-    the canonical element-type name so 'array of T' under T=String and
-    T=TObject do not collide. }
-  if (Length(AName) > 9) and (StrHead(AName, 9) = 'array of ') then
-  begin
-    ElemName := StrCopyTail(AName, 9);
-    BaseType := FindTypeOrInstantiate(ElemName);
-    if BaseType <> nil then
-    begin
-      CanonName := 'array of ' + TypeKeyName(BaseType);
-      Result    := FTable.FindType(CanonName);
-      if Result = nil then
-      begin
-        DAT := FTable.NewDynArrayType(BaseType);
-        Sym := TSymbol.Create(CanonName, skType, DAT);
-        FTable.DefineGlobal(Sym);
-        Result := DAT;
-      end;
-    end;
-    Exit;
-  end;
-  { Ordinal-indexed static array: 'array[@TEnum] of TypeName'.  A single bare
-    ordinal marker only — an enum-typed multi-dim dimension is encoded as a
-    range 'array[@L:TEnum..@H:TEnum]' (GH #182) and must fall through to the
-    range-indexed 'array[L..H]' branch below.  The '..'-absence test is scoped
-    to the INDEX brackets (StrHead up to the first ']'), because the ELEMENT
-    type may legitimately contain '..' — e.g. 'array[@TEnum] of array[0..1]',
-    the nested form, must still take THIS single-dim ordinal branch. }
-  if (Length(AName) > 8) and (StrHead(AName, 7) = 'array[@') and
-     (StrPos('..', StrHead(AName, StrPos(']', AName))) < 0) then
-  begin
-    RBrPos   := StrPos(']', AName);
-    OfPos    := StrPos(' of ', AName);
-    IdxName  := StrCopyFrom(AName, 7, RBrPos - 7);
-    ElemName := StrCopyTail(AName, OfPos + 4);
-    IdxTD    := FTable.FindType(IdxName);
-    BaseType := FindTypeOrInstantiate(ElemName);
-    { The index type supplies the range (OrdinalIndexRange): a full enum
-      spans its MIN..MAX declared ordinal, NOT 0..N-1, which mis-sized the
-      array whenever ordinals were assigned explicitly
-      (BUG-20260922-explicit-ordinal-enum-array-bounds); an enum or integer
-      subrange its own bounds (GH #182); Boolean 0..1 (GH #181); an 8- or
-      16-bit integer type its whole range.  Fold to array[lo..hi] of T. }
-    if not Self.OrdinalIndexRange(IdxTD, LVal, HVal) then
-      Self.RejectArrayIndexType(IdxName, IdxTD);
-    if BaseType <> nil then
-    begin
-      if (IdxTD.Kind = tyEnum) and not IdxTD.IsSubrange then
-        Self.WarnIfEnumIndexSparse(IdxTD,
-          Format('array[%s]', [IdxTD.Name]), 0, 0);
-      CanonName := Format('array[%d..%d] of %s', [LVal, HVal, TypeKeyName(BaseType)]);
-      Result    := FTable.FindType(CanonName);
-      if Result = nil then
-      begin
-        SAT := FTable.NewStaticArrayType(BaseType, LVal, HVal);
-        Sym := TSymbol.Create(CanonName, skType, SAT);
-        FTable.DefineGlobal(Sym);
-        Result := SAT;
-      end;
-    end;
-    Exit;
-  end;
-  { Range-indexed static array: 'array[L..H] of TypeName' — create on demand.
-    L and H may be integer literals, named constants, or constant
-    expressions (e.g. N-1).  ResolveArrayBound folds them to integers. }
-  if (Length(AName) > 6) and (StrHead(AName, 6) = 'array[') then
-  begin
-    DDotPos  := StrPos('..', AName);
-    RBrPos   := StrPos(']', AName);
-    OfPos    := StrPos(' of ', AName);
-    LStr     := StrCopyFrom(AName, 6, DDotPos - 6);
-    HStr     := StrCopyFrom(AName, DDotPos + 2, RBrPos - DDotPos - 2);
-    ElemName := StrCopyTail(AName, OfPos + 4);
-    BaseType := FindTypeOrInstantiate(ElemName);
-    if BaseType <> nil then
-    begin
-      LVal := ResolveArrayBound(LStr);
-      HVal := ResolveArrayBound(HStr);
-      CanonName := Format('array[%d..%d] of %s', [LVal, HVal, TypeKeyName(BaseType)]);
-      Result    := FTable.FindType(CanonName);
-      if Result = nil then
-      begin
-        SAT := FTable.NewStaticArrayType(BaseType, LVal, HVal);
-        Sym := TSymbol.Create(CanonName, skType, SAT);
-        FTable.DefineGlobal(Sym);
-        Result := SAT;
-      end;
-    end;
-    Exit;
-  end;
-  { Typed pointer: '^TypeName' — create on demand.  When TypeName resolves
-    to a concrete type (e.g. T → String inside a generic method body), key
-    the cache by the canonical '^String' rather than the unsubstituted
-    '^T' — otherwise a second instantiation that binds T to a different
-    concrete type re-uses the stale '^T' → '^String' entry. }
-  if (Length(AName) > 1) and (StrAt(AName, 0) = Ord('^')) then
-  begin
-    BaseName := StrCopyTail(AName, 1);
-    BaseType := FindTypeOrInstantiate(BaseName);
-    if BaseType <> nil then
-    begin
-      CanonName := '^' + TypeKeyName(BaseType);
-      Result    := FTable.FindType(CanonName);
-      if Result = nil then
-      begin
-        PT  := FTable.NewPointerType(CanonName, BaseType);
-        Sym := TSymbol.Create(CanonName, skType, PT);
-        FTable.DefineGlobal(Sym);
-        Result := PT;
-      end;
-    end;
-    Exit;
-  end;
-  { Metaclass: 'class of TypeName' — create on demand. }
-  if (Length(AName) > 9) and (StrHead(AName, 9) = 'class of ') then
-  begin
-    BaseName := StrCopyTail(AName, 9);
-    BaseType := FindTypeOrInstantiate(BaseName);
-    if (BaseType <> nil) and (BaseType.Kind = tyClass) then
-      Result := Self.MetaClassFor(BaseType);
-    Exit;
-  end;
-  { Inline set type: 'set of TypeName' — create on demand.  The element type
-    must be an enum (up to 256 members) or a small ordinal type (Byte,
-    Boolean).  The canonical name 'set of <Base>' matches the inferred-set-
-    constant path, so identical inline and named sets share one descriptor
-    (set types compare structurally regardless). }
-  if (Length(AName) > 7) and (StrHead(AName, 7) = 'set of ') then
-  begin
-    BaseName := StrCopyTail(AName, 7);
-    { Integer-subrange base type 'set of lo..hi' (e.g. set of 0..255).  Like
-      Delphi/FPC, the element ordinals are the integer values themselves and the
-      type is capped at 256 elements (ordinals 0..255).  Resolve and validate
-      the bounds, then build an ordinal set sized by the high bound — reusing the
-      same Byte-set machinery (bits 0..hi). }
-    if StrPos('..', BaseName) >= 0 then
-    begin
-      Result := Self.ResolveSubrangeSetType(BaseName);
-      Exit;
-    end;
-    { Anonymous enum element 'set of (a,b,c)' — synthesise the enum from the
-      encoded member list; otherwise resolve a named element type. }
-    if (BaseName <> '') and (StrAt(BaseName, 0) = Ord('(')) then
-      BaseType := Self.SynthAnonEnum(BaseName)
-    else
-      BaseType := FindTypeOrInstantiate(BaseName);
-    if (BaseType <> nil) and (BaseType.Kind = tyEnum) then
-    begin
-      Self.CheckEnumSetBase(TEnumTypeDesc(BaseType), BaseType.Name, 0, 0);
-      CanonName := 'set of ' + TypeKeyName(BaseType);
-      Result    := FTable.FindType(CanonName);
-      if Result = nil then
-      begin
-        Result := FTable.NewSetType(CanonName, TEnumTypeDesc(BaseType));
-        FTable.DefineGlobal(TSymbol.Create(CanonName, skType, Result));
-      end;
-    end
-    else if (BaseType <> nil) and (BaseType.Kind = tyByte) then
-    begin
-      CanonName := 'set of ' + TypeKeyName(BaseType);
-      Result    := FTable.FindType(CanonName);
-      if Result = nil then
-      begin
-        Result := FTable.NewOrdinalSetType(CanonName, BaseType, 256);
-        FTable.DefineGlobal(TSymbol.Create(CanonName, skType, Result));
-      end;
-    end
-    else if (BaseType <> nil) and (BaseType.Kind = tyBoolean) then
-    begin
-      CanonName := 'set of ' + TypeKeyName(BaseType);
-      Result    := FTable.FindType(CanonName);
-      if Result = nil then
-      begin
-        Result := FTable.NewOrdinalSetType(CanonName, BaseType, 2);
-        FTable.DefineGlobal(TSymbol.Create(CanonName, skType, Result));
-      end;
-    end
-    else if BaseType <> nil then
-      SemanticError(Format(
-        'Set base type ''%s'' must be an enumeration, Byte, or Boolean',
-        [BaseType.Name]), 0, 0);
-    Exit;
-  end;
   { Qualified type name 'UnitName.TypeName' — the unit qualifier may itself be
     dotted (System.SysUtils.TFormatSettings).  A type is a single identifier,
     so strip everything up to the final '.' that precedes any generic '<...>'
@@ -7439,7 +7708,7 @@ begin
           BoundAt.Strings[J] := IntToStr(ArgNo);
         end
         else if (Prev <> ArgType) and
-                not SameText(TypeKeyName(Prev), TypeKeyName(ArgType)) then
+                not SameText(TypeKeyName(PlainType(Prev)), TypeKeyName(PlainType(ArgType))) then
           SemanticError(
             Format('Conflicting types for type argument ''%s'' of %s: ' +
               '''%s'' (argument %s) and ''%s'' (argument %d); %s',
@@ -7458,7 +7727,7 @@ begin
             [ATempl.TypeParams.Strings[J], AWhat, Hint]),
           ALine, ACol);
       if Result <> '' then Result := Result + ',';
-      Result := Result + TypeKeyName(TTypeDesc(Bound.Items[J]));
+      Result := Result + TypeKeyName(PlainType(TTypeDesc(Bound.Items[J])));
     end;
     Result := ABaseName + '<' + Result + '>';
   finally
@@ -7484,22 +7753,21 @@ begin
 end;
 
 function TSemanticAnalyser.InstantiateGenericMethod(
-  const AOwnerType, AInstName: string): TMethodDecl;
+  AOwner: TRecordTypeDesc; const AInstName: string): TMethodDecl;
 var
   Viewed, Hidden: Boolean;
-  TemplIdx: Int;
+  Templ: TMethodDecl;
   DeclUnit: string;
 begin
   DeclUnit := '';
-  TemplIdx := FGenericMethodTemplates.IndexOf(
-    AOwnerType + '.' + GenericTypeBaseName(AInstName));
-  if TemplIdx >= 0 then
-    DeclUnit := TMethodDecl(FGenericMethodTemplates.Objects[TemplIdx]).OwningUnit;
+  Templ := TMethodDecl(AOwner.FindGenericMethod(GenericTypeBaseName(AInstName)));
+  if Templ <> nil then
+    DeclUnit := Templ.OwningUnit;
   Viewed := EnterGenericView(DeclUnit, AInstName, True, Hidden);
   if Hidden then
     Exit(nil);
   try
-    Result := InstantiateGenericMethodCore(AOwnerType, AInstName);
+    Result := InstantiateGenericMethodCore(AOwner, AInstName);
   finally
     if Viewed then
       LeaveGenericView();
@@ -7844,7 +8112,7 @@ begin
         FldName := NewFDecl.Names.Strings[K];
         if NewFDecl.IsClassVar then
         begin
-          Self.DefineGenericStaticVar(ATypeName, NewFDecl, FldName, FldType,
+          Self.DefineGenericStaticVar(RT, NewFDecl, FldName, FldType,
             Templ.DefUnitName);
           Continue;
         end;
@@ -7868,7 +8136,6 @@ begin
         registers the template below. }
       if NewMDecl.TypeParams <> nil then Continue;
       Key      := ATypeName + '.' + NewMDecl.Name;
-      FMethodIndex.AddObject(Key, NewMDecl);
       AddGroupEntry(FMethodGroups, Key, NewMDecl);
       { Pin the emitted symbol now so the def and call sites agree.  The
         instance's type symbol inherits OwningUnit from the analysing
@@ -7948,6 +8215,9 @@ begin
             0, 0);
         NewMDecl.ResolvedReturnType := ParType;
       end;
+      { an itab thunk dispatching through the slot needs the result type }
+      if (NewMDecl.VTableSlot >= 0) and not NewMDecl.IsConstructor then
+        RT.SetVTableRetType(NewMDecl.VTableSlot, NewMDecl.ResolvedReturnType);
     end;
 
     { Resolve property declarations — type-param already substituted in clone pass }
@@ -7985,6 +8255,7 @@ begin
       PropInfo.Visibility    := NewPDecl.Visibility;
       PropInfo.DeclaringUnit := FCurrentUnitName;
       PropInfo.DeclaringType := ATypeName;
+      Self.CheckPropertyAccessors(RT, PropInfo, NewPDecl.Line, NewPDecl.Col);
       RT.AddProperty(PropInfo);
     end;
 
@@ -7992,14 +8263,13 @@ begin
       Push type-param bindings (T=Integer etc.) so that SizeOf(T) and
       local var declarations like 'var P: ^T' resolve to concrete types. }
     { another instance's bound static-var names must not leak into these
-      bodies (BindInstanceStaticVars) }
+      bodies (BindTypeStaticVars) }
     HiddenStatics := Self.HideBoundStatics();
     FTable.PushScope();
     for K := 0 to Templ.ParamNames.Count - 1 do
       FActiveTypeParams.Add(Templ.ParamNames.Strings[K]);
     try
       BindTypeParams(Templ.ParamNames, Args);
-      Self.BindInstanceStaticVars(ATypeName, ClonedCD.Fields);
       for J := 0 to ClonedCD.Methods.Count - 1 do
       begin
         NewMDecl := TMethodDecl(ClonedCD.Methods.Items[J]);
@@ -8009,7 +8279,6 @@ begin
     finally
       for K := 0 to Templ.ParamNames.Count - 1 do
         FActiveTypeParams.Delete(FActiveTypeParams.Count - 1);
-      Self.UnbindInstanceStaticVars();
       FTable.PopScope();
       Self.RestoreBoundStatics(HiddenStatics);
     end;
@@ -8202,7 +8471,7 @@ begin
         FldName := NewFDecl.Names.Strings[K];
         if NewFDecl.IsClassVar then
         begin
-          Self.DefineGenericStaticVar(ATypeName, NewFDecl, FldName, FldType,
+          Self.DefineGenericStaticVar(RT, NewFDecl, FldName, FldType,
             Templ.DefUnitName);
           Continue;
         end;
@@ -8217,7 +8486,6 @@ begin
     begin
       NewMDecl := TMethodDecl(ClonedRD.Methods.Items[J]);
       Key      := ATypeName + '.' + NewMDecl.Name;
-      FMethodIndex.AddObject(Key, NewMDecl);
       AddGroupEntry(FMethodGroups, Key, NewMDecl);
       NewMDecl.OwningUnit      := Sym.OwningUnit;
       { Bare, like class instances — see InstantiateGeneric (BUG-004). }
@@ -8294,18 +8562,18 @@ begin
       RPInfo.Visibility    := RPDecl.Visibility;
       RPInfo.DeclaringUnit := FCurrentUnitName;
       RPInfo.DeclaringType := ATypeName;
+      Self.CheckPropertyAccessors(RT, RPInfo, RPDecl.Line, RPDecl.Col);
       RT.AddProperty(RPInfo);
     end;
 
     { another instance's bound static-var names must not leak into these
-      bodies (BindInstanceStaticVars) }
+      bodies (BindTypeStaticVars) }
     HiddenStatics := Self.HideBoundStatics();
     FTable.PushScope();
     for K := 0 to Templ.ParamNames.Count - 1 do
       FActiveTypeParams.Add(Templ.ParamNames.Strings[K]);
     try
       BindTypeParams(Templ.ParamNames, Args);
-      Self.BindInstanceStaticVars(ATypeName, ClonedRD.Fields);
       for J := 0 to ClonedRD.Methods.Count - 1 do
       begin
         NewMDecl := TMethodDecl(ClonedRD.Methods.Items[J]);
@@ -8315,7 +8583,6 @@ begin
     finally
       for K := 0 to Templ.ParamNames.Count - 1 do
         FActiveTypeParams.Delete(FActiveTypeParams.Count - 1);
-      Self.UnbindInstanceStaticVars();
       FTable.PopScope();
       Self.RestoreBoundStatics(HiddenStatics);
     end;
@@ -8703,7 +8970,7 @@ begin
       TBox<T>.Create(), SizeOf(T) and T(X) resolve to the concrete type --
       without them TBox<T> was instantiated over a literal T. }
     { another instance's bound static-var names must not leak into these
-      bodies (BindInstanceStaticVars) }
+      bodies (BindTypeStaticVars) }
     { The body is analysed where the template is declared, not where this
       instantiation was written: the instantiating routine's scopes, its
       type (a bare name bound to that type's member, an instance method's
@@ -8813,49 +9080,44 @@ procedure TSemanticAnalyser.RegisterImportedGenericMethod(
   const AOwner: string; AMethod: TMethodDecl; const ADeclUnit: string);
 var
   Sym: TSymbol;
-  Key: string;
 begin
   AMethod.OwnerTypeName := AOwner;
   AMethod.OwningUnit := ADeclUnit;
   Sym := FTable.Lookup(AOwner);
   AMethod.IsRecordMethod := (Sym <> nil) and (Sym.TypeDesc <> nil) and
     (Sym.TypeDesc.Kind = tyRecord);
-  Key := AOwner + '.' + AMethod.Name;
-  if FGenericMethodTemplates.IndexOf(Key) < 0 then
-    FGenericMethodTemplates.AddObject(Key, AMethod);
+  if (Sym <> nil) and (Sym.TypeDesc is TRecordTypeDesc) then
+    TRecordTypeDesc(Sym.TypeDesc).AddGenericMethod(AMethod.Name, AMethod);
 end;
 
-function TSemanticAnalyser.GenericMethodInstanceVia(
-  const ATypeName, AInstName: string): TMethodDecl;
+function TSemanticAnalyser.GenericMethodInstanceVia(AType: TRecordTypeDesc;
+  const AInstName: string): TMethodDecl;
 var
-  Sym: TSymbol;
   Walk: TRecordTypeDesc;
   Base: string;
 begin
   Result := nil;
   if StrPos('<', AInstName) < 0 then Exit;
   Base := GenericTypeBaseName(AInstName);
-  Sym := FTable.Lookup(ATypeName);
-  if (Sym = nil) or not (Sym.TypeDesc is TRecordTypeDesc) then Exit;
-  Walk := TRecordTypeDesc(Sym.TypeDesc);
+  Walk := AType;
   while Walk <> nil do
   begin
-    if FGenericMethodTemplates.IndexOf(Walk.Name + '.' + Base) >= 0 then
-      Exit(InstantiateGenericMethod(Walk.Name, CanonGenericArgs(AInstName)));
+    if Walk.FindGenericMethod(Base) <> nil then
+      Exit(InstantiateGenericMethod(Walk, CanonGenericArgs(AInstName)));
     Walk := Walk.Parent;
   end;
 end;
 
 function TSemanticAnalyser.InstantiateGenericMethodCore(
-  const AOwnerType, AInstName: string): TMethodDecl;
+  AOwner: TRecordTypeDesc; const AInstName: string): TMethodDecl;
 { AInstName is the method name with type args, e.g. 'Pick<Integer>'.  Mirrors
   InstantiateGenericFunc but preserves the implicit Self: the instance is
-  analysed as a method of AOwnerType and emitted as <Owner>_<Inst>. }
+  analysed as a method of AOwner and emitted as <Unit>_<Owner>_<Inst>. }
 var
   HiddenStatics: TObjectList;
   BaseName:    string;
   ArgsStr:     string;
-  TemplIdx:    Int;
+  OwnerKey:    string;
   BracPos:     Int;
   Templ:       TMethodDecl;
   Args:        TStringList;
@@ -8865,8 +9127,6 @@ var
   ParTypeName: string;
   RetTypeName: string;
   SubstType:   TTypeDesc;
-  OwnerSym:    TSymbol;
-  OwnerRT:     TRecordTypeDesc;
   GMI:         TGenericMethodInstance;
   I: Int;
 begin
@@ -8876,13 +9136,10 @@ begin
   BaseName := StrHead(AInstName, BracPos);
   ArgsStr  := StrCopyFrom(AInstName, BracPos + 1, Length(AInstName) - BracPos - 2);
 
-  TemplIdx := FGenericMethodTemplates.IndexOf(AOwnerType + '.' + BaseName);
-  if TemplIdx < 0 then Exit;  { not a known generic method on this owner }
-  Templ := TMethodDecl(FGenericMethodTemplates.Objects[TemplIdx]);
-
-  OwnerSym := FTable.Lookup(AOwnerType);
-  if (OwnerSym = nil) or not (OwnerSym.TypeDesc is TRecordTypeDesc) then Exit;
-  OwnerRT := TRecordTypeDesc(OwnerSym.TypeDesc);
+  Templ := TMethodDecl(AOwner.FindGenericMethod(BaseName));
+  if Templ = nil then Exit;  { not a known generic method on this owner }
+  { two units may each declare a type of the owner's name }
+  OwnerKey := TypeKeyName(AOwner);
 
   { Idempotent: a second call site with the same type args reuses the existing
     instance rather than emitting a duplicate symbol. }
@@ -8891,7 +9148,7 @@ begin
     for I := 0 to FCurrentUnit.GenericMethodInstances.Count - 1 do
     begin
       GMI := TGenericMethodInstance(FCurrentUnit.GenericMethodInstances.Items[I]);
-      if SameText(GMI.OwnerType, AOwnerType) and SameText(GMI.InstName, AInstName) then
+      if SameText(GMI.OwnerType, OwnerKey) and SameText(GMI.InstName, AInstName) then
         Exit(GMI.MethodDecl);
     end;
   end
@@ -8899,7 +9156,7 @@ begin
     for I := 0 to FProg.GenericMethodInstances.Count - 1 do
     begin
       GMI := TGenericMethodInstance(FProg.GenericMethodInstances.Items[I]);
-      if SameText(GMI.OwnerType, AOwnerType) and SameText(GMI.InstName, AInstName) then
+      if SameText(GMI.OwnerType, OwnerKey) and SameText(GMI.InstName, AInstName) then
         Exit(GMI.MethodDecl);
     end;
 
@@ -8910,18 +9167,18 @@ begin
     if Args.Count <> Templ.TypeParams.Count then
       SemanticError(
         Format('Generic method ''%s.%s'' expects %d type parameter(s) but got %d',
-          [AOwnerType, BaseName, Templ.TypeParams.Count, Args.Count]),
+          [AOwner.Name, BaseName, Templ.TypeParams.Count, Args.Count]),
         0, 0);
     for I := 0 to Args.Count - 1 do
       if (Templ.TypeParamConstraints <> nil) and
          (I < Templ.TypeParamConstraints.Count) then
         CheckTypeParamConstraint(Templ.TypeParams.Strings[I], Args.Strings[I],
           Templ.TypeParamConstraints.Strings[I],
-          Format('generic method ''%s.%s''', [AOwnerType, BaseName]));
+          Format('generic method ''%s.%s''', [AOwner.Name, BaseName]));
 
     NewMDecl              := TMethodDecl.Create();
     NewMDecl.Name         := AInstName;
-    NewMDecl.OwnerTypeName := AOwnerType;
+    NewMDecl.OwnerTypeName := AOwner.Name;
     NewMDecl.IsRecordMethod := Templ.IsRecordMethod;
     { a static generic method stays static: no Self is passed or received }
     NewMDecl.IsStatic     := Templ.IsStatic;
@@ -8933,10 +9190,11 @@ begin
     else
       NewMDecl.VisibilityUnit := Templ.OwningUnit;
     { Mangled symbol: <Owner>_<Method><args> -> CodegenMangle drops the <>
-      and joins with '_', e.g. TUtil_Pick_Integer.  Bare (no unit prefix):
+      and joins with '_', e.g. MyUnit_TUtil_Pick_Integer.  The prefix is that
+      of the owner's unit, not this one:
       monomorphised on demand by any consumer, deduped by weak linkage in
       per-unit mode — same rule as class instances (BUG-004). }
-    NewMDecl.ResolvedEmitName := AOwnerType + '_' + AInstName;
+    NewMDecl.ResolvedEmitName := OwnerKey + '_' + AInstName;
 
     if Templ.Body <> nil then
     begin
@@ -8964,7 +9222,7 @@ begin
       SubstType := FindTypeOrInstantiate(RetTypeName);
       if SubstType = nil then
         SemanticError(Format('Unknown type ''%s'' in generic method instance ''%s.%s''',
-          [RetTypeName, AOwnerType, AInstName]), 0, 0);
+          [RetTypeName, AOwner.Name, AInstName]), 0, 0);
       NewMDecl.ResolvedReturnType := SubstType;
     end;
 
@@ -8990,7 +9248,7 @@ begin
       SubstType := ResolveParamType(NewPar, 0, 0);
       if SubstType = nil then
         SemanticError(Format('Unknown type ''%s'' for parameter ''%s'' in ''%s.%s''',
-          [ParTypeName, NewPar.ParamName, AOwnerType, AInstName]), 0, 0);
+          [ParTypeName, NewPar.ParamName, AOwner.Name, AInstName]), 0, 0);
       NewPar.ResolvedType := SubstType;
       NewMDecl.Params.Add(NewPar);
     end;
@@ -9000,14 +9258,14 @@ begin
       body references like TList<R>.Create() canonicalise to the concrete
       instantiation — mirrors InstantiateGeneric's body-analysis block. }
     { another instance's bound static-var names must not leak into these
-      bodies (BindInstanceStaticVars) }
+      bodies (BindTypeStaticVars) }
     HiddenStatics := Self.HideBoundStatics();
     FTable.PushScope();
     for I := 0 to Templ.TypeParams.Count - 1 do
       FActiveTypeParams.Add(Templ.TypeParams.Strings[I]);
     try
       BindTypeParams(Templ.TypeParams, Args);
-      AnalyseMethodDecl(NewMDecl, OwnerRT);
+      AnalyseMethodDecl(NewMDecl, AOwner);
     finally
       for I := 0 to Templ.TypeParams.Count - 1 do
         FActiveTypeParams.Delete(FActiveTypeParams.Count - 1);
@@ -9016,7 +9274,7 @@ begin
     end;
 
     GMI            := TGenericMethodInstance.Create();
-    GMI.OwnerType  := AOwnerType;
+    GMI.OwnerType  := OwnerKey;
     GMI.InstName   := AInstName;
     GMI.MethodDecl := NewMDecl;
     if FCurrentUnit <> nil then
@@ -9139,15 +9397,24 @@ var
   Op:      string;
   Operand: Int64;
   RefSym:  TSymbol;
+  Ref:     TASTExpr;
 begin
   Result := 0;
   if (ATokens = nil) or (ATokens.Count = 0) then Exit;
   I := 0;
   while I < ATokens.Count do
   begin
+    Ref := nil;
     if ATokens.Objects[I] = TObject(1) then
+      Ref := Self.QualifiedConstRef(ATokens.Get(I), ALine, ACol);
+    if Ref <> nil then
     begin
-      RefSym := FTable.Lookup(ATokens.Get(I));
+      Operand := ConstRefInt(Ref);
+      Ref.Free();
+    end
+    else if ATokens.Objects[I] = TObject(1) then
+    begin
+      RefSym := Self.LookupConstSym(ATokens.Get(I));
       if (RefSym = nil) or (RefSym.Kind <> skConstant) then
       begin
         SemanticError(Format('Undeclared constant ''%s''', [ATokens.Get(I)]),
@@ -9307,6 +9574,9 @@ begin
   if AExpr is TIdentExpr then
   begin
     { Named-constant reference; also resolves True/False to 1/0. }
+    if TIdentExpr(AExpr).IsConstant and
+       (AExpr.ResolvedType is TEnumTypeDesc) then       { HintConstMember }
+      Exit(TIdentExpr(AExpr).ConstValue);
     if SameText(TIdentExpr(AExpr).Name, 'True') then Exit(1);
     if SameText(TIdentExpr(AExpr).Name, 'False') then Exit(0);
     IdSym := Self.LookupConstSym(TIdentExpr(AExpr).Name);
@@ -9338,6 +9608,9 @@ begin
     end;
     Exit(IdSym.ConstValue);
   end;
+
+  if Self.IsConstMember(AExpr) then
+    Exit(TFieldAccessExpr(AExpr).ConstValue);
 
   if AExpr is TNotExpr then
   begin
@@ -9472,7 +9745,7 @@ var
 begin
   MD := nil;
   if (AType <> nil) and (AType is TRecordTypeDesc) then
-    MD := FindMethodDecl(TRecordTypeDesc(AType).Name, AName);
+    MD := FindMethodDecl(TRecordTypeDesc(AType), AName);
   if MD <> nil then
     Result := MD.IsConstructor
   else
@@ -9487,14 +9760,14 @@ var
   I: Int;
 begin
   RT := TRecordTypeDesc(TMetaClassTypeDesc(AMeta).BaseClass);
-  HintBareEnumMethodArgs(RT.Name, ACall.Name, ACall.Args);
+  HintBareEnumMethodArgs(RT, ACall.Name, ACall.Args);
   for I := 0 to ACall.Args.Count - 1 do
     Self.AnalyseArgSlot(ACall.Args, I);
-  MDecl := ResolveMethodOverload(RT.Name, ACall.Name, ACall.Args,
+  MDecl := ResolveMethodOverload(RT, ACall.Name, ACall.Args,
     ACall.Line, ACall.Col);
   ResolveDeferredArrowArgs(ACall.Args, MDecl);
   if MDecl = nil then
-    MDecl := FindMethodDecl(RT.Name, ACall.Name);
+    MDecl := FindMethodDecl(RT, ACall.Name);
   if MDecl <> nil then
   begin
     { as the expression form: a defaulted parameter is filled in here, or
@@ -9518,13 +9791,13 @@ var
   I: Int;
 begin
   RT := TRecordTypeDesc(TMetaClassTypeDesc(AMeta).BaseClass);
-  HintBareEnumMethodArgs(RT.Name, AExpr.Name, AExpr.Args);
+  HintBareEnumMethodArgs(RT, AExpr.Name, AExpr.Args);
   for I := 0 to AExpr.Args.Count - 1 do
     Self.AnalyseArgSlot(AExpr.Args, I);
-  MDecl := ResolveMethodOverload(RT.Name, AExpr.Name,
+  MDecl := ResolveMethodOverload(RT, AExpr.Name,
     AExpr.Args, AExpr.Line, AExpr.Col);
   if MDecl = nil then
-    MDecl := FindMethodDecl(RT.Name, AExpr.Name);
+    MDecl := FindMethodDecl(RT, AExpr.Name);
   FinishArrowArgs(AExpr.Args, MDecl);
   if MDecl <> nil then
   begin
@@ -9566,7 +9839,7 @@ var
   RT: TRecordTypeDesc;
 begin
   RT := TRecordTypeDesc(TMetaClassTypeDesc(AMeta).BaseClass);
-  Result := ResolveMethodOverload(RT.Name, AName, AArgs, ALine, ACol);
+  Result := ResolveMethodOverload(RT, AName, AArgs, ALine, ACol);
   if Result = nil then
     SemanticError(
       Format('Class ''%s'' has no method ''%s''', [RT.Name, AName]),
@@ -9647,6 +9920,8 @@ begin
     Exit((Sym <> nil) and (Sym.Kind = skConstant) and
          (Sym.TypeDesc <> nil) and Sym.TypeDesc.IsString());
   end;
+  if Self.IsConstMember(AExpr) then
+    Exit(AExpr.ResolvedType.IsString());
   if (AExpr is TBinaryExpr) and (TBinaryExpr(AExpr).Op = boAdd) then
     Result := Self.IsStringConstExpr(TBinaryExpr(AExpr).Left) or
               Self.IsStringConstExpr(TBinaryExpr(AExpr).Right);
@@ -9672,6 +9947,8 @@ begin
         [TIdentExpr(AExpr).Name]), ALine, ACol);
     Exit(Sym.ConstString);
   end;
+  if Self.IsConstMember(AExpr) and AExpr.ResolvedType.IsString() then
+    Exit(TFieldAccessExpr(AExpr).ConstString);
   if (AExpr is TBinaryExpr) and (TBinaryExpr(AExpr).Op = boAdd) then
     Exit(Self.EvalConstStrExpr(TBinaryExpr(AExpr).Left, ALine, ACol) +
          Self.EvalConstStrExpr(TBinaryExpr(AExpr).Right, ALine, ACol));
@@ -9728,8 +10005,13 @@ begin
       Self.ConstIsBoolean(TBinaryExpr(AExpr).Right)) or
      ((AExpr is TNotExpr) and Self.ConstIsBoolean(TNotExpr(AExpr).Expr)) then
     Exit(FTable.TypeBoolean);
+  if Self.IsConstMember(AExpr) then
+    Exit(AExpr.ResolvedType);
   if AExpr is TIdentExpr then
   begin
+    if TIdentExpr(AExpr).IsConstant and
+       (AExpr.ResolvedType is TEnumTypeDesc) then       { HintConstMember }
+      Exit(AExpr.ResolvedType);
     if SameText(TIdentExpr(AExpr).Name, 'True') or
        SameText(TIdentExpr(AExpr).Name, 'False') then
       Exit(FTable.TypeBoolean);
@@ -9780,6 +10062,10 @@ begin
     Exit(((Sym = nil) or (Sym.Kind <> skConstant)) and
          (ResolveEnumMember(TIdentExpr(AExpr).Name, nil) = nil));
   end;
+  { TEnum.Member, TFoo.Max: waits for the type }
+  if AExpr is TFieldAccessExpr then
+    Exit((TFieldAccessExpr(AExpr).Base <> nil) or
+         (FTable.Lookup(TFieldAccessExpr(AExpr).RecordName) = nil));
   if AExpr is TBinaryExpr then
     Exit(Self.ConstExprAwaitsTypes(TBinaryExpr(AExpr).Left) or
          Self.ConstExprAwaitsTypes(TBinaryExpr(AExpr).Right));
@@ -9833,6 +10119,8 @@ begin
       Exit(True);
     Exit;
   end;
+  if Self.IsConstMember(AExpr) then
+    Exit(AExpr.ResolvedType.IsFloat());
   if AExpr is TNegExpr then
     Exit(IsFloatConstExpr(TNegExpr(AExpr).Expr));
   if AExpr is TBinaryExpr then
@@ -9891,6 +10179,14 @@ begin
     Exit;
   end;
 
+  { TEnum.Member, as the expression pass annotated it }
+  if (AExpr is TFieldAccessExpr) and TFieldAccessExpr(AExpr).IsConstant and
+     (AExpr.ResolvedType is TEnumTypeDesc) then
+  begin
+    AValue := TFieldAccessExpr(AExpr).ConstValue;
+    Exit(True);
+  end;
+
   if AExpr is TNegExpr then
   begin
     if not Self.TryEvalConstIntExpr(TNegExpr(AExpr).Expr, L) then Exit;
@@ -9930,10 +10226,18 @@ begin
     Result := TFieldAccessExpr(AExpr).FieldName;
 end;
 
-procedure TSemanticAnalyser.CheckConstArrayIndexInRange(AIndexExpr: TASTExpr;
-                                                        AArrType: TTypeDesc;
-                                                        const ADescr: string;
-                                                        ALine, ACol: Int);
+function TSemanticAnalyser.AnalyseArrayIndex(var AIndex: TASTExpr;
+  AArrType: TTypeDesc): TTypeDesc;
+begin
+  if (AArrType is TStaticArrayTypeDesc) and
+     (TStaticArrayTypeDesc(AArrType).IndexEnum <> nil) then
+    Exit(Self.AnalyseExprHinted(AIndex,
+      TStaticArrayTypeDesc(AArrType).IndexEnum));
+  Result := Self.AnalyseExprSlot(AIndex);
+end;
+
+procedure TSemanticAnalyser.CheckArrayIndex(AIndexExpr: TASTExpr;
+  AArrType: TTypeDesc; const ADescr: string; ALine, ACol: Int);
 var
   Idx:  Int64;
   Arr:  TStaticArrayTypeDesc;
@@ -9942,11 +10246,14 @@ begin
   if (AIndexExpr = nil) or (AArrType = nil) or
      (AArrType.Kind <> tyStaticArray) then
     Exit;
+  Arr := TStaticArrayTypeDesc(AArrType);
+  if Arr.IndexEnum <> nil then
+    Self.CheckTypesMatch(Arr.IndexEnum, AIndexExpr.ResolvedType, 'array index',
+      ALine, ACol);
   { Only a folding index is checkable here -- a variable index has no
     compile-time value, and is checked at run time (CheckedIndex). }
   if not Self.TryEvalConstIntExpr(AIndexExpr, Idx) then
     Exit;
-  Arr := TStaticArrayTypeDesc(AArrType);
   if (Idx >= Arr.LowBound) and (Idx <= Arr.HighBound) then
     Exit;
   if ADescr <> '' then
@@ -10275,6 +10582,13 @@ begin
       Exit(IntToStr(IdSym.ConstValue));
   end;
 
+  if Self.IsConstMember(AExpr) then
+  begin
+    if AExpr.ResolvedType.IsFloat() then
+      Exit(TFieldAccessExpr(AExpr).ConstString);
+    Exit(IntToStr(TFieldAccessExpr(AExpr).ConstValue));
+  end;
+
   { `not` is the unary member of the same family (`1.0 / (not 0 and 255)`),
     and is a separate node kind — TNotExpr, not TBinaryExpr.  Same reasoning:
     fold it as Int64. }
@@ -10353,7 +10667,48 @@ begin
   Result := True;
 end;
 
-function TSemanticAnalyser.ResolveArrayBound(const ABoundText: string): Int;
+{ The enumeration whose values index an array dimension of type AType. }
+function IndexEnumOf(AType: TTypeDesc): TTypeDesc;
+begin
+  Result := nil;
+  if AType is TEnumTypeDesc then
+    Result := TEnumTypeDesc(AType).Host();
+end;
+
+procedure TSemanticAnalyser.ResolveArrayRange(const ALowText,
+  AHighText: string; out ALow, AHigh: Int; out AEnum: TTypeDesc);
+var
+  HighEnum: TTypeDesc;
+  HighText: string;
+  Colon: Int;
+begin
+  HighText := AHighText;
+  AEnum := nil;
+  { 'array[0..2:TEn] of T' -- a key (StaticArrayTypeFor), read back from a
+    .bif: literal bounds, then the enumeration }
+  Colon := Pos(':', AHighText);
+  if (Colon > 0) and (StrAt(AHighText, 0) <> Ord('@')) then
+  begin
+    HighText := StrHead(AHighText, Colon);
+    ALow := Self.ResolveArrayBound(ALowText, AEnum);
+    AHigh := Self.ResolveArrayBound(HighText, AEnum);
+    AEnum := IndexEnumOf(Self.FindTypeOrInstantiate(
+      StrCopyTail(AHighText, Colon + 1)));
+    Exit;
+  end;
+  ALow := Self.ResolveArrayBound(ALowText, AEnum);
+  AHigh := Self.ResolveArrayBound(HighText, HighEnum);
+  if (AEnum = nil) or (HighEnum = nil) then
+    AEnum := nil
+  else if not SameEnumeration(AEnum, HighEnum) then
+    SemanticError(Format(
+      'Array bounds ''%s'' and ''%s'' are of different enumerations, ''%s'' ' +
+      'and ''%s''', [ALowText, AHighText, AEnum.Name, HighEnum.Name]),
+      FBoundLine, FBoundCol);
+end;
+
+function TSemanticAnalyser.ResolveArrayBound(const ABoundText: string;
+  out AEnum: TTypeDesc): Int;
 var
   ELo, EHi: Int;
   Src: string;
@@ -10367,6 +10722,7 @@ var
   IdxName: string;
   IdxType: TTypeDesc;
 begin
+  AEnum := nil;
   if IsPlainInt(ABoundText) then
     Exit(Int(StrToInt(ABoundText)));
   { Enum-type dimension markers (see ReadConstArrayDim): '@L:TEnum' / '@H:TEnum'
@@ -10389,13 +10745,17 @@ begin
     IdxType := FTable.FindType(IdxName);
     if not Self.OrdinalIndexRange(IdxType, ELo, EHi) then
       Self.RejectArrayIndexType(IdxName, IdxType);
+    AEnum := IndexEnumOf(IdxType);
     if Copy(ABoundText, 0, 3) = '@L:' then
       Exit(ELo);
     Exit(EHi);
   end;
   Sym := FTable.Lookup(ABoundText);
   if (Sym <> nil) and (Sym.Kind = skConstant) then
+  begin
+    AEnum := IndexEnumOf(Sym.TypeDesc);
     Exit(Int(Sym.ConstValue));
+  end;
   { Enum-member bound: an INLINE enum-subrange array index —
     array[ptWhitePawn..ptKing] — supplies its bounds as bare enum-member
     names, which live in the reverse enum-member index, NOT the main symbol
@@ -10409,14 +10769,14 @@ begin
     { An AMBIGUOUS member name (declared by more than one enum) has no type
       context here to disambiguate, and last-declared-wins would silently
       pick a wrong ordinal → a wrong array extent.  Reject it, mirroring the
-      EvalConstIntExpr precedent — but suggest a NAMED subrange type, since
-      a qualified 'TEnum.Member' does not parse in bound position. }
+      EvalConstIntExpr precedent. }
     if EnumMemberCandidateCount(ABoundText) > 1 then
       SemanticError(Format(
         'cannot determine which enum ''%s'' refers to as an array bound: it ' +
         'is declared by %s, and there is no type context here to choose. ' +
-        'Declare a named subrange type (type TSub = Lo..Hi) and index by that',
-        [ABoundText, EnumMemberOwners(ABoundText)]), 0, 0);
+        'Qualify it as <EnumType>.%s',
+        [ABoundText, EnumMemberOwners(ABoundText), ABoundText]), 0, 0);
+    AEnum := IndexEnumOf(EnumRef.EnumDesc);
     Exit(Int(EnumRef.Ordinal));
   end;
   Src := 'program _ab; const _ab_val = ' + ABoundText + '; begin end.';
@@ -10433,6 +10793,7 @@ begin
       begin
         Expr := CD.IntValueExpr;
         Result := Int(EvalConstIntExpr(Expr, FBoundLine, FBoundCol));
+        AEnum := IndexEnumOf(Self.ConstExprOrdinalType(Expr));
       end
       else if CD.IntExprTokens <> nil then
         Result := Int(FoldConstBitOpExpr(CD.IntExprTokens, FBoundLine, FBoundCol))
@@ -10457,12 +10818,12 @@ function TSemanticAnalyser.ResolveSubrangeSetType(const ASubrange: string): TSet
 var
   DDotPos, Lo, Hi: Int;
   LStr, HStr, CanonName: string;
+  BoundEnum: TTypeDesc;
 begin
   DDotPos := StrPos('..', ASubrange);
   LStr := StrCopyFrom(ASubrange, 0, DDotPos);
   HStr := StrCopyTail(ASubrange, DDotPos + 2);
-  Lo := ResolveArrayBound(LStr);
-  Hi := ResolveArrayBound(HStr);
+  Self.ResolveArrayRange(LStr, HStr, Lo, Hi, BoundEnum);
   if Lo < 0 then
     SemanticError(Format(
       'Set subrange ''%s'': lower bound must be >= 0', [ASubrange]), 0, 0);
@@ -10482,6 +10843,173 @@ begin
   end;
 end;
 
+procedure TSemanticAnalyser.ResolveStringConstArrayElems(ACD: TConstDecl;
+  AElemType: TTypeDesc);
+{ Replace each bare-identifier element of a string array const with the value
+  of the string constant it names.  The parser keeps elements as raw text and
+  marks identifiers (Objects[i] <> nil), since without the mark an element B1
+  and a literal 'B1' are the same text; unresolved, the name itself was
+  emitted as the element's value. }
+var
+  J:   Int;
+  Sym: TSymbol;
+  Ref: TASTExpr;
+begin
+  if (AElemType = nil) or (AElemType.Kind <> tyString) or
+     (ACD.ArrayElements = nil) then
+    Exit;
+  for J := 0 to ACD.ArrayElements.Count - 1 do
+    if ACD.ArrayElements.Objects[J] <> nil then
+    begin
+      Ref := Self.QualifiedConstRef(ACD.ArrayElements[J], ACD.Line, ACD.Col);
+      if Ref <> nil then
+      try
+        if not Ref.ResolvedType.IsString() then
+          SemanticError(Format(
+            'Array const ''%s'' element ''%s'' is not a string constant',
+            [ACD.Name, ACD.ArrayElements[J]]), ACD.Line, ACD.Col);
+        ACD.ArrayElements.Put(J, ConstRefString(Ref));
+        ACD.ArrayElements.Objects[J] := nil;
+        Continue;
+      finally
+        Ref.Free();
+      end;
+      Sym := Self.LookupConstSym(ACD.ArrayElements[J]);
+      if (Sym = nil) or (Sym.Kind <> skConstant) or (Sym.TypeDesc = nil) or
+         (Sym.TypeDesc.Kind <> tyString) or (Sym.ConstArray <> nil) then
+        SemanticError(Format(
+          'Array const ''%s'' element ''%s'' is not a string constant',
+          [ACD.Name, ACD.ArrayElements[J]]), ACD.Line, ACD.Col)
+      else
+      begin
+        ACD.ArrayElements.Put(J, Sym.ConstString);
+        ACD.ArrayElements.Objects[J] := nil;
+      end;
+    end;
+end;
+
+procedure TSemanticAnalyser.FoldConstArrayElements(ACD: TConstDecl;
+  AElemType: TTypeDesc);
+var
+  J: Int;
+begin
+  { deferred bit-op expressions }
+  if ACD.ArrayElementParts <> nil then
+    for J := 0 to ACD.ArrayElementParts.Count - 1 do
+      if (ACD.ArrayElementParts.Items[J] <> nil) and
+         (J < ACD.ArrayElements.Count) then
+        ACD.ArrayElements.Put(J, IntToStr(FoldConstBitOpExpr(
+          TStringList(ACD.ArrayElementParts.Items[J]), ACD.Line, ACD.Col)));
+  { names: the parser stores them verbatim, not knowing the element type }
+  if (AElemType <> nil) and
+     ((AElemType.Kind = tyBoolean) or AElemType.IsNumeric()) then
+    for J := 0 to ACD.ArrayElements.Count - 1 do
+      ACD.ArrayElements.Put(J, Self.ResolveConstArrayElem(
+        ACD.ArrayElements[J], AElemType, ACD.Line, ACD.Col));
+  Self.ResolveStringConstArrayElems(ACD, AElemType);
+end;
+
+function TSemanticAnalyser.ConstElemText(const AElem: string;
+  AElemType, AType: TTypeDesc; AInt: Int64; const AStr: string;
+  ALine, ACol: Int): string;
+begin
+  if (AType <> nil) and ((not AType.IsOrdinal() and not AType.IsFloat()) or
+     (AType.IsFloat() and not AElemType.IsFloat())) then
+    SemanticError(Format(
+      'Type mismatch in array constant element ''%s'': expected ''%s'' but ' +
+      'got ''%s''', [AElem, AElemType.Name, AType.Name]), ALine, ACol);
+  if (AType <> nil) and AType.IsFloat() then
+    Exit(AStr);
+  Result := IntToStr(AInt);
+end;
+
+function TSemanticAnalyser.QualifiedConstRef(const AName: string;
+  ALine, ACol: Int): TASTExpr;
+var
+  Dot: Int;
+  Owner: string;
+  Member: TFieldAccessExpr;
+  Id: TIdentExpr;
+  IsConst: Boolean;
+begin
+  Result := nil;
+  Dot := LastDotPos(AName);
+  if Dot < 0 then Exit;
+  Owner := StrHead(AName, Dot);
+  if Self.LookupDeclaredType(Owner) <> nil then
+  begin
+    Member := TFieldAccessExpr.Create();
+    Member.FieldName := StrCopyTail(AName, Dot + 1);
+    Dot := LastDotPos(Owner);
+    if Dot >= 0 then
+      Member.QualifierUnit := StrHead(Owner, Dot);
+    Member.RecordName := StrCopyTail(Owner, Dot + 1);
+    Result := Member;
+  end
+  else
+  begin
+    Id := TIdentExpr.Create();
+    Id.QualifierUnit := Owner;
+    Id.Name := StrCopyTail(AName, Dot + 1);
+    Result := Id;
+  end;
+  Result.Line := ALine;
+  Result.Col := ACol;
+  Self.AnalyseExpr(Result);
+  if Result is TIdentExpr then
+    IsConst := TIdentExpr(Result).IsConstant and
+      (TIdentExpr(Result).ConstArraySymbol = '')
+  else
+    IsConst := Self.IsConstMember(Result);
+  if not IsConst then
+    SemanticError(Format('''%s'' is not a constant value', [AName]),
+      ALine, ACol);
+end;
+
+function TSemanticAnalyser.IsConstMember(AExpr: TASTExpr): Boolean;
+var
+  Member: TFieldAccessExpr;
+begin
+  if not (AExpr is TFieldAccessExpr) then Exit(False);
+  Member := TFieldAccessExpr(AExpr);
+  if Member.ResolvedType = nil then
+    Member.ResolvedType := Self.AnalyseFieldAccess(Member);
+  Result := Member.IsConstant and (Member.ConstArraySymbol = '');
+end;
+
+procedure TSemanticAnalyser.HintConstMember(AExpr: TASTExpr; ATyp: TTypeDesc);
+var
+  Sym: TSymbol;
+  Ref: TEnumMemberRef;
+begin
+  if not (AExpr is TIdentExpr) or not (ATyp is TEnumTypeDesc) or
+     TIdentExpr(AExpr).IsConstant then
+    Exit;
+  Sym := Self.LookupConstSym(TIdentExpr(AExpr).Name);
+  if (Sym <> nil) and (Sym.Kind = skConstant) then Exit;
+  Ref := ResolveEnumMember(TIdentExpr(AExpr).Name, ATyp);
+  if (Ref = nil) or not SameEnumeration(Ref.EnumDesc, ATyp) then Exit;
+  TIdentExpr(AExpr).IsConstant := True;
+  TIdentExpr(AExpr).ConstValue := Ref.Ordinal;
+  AExpr.ResolvedType := Ref.EnumDesc;
+end;
+
+function TSemanticAnalyser.EnumMemberNamed(const AName: string;
+  AExpectedType: TTypeDesc): TEnumMemberRef;
+var
+  Dot: Int;
+  Owner: TTypeDesc;
+begin
+  Dot := LastDotPos(AName);
+  if Dot < 0 then
+    Exit(ResolveEnumMember(AName, AExpectedType));
+  Owner := Self.LookupDeclaredType(StrHead(AName, Dot));
+  if not (Owner is TEnumTypeDesc) then Exit(nil);
+  Result := ResolveEnumMember(StrCopyTail(AName, Dot + 1), Owner);
+  if (Result <> nil) and not SameEnumeration(Result.EnumDesc, Owner) then
+    Result := nil;
+end;
+
 function TSemanticAnalyser.ResolveConstArrayElem(const AElem: string;
   AElemType: TTypeDesc; ALine, ACol: Int): string;
 { Resolve one array-const element to the numeric string codegen needs.  The
@@ -10492,6 +11020,7 @@ function TSemanticAnalyser.ResolveConstArrayElem(const AElem: string;
 var
   Sym:     TSymbol;
   EnumRef: TEnumMemberRef;
+  Ref:     TASTExpr;
   RadixVal: Int64;
   RadixIsU: Boolean;
 begin
@@ -10520,14 +11049,33 @@ begin
   if SameText(AElem, 'True') then Exit('1');
   if SameText(AElem, 'False') then Exit('0');
   { Named constant carrying its value in ConstValue. }
-  Sym := FTable.Lookup(AElem);
+  Ref := Self.QualifiedConstRef(AElem, ALine, ACol);
+  if Ref <> nil then
+  try
+    Self.CheckConstEnumeration(AElemType, Ref.ResolvedType,
+      'array constant element', ALine, ACol);
+    Exit(Self.ConstElemText(AElem, AElemType, Ref.ResolvedType,
+      ConstRefInt(Ref), ConstRefString(Ref), ALine, ACol));
+  finally
+    Ref.Free();
+  end;
+  Sym := Self.LookupConstSym(AElem);
   if (Sym <> nil) and (Sym.Kind = skConstant) then
-    Exit(IntToStr(Sym.ConstValue));
+  begin
+    Self.CheckConstEnumeration(AElemType, Sym.TypeDesc,
+      'array constant element', ALine, ACol);
+    Exit(Self.ConstElemText(AElem, AElemType, Sym.TypeDesc, Sym.ConstValue,
+      Sym.ConstString, ALine, ACol));
+  end;
   { Bare enum member (no longer a global symbol) — resolve via the reverse
     index, using the array's element type as context when it is an enum. }
   EnumRef := ResolveEnumMember(AElem, AElemType);
   if EnumRef <> nil then
+  begin
+    Self.CheckConstEnumeration(AElemType, EnumRef.EnumDesc,
+      'array constant element', ALine, ACol);
     Exit(IntToStr(EnumRef.Ordinal));
+  end;
   { Unresolved identifier in a numeric/boolean/enum array — a real error;
     leaving it would emit an undefined symbol reference at link time. }
   SemanticError(Format(
@@ -10536,7 +11084,7 @@ begin
 end;
 
 function TSemanticAnalyser.ResolveSetMemberOrd(const AMember: string;
-  ACD: TConstDecl; var AEnumDesc: TEnumTypeDesc): Int;
+  ACD: TConstDecl; AWritten: TTypeDesc; var AEnumDesc: TEnumTypeDesc): Int;
 { Resolve one set-constant member (an integer literal, an enum constant, or a
   named integer constant) to its ordinal.  Enum members must all share one base
   enum, tracked through AEnumDesc; integer members do not set it (the set's base
@@ -10544,17 +11092,61 @@ function TSemanticAnalyser.ResolveSetMemberOrd(const AMember: string;
 var
   Sym: TSymbol;
   Ref: TEnumMemberRef;
+  Host: TEnumTypeDesc;
+  Named: TASTExpr;
+  Typ: TTypeDesc;
+  Value: Int64;
 begin
   if IsPlainInt(AMember) then
     Exit(Int(StrToInt(AMember)));
-  { A named integer/ordinal constant (enum members are no longer symbols). }
-  Sym := FTable.Lookup(AMember);
-  if (Sym <> nil) and (Sym.Kind = skConstant) then
-    Exit(Int(Sym.ConstValue));
-  { Bare enum member via the reverse index.  The first enum member seen pins
+  { A named integer/ordinal constant (enum members are no longer symbols).
+    One of an enumeration pins the set's base enum as a member does, unless
+    the written type is a set of integers, which takes its ordinal. }
+  Typ := nil;
+  Named := Self.QualifiedConstRef(AMember, ACD.Line, ACD.Col);
+  if Named <> nil then
+  begin
+    Typ := Named.ResolvedType;
+    Value := ConstRefInt(Named);
+    Named.Free();
+  end
+  else
+  begin
+    Sym := Self.LookupConstSym(AMember);
+    if (Sym <> nil) and (Sym.Kind = skConstant) then
+    begin
+      Typ := Sym.TypeDesc;
+      Value := Sym.ConstValue;
+    end;
+  end;
+  if Typ <> nil then
+  begin
+    if not Typ.IsOrdinal() then
+      SemanticError(Format(
+        'Set constant ''%s'' member ''%s'' is not an ordinal constant',
+        [ACD.Name, AMember]), ACD.Line, ACD.Col);
+    if (Typ is TEnumTypeDesc) and
+       not ((AWritten is TSetTypeDesc) and
+            (TSetTypeDesc(AWritten).BaseType.Kind <> tyEnum)) then
+    begin
+      Host := TEnumTypeDesc(Typ).Host();
+      if AEnumDesc = nil then
+        AEnumDesc := Host
+      else if not SameEnumeration(AEnumDesc, Host) then
+        SemanticError(Format(
+          'Set constant ''%s'' mixes members of ''%s'' and ''%s''',
+          [ACD.Name, AEnumDesc.Name, Host.Name]), ACD.Line, ACD.Col);
+    end;
+    Exit(Int(Value));
+  end;
+  { Bare enum member via the reverse index.  AWritten, the set type written in
+    the declaration if any, chooses the first; the first enum member seen pins
     the set's base enum; later members resolve against it (so an ambiguous
     name follows the set), and a member outside it is a genuine mix error. }
-  Ref := ResolveEnumMember(AMember, AEnumDesc);
+  if AEnumDesc <> nil then
+    Ref := ResolveEnumMember(AMember, AEnumDesc)
+  else
+    Ref := ResolveEnumMember(AMember, AWritten);
   if Ref = nil then
   begin
     SemanticError(Format(
@@ -10586,8 +11178,7 @@ var
   EnumDesc:  TEnumTypeDesc;
   SetDesc:   TSetTypeDesc;
   DeclTD:    TTypeDesc;
-  CanonName: string;
-  ExistTD:   TTypeDesc;
+  Written:   TTypeDesc;
   Ords:      TStringList;
   Ord, BIdx, NB, BVal: Int;
   DotPos, Lo, Hi: Int;
@@ -10597,6 +11188,9 @@ begin
   Mask     := 0;
   EnumDesc := nil;
   Ords     := TStringList.Create();
+  Written  := AVarSet;
+  if (Written = nil) and (ACD.TypeName <> '') then
+    Written := LookupDeclaredType(ACD.TypeName);
 
   { Resolve each member to an enum constant; record its ordinal and pin down
     the shared base enum.  The bitmask (small set) or byte bitmap (jumbo set)
@@ -10612,8 +11206,8 @@ begin
         every value in between. }
       LoStr := Copy(MemName, 0, DotPos);
       HiStr := Copy(MemName, DotPos + 2, Length(MemName) - DotPos - 2);
-      Lo := Self.ResolveSetMemberOrd(LoStr, ACD, EnumDesc);
-      Hi := Self.ResolveSetMemberOrd(HiStr, ACD, EnumDesc);
+      Lo := Self.ResolveSetMemberOrd(LoStr, ACD, Written, EnumDesc);
+      Hi := Self.ResolveSetMemberOrd(HiStr, ACD, Written, EnumDesc);
       if Hi < Lo then
         SemanticError(Format(
           'Set constant ''%s'' range %s..%s is descending', [ACD.Name, LoStr, HiStr]),
@@ -10622,7 +11216,7 @@ begin
         Ords.Add(IntToStr(Ord));
     end
     else
-      Ords.Add(IntToStr(Self.ResolveSetMemberOrd(MemName, ACD, EnumDesc)));
+      Ords.Add(IntToStr(Self.ResolveSetMemberOrd(MemName, ACD, Written, EnumDesc)));
   end;
 
   { Determine the set type descriptor. }
@@ -10630,7 +11224,7 @@ begin
   begin
     { a variable's initialiser: the variable's own set type }
     SetDesc := TSetTypeDesc(AVarSet);
-    if (EnumDesc <> nil) and (SetDesc.BaseType <> EnumDesc) then
+    if (EnumDesc <> nil) and not SameEnumeration(SetDesc.BaseType, EnumDesc) then
     begin
       SemanticError(Format(
         'Initialiser members of ''%s'' are ''%s'' but its type is set of ''%s''',
@@ -10652,7 +11246,7 @@ begin
       Exit;
     end;
     SetDesc := TSetTypeDesc(DeclTD);
-    if (EnumDesc <> nil) and (SetDesc.BaseType <> EnumDesc) then
+    if (EnumDesc <> nil) and not SameEnumeration(SetDesc.BaseType, EnumDesc) then
     begin
       SemanticError(Format(
         'Set constant ''%s'' members are ''%s'' but type ''%s'' is set of ''%s''',
@@ -10665,15 +11259,7 @@ begin
   begin
     Self.CheckEnumSetBase(EnumDesc, EnumDesc.Name, ACD.Line, ACD.Col);
     { Inferred set type: find or create the canonical 'set of <Enum>'. }
-    CanonName := 'set of ' + TypeKeyName(EnumDesc);
-    ExistTD   := FTable.FindType(CanonName);
-    if (ExistTD <> nil) and (ExistTD.Kind = tySet) then
-      SetDesc := TSetTypeDesc(ExistTD)
-    else
-    begin
-      SetDesc := FTable.NewSetType(CanonName, EnumDesc);
-      FTable.DefineGlobal(TSymbol.Create(CanonName, skType, SetDesc));
-    end;
+    SetDesc := FTable.SetTypeFor(EnumDesc);
   end
   else
   begin
@@ -10683,6 +11269,11 @@ begin
       [ACD.Name, ACD.Name]), ACD.Line, ACD.Col);
     Exit;
   end;
+
+  if SetDesc.BaseType.IsSubrange then
+    for I := 0 to Ords.Count - 1 do
+      Self.CheckConstIntInRange(SetDesc.BaseType, StrToInt(Ords.Strings[I]),
+        ACD.Line, ACD.Col);
 
   if SetDesc.IsJumbo() then
   begin
@@ -10719,6 +11310,9 @@ begin
   SetDesc := Self.ResolveSetConstValue(ACD, AIsInterface, nil);
   if SetDesc = nil then
     Exit;
+  { an importer of this unit types the constant by the name }
+  if AIsInterface and (ACD.TypeName = '') then
+    ACD.TypeName := SetDesc.Name;
   Sym := TSymbol.Create(ACD.Name, skConstant, SetDesc);
   if SetDesc.IsJumbo() then
   begin
@@ -10779,6 +11373,8 @@ begin
   if CD.IntExprTokens <> nil then
     CD.IntVal := FoldConstBitOpExpr(CD.IntExprTokens, CD.Line, CD.Col);
   OrdType := nil;
+  if CD.TypeName <> '' then
+    Self.HintConstMember(CD.IntValueExpr, LookupDeclaredType(CD.TypeName));
   if (CD.IntValueExpr <> nil) and Self.IsStringConstExpr(CD.IntValueExpr) then
   begin
     CD.StrVal   := Self.EvalConstStrExpr(CD.IntValueExpr, CD.Line, CD.Col);
@@ -10804,6 +11400,8 @@ begin
     if Result = nil then
       SemanticError(Format('Unknown type ''%s'' in typed constant ''%s''',
         [CD.TypeName, CD.Name]), CD.Line, CD.Col);
+    Self.CheckConstEnumeration(Result, OrdType,
+      Format('constant ''%s''', [CD.Name]), CD.Line, CD.Col);
     if (not CD.IsFloat) and (not CD.IsString) and
        (Result <> nil) and (Result.Kind in [tyDouble, tySingle]) then
     begin
@@ -11017,6 +11615,18 @@ begin
     Result := TMethodDecl(Win.Decl).OwningUnit;
 end;
 
+function TSemanticAnalyser.QualifiedRecvSym(ARecv: TASTExpr): TSymbol;
+begin
+  Result := nil;
+  if not (ARecv is TIdentExpr) or
+     (TIdentExpr(ARecv).QualifierUnit = '') then
+    Exit;
+  Result := ResolveQualified(TIdentExpr(ARecv).QualifierUnit,
+    TIdentExpr(ARecv).Name);
+  if (Result <> nil) and not (Result.Kind in [skType, skVariable]) then
+    Result := nil;
+end;
+
 function TSemanticAnalyser.ContestedVarEmitName(ASym: TSymbol;
   AQualified: Boolean): string;
 var
@@ -11053,6 +11663,18 @@ begin
   end;
 end;
 
+{ True when ATypeDecl declares a type of its own rather than another name for
+  an existing one. }
+function MakesNewType(ATypeDecl: TTypeDecl): Boolean;
+var
+  Alias: TTypeAliasDef;
+begin
+  if not (ATypeDecl.Def is TTypeAliasDef) then
+    Exit(True);
+  Alias := TTypeAliasDef(ATypeDecl.Def);
+  Result := Alias.IsSubrange or (StrHead(Alias.TypeName, 1) = '^');
+end;
+
 procedure TSemanticAnalyser.DefineTypeLastWins(ASym: TSymbol;
   ATypeDecl: TTypeDecl; ALine, ACol: Int);
 var
@@ -11065,6 +11687,9 @@ begin
     own type even after a same-named type from another used unit wins the flat
     slot (extracted below). }
   ATypeDecl.ResolvedDesc := ASym.TypeDesc;
+  if ((FCurrentEnclosingDecl <> nil) or (FCurrentMethodDecl <> nil)) and
+     MakesNewType(ATypeDecl) then
+    FTable.KeyLocalType(ASym, FCurrentUnitName);
   { a System constant of the same name is shadowed, as a constant does }
   FTable.DisplaceBuiltin(AName);
   if not FTable.Define(ASym) then
@@ -11113,7 +11738,11 @@ var
   D, Lo, Hi: Int;
   Expected:  Int;
   Inner:     TTypeDesc;
+  IdxEnum:   TTypeDesc;
 begin
+  IdxEnum := nil;
+  FBoundLine := ACD.Line;
+  FBoundCol := ACD.Col;
   { Multi-dimensional: build the nested type innermost-first and require the
     flat element count to equal the product of all dimension extents. }
   if (ACD.ArrayDimLows <> nil) and (ACD.ArrayDimLows.Count > 1) then
@@ -11121,8 +11750,8 @@ begin
     Expected := 1;
     for D := 0 to ACD.ArrayDimLows.Count - 1 do
     begin
-      Lo := ResolveArrayBound(ACD.ArrayDimLows.Strings[D]);
-      Hi := ResolveArrayBound(ACD.ArrayDimHighs.Strings[D]);
+      Self.ResolveArrayRange(ACD.ArrayDimLows.Strings[D],
+        ACD.ArrayDimHighs.Strings[D], Lo, Hi, IdxEnum);
       Expected := Expected * (Hi - Lo + 1);
     end;
     if ACD.ArrayElements.Count <> Expected then
@@ -11133,9 +11762,9 @@ begin
     Inner := AElemTD;
     for D := ACD.ArrayDimLows.Count - 1 downto 0 do
     begin
-      Lo := ResolveArrayBound(ACD.ArrayDimLows.Strings[D]);
-      Hi := ResolveArrayBound(ACD.ArrayDimHighs.Strings[D]);
-      Inner := FTable.NewStaticArrayType(Inner, Lo, Hi);
+      Self.ResolveArrayRange(ACD.ArrayDimLows.Strings[D],
+        ACD.ArrayDimHighs.Strings[D], Lo, Hi, IdxEnum);
+      Inner := FTable.StaticArrayTypeFor(Inner, Lo, Hi, IdxEnum);
     end;
     Result := TStaticArrayTypeDesc(Inner);
     Exit;
@@ -11143,8 +11772,10 @@ begin
   { Single dimension — resolve from dim lists (parser stores raw text). }
   if (ACD.ArrayDimLows <> nil) and (ACD.ArrayDimLows.Count = 1) then
   begin
-    ACD.ArrayLowBound  := ResolveArrayBound(ACD.ArrayDimLows.Strings[0]);
-    ACD.ArrayHighBound := ResolveArrayBound(ACD.ArrayDimHighs.Strings[0]);
+    Self.ResolveArrayRange(ACD.ArrayDimLows.Strings[0],
+      ACD.ArrayDimHighs.Strings[0], Lo, Hi, IdxEnum);
+    ACD.ArrayLowBound := Lo;
+    ACD.ArrayHighBound := Hi;
   end;
   Expected := ACD.ArrayHighBound - ACD.ArrayLowBound + 1;
   if ACD.ArrayElements.Count <> Expected then
@@ -11153,8 +11784,8 @@ begin
       [ACD.Name, ACD.ArrayElements.Count, ACD.ArrayLowBound,
        ACD.ArrayHighBound, Expected]),
       ACD.Line, ACD.Col);
-  Result := FTable.NewStaticArrayType(AElemTD, ACD.ArrayLowBound,
-    ACD.ArrayHighBound);
+  Result := FTable.StaticArrayTypeFor(AElemTD, ACD.ArrayLowBound,
+    ACD.ArrayHighBound, IdxEnum);
 end;
 
 
@@ -11165,9 +11796,14 @@ end;
 function ConstArrayTypeSpelling(ATD: TTypeDesc): string;
 begin
   if ATD is TStaticArrayTypeDesc then
-    Result := Format('array[%d..%d] of %s',
-      [TStaticArrayTypeDesc(ATD).LowBound, TStaticArrayTypeDesc(ATD).HighBound,
-       ConstArrayTypeSpelling(TStaticArrayTypeDesc(ATD).ElementType)])
+  begin
+    Result := Format('array[%d..%d',
+      [TStaticArrayTypeDesc(ATD).LowBound, TStaticArrayTypeDesc(ATD).HighBound]);
+    if TStaticArrayTypeDesc(ATD).IndexEnum <> nil then
+      Result := Result + ':' + TypeKeyName(TStaticArrayTypeDesc(ATD).IndexEnum);
+    Result := Result + '] of ' +
+      ConstArrayTypeSpelling(TStaticArrayTypeDesc(ATD).ElementType);
+  end
   else if ATD <> nil then
     Result := ATD.Name
   else
@@ -11250,7 +11886,7 @@ begin
               'Array const ''%s'' has %d element(s) but index type ''%s'' has %d member(s)',
               [CD.Name, CD.ArrayElements.Count, CD.ArrayIndexType, Expected]),
               CD.Line, CD.Col);
-          ArrTD := FTable.NewStaticArrayType(ElemTD, 0, Expected - 1);
+          ArrTD := FTable.StaticArrayTypeFor(ElemTD, 0, Expected - 1);
         end
         else
         begin
@@ -11277,30 +11913,12 @@ begin
             [CD.Name, CD.ArrayElements.Count, CD.ArrayIndexType,
              ELo, EHi, Expected]),
             CD.Line, CD.Col);
-        ArrTD := FTable.NewStaticArrayType(ElemTD, ELo, EHi);
+        ArrTD := FTable.StaticArrayTypeFor(ElemTD, ELo, EHi,
+          IndexEnumOf(EnumDesc));
         end;
       end;
     end;
-    { Fold any deferred bit-op expressions into their final integer
-      strings in ArrayElements before publishing to the symbol. }
-    if CD.ArrayElementParts <> nil then
-      for J := 0 to CD.ArrayElementParts.Count - 1 do
-        if (CD.ArrayElementParts.Items[J] <> nil) and
-           (J < CD.ArrayElements.Count) then
-          CD.ArrayElements.Put(J, IntToStr(FoldConstBitOpExpr(
-            TStringList(CD.ArrayElementParts.Items[J]), CD.Line, CD.Col)));
-    { Resolve bare-identifier elements to their numeric values so codegen emits
-      integer constants, not symbol references.  The parser stores identifiers
-      verbatim (it does not know the element type yet); here ElemTD is known.
-      Covers Boolean literals (False/True -> 0/1), enum members (-> ordinal),
-      and named integer/boolean constants. }
-    if (ElemTD <> nil) and
-       ((ElemTD.Kind in [tyBoolean, tyEnum]) or
-        (ElemTD.IsNumeric() and not (ElemTD.Kind in [tyDouble, tySingle]))) then
-      for J := 0 to CD.ArrayElements.Count - 1 do
-        CD.ArrayElements.Put(J,
-          Self.ResolveConstArrayElem(CD.ArrayElements[J], ElemTD,
-                                     CD.Line, CD.Col));
+    Self.FoldConstArrayElements(CD, ElemTD);
     CD.IsExportedConst := AIsInterface;
     if CD.ResolvedEmitName = '' then
       CD.ResolvedEmitName := Self.NewArrayConstLabel(CD.Name, AIsInterface);
@@ -11435,7 +12053,7 @@ begin
     Sym.Visibility := ND.Visibility;
     Sym.OwnerTypeName := AOwnerName;
     Sym.OwningUnit := FCurrentUnitName;
-    if not FTable.Define(Sym) then
+    if not FTable.DefineMember(FNestedTypeOwner, ND.Name, Sym) then
       Sym.Free();
     ND.ResolvedDesc := AliasDesc;
   end;
@@ -11469,7 +12087,7 @@ begin
       Sym.Visibility := ND.Visibility;
       Sym.OwnerTypeName := AOwnerName;
       Sym.OwningUnit := FCurrentUnitName;
-      if not FTable.Define(Sym) then
+      if not FTable.DefineMember(FNestedTypeOwner, ND.Name, Sym) then
         Sym.Free();
       ND.ResolvedDesc := AliasDesc;
       Progress := True;
@@ -11511,6 +12129,17 @@ begin
   end;
 end;
 
+{ True when ABlock declares the type AName after its declaration AIndex. }
+function DeclaresTypeAfter(ABlock: TBlock; AIndex: Int; const AName: string): Boolean;
+var
+  I: Int;
+begin
+  for I := AIndex + 1 to ABlock.TypeDecls.Count - 1 do
+    if SameText(TTypeDecl(ABlock.TypeDecls.Items[I]).Name, AName) then
+      Exit(True);
+  Result := False;
+end;
+
 procedure TSemanticAnalyser.AnalyseTypeDecls(ABlock: TBlock);
 var
   ELo, EHi: Int;
@@ -11548,11 +12177,11 @@ var
   PropType:   TTypeDesc;
   EnumDesc:   TEnumTypeDesc;
   EnumDef:    TEnumTypeDef;
-  SubEnum:    TEnumTypeDesc;
   LowRef:     TEnumMemberRef;
   HighRef:    TEnumMemberRef;
   SetDesc:    TSetTypeDesc;
   SetSubDesc: TSetTypeDesc;
+  SetBase:    TTypeDesc;
   SetDef:     TSetTypeDef;
   AttrIdx:    Int;
   RawAttr:    string;
@@ -11602,20 +12231,14 @@ begin
       if TClassTypeDef(TD.Def).IsForward then
       begin
         { Forward class: register a placeholder class type so intervening
-          declarations can name it.  A name already in the table — including a
-          prior forward — is a redeclaration; a System constant is shadowed. }
-        FTable.DisplaceBuiltin(TD.Name);
-        if FTable.Lookup(TD.Name) <> nil then
-        begin
-          if ForwardDecls.IndexOf(TD.Name) >= 0 then
-            SemanticError(Format('Duplicate forward type declaration ''%s''',
-              [TD.Name]), TD.Line, TD.Col)
-          else
-            SemanticError(Format('Duplicate type name ''%s''', [TD.Name]),
-              TD.Line, TD.Col);
-        end;
+          declarations can name it.  As for a full declaration, a used unit's
+          type of that name is hidden, and one this module declared already
+          is a redeclaration. }
+        if ForwardDecls.IndexOf(TD.Name) >= 0 then
+          SemanticError(Format('Duplicate forward type declaration ''%s''',
+            [TD.Name]), TD.Line, TD.Col);
         Sym := TSymbol.Create(TD.Name, skType, FTable.NewClassType(TD.Name));
-        FTable.Define(Sym);
+        DefineTypeLastWins(Sym, TD, TD.Line, TD.Col);
         ForwardDecls.AddObject(TD.Name, TD);
         Continue;
       end;
@@ -11692,20 +12315,12 @@ begin
     begin
       if TInterfaceTypeDef(TD.Def).IsForward then
       begin
-        { Forward interface: placeholder, completed later in scope.  A System
-          constant of the same name is shadowed. }
-        FTable.DisplaceBuiltin(TD.Name);
-        if FTable.Lookup(TD.Name) <> nil then
-        begin
-          if ForwardDecls.IndexOf(TD.Name) >= 0 then
-            SemanticError(Format('Duplicate forward type declaration ''%s''',
-              [TD.Name]), TD.Line, TD.Col)
-          else
-            SemanticError(Format('Duplicate type name ''%s''', [TD.Name]),
-              TD.Line, TD.Col);
-        end;
+        { Forward interface: placeholder, completed later in scope. }
+        if ForwardDecls.IndexOf(TD.Name) >= 0 then
+          SemanticError(Format('Duplicate forward type declaration ''%s''',
+            [TD.Name]), TD.Line, TD.Col);
         Sym := TSymbol.Create(TD.Name, skType, FTable.NewInterfaceType(TD.Name));
-        FTable.Define(Sym);
+        DefineTypeLastWins(Sym, TD, TD.Line, TD.Col);
         ForwardDecls.AddObject(TD.Name, TD);
         Continue;
       end;
@@ -11761,21 +12376,21 @@ begin
         DefineTypeLastWins(Sym, TD, TD.Line, TD.Col);
         Continue;
       end;
-      BaseSym  := FTable.Lookup(SetDef.BaseTypeName);
-      if (BaseSym = nil) or (BaseSym.Kind <> skType) then
+      SetBase := Self.LookupDeclaredType(SetDef.BaseTypeName);
+      if SetBase = nil then
         SemanticError(
           Format('Set base type ''%s'' is not a known type', [SetDef.BaseTypeName]),
           TD.Line, TD.Col);
-      if BaseSym.TypeDesc is TEnumTypeDesc then
+      if SetBase is TEnumTypeDesc then
       begin
-        Self.CheckEnumSetBase(TEnumTypeDesc(BaseSym.TypeDesc),
+        Self.CheckEnumSetBase(TEnumTypeDesc(SetBase),
           SetDef.BaseTypeName, TD.Line, TD.Col);
-        SetDesc := FTable.NewSetType(TD.Name, TEnumTypeDesc(BaseSym.TypeDesc));
+        SetDesc := FTable.NewSetType(TD.Name, TEnumTypeDesc(SetBase));
       end
-      else if BaseSym.TypeDesc.Kind = tyByte then
-        SetDesc := FTable.NewOrdinalSetType(TD.Name, BaseSym.TypeDesc, 256)
-      else if BaseSym.TypeDesc.Kind = tyBoolean then
-        SetDesc := FTable.NewOrdinalSetType(TD.Name, BaseSym.TypeDesc, 2)
+      else if SetBase.Kind = tyByte then
+        SetDesc := FTable.NewOrdinalSetType(TD.Name, SetBase, 256)
+      else if SetBase.Kind = tyBoolean then
+        SetDesc := FTable.NewOrdinalSetType(TD.Name, SetBase, 2)
       else
       begin
         SemanticError(
@@ -11806,14 +12421,18 @@ begin
       AliasName := AliasDef.TypeName;
       if (Length(AliasName) > 0) and (StrAt(AliasName, 0) = Ord('^')) then
       begin
-        { Pointer alias: ^BaseName — base may not be registered yet
-          (forward reference); leave BaseType nil for now (untyped
-          pointer semantics — safe for punit's usage pattern). }
+        { Pointer alias: ^BaseName — base may be declared later in this
+          block; leave BaseType nil for pass 3 to fill in.  A type of that
+          name already visible from an outer scope or a used unit is not
+          the one meant: the block's own declaration hides it. }
         BaseName := StrCopyTail(AliasName, 1);
-        BaseSym  := FTable.Lookup(BaseName);
         BaseType := nil;
-        if (BaseSym <> nil) and (BaseSym.Kind = skType) then
-          BaseType := BaseSym.TypeDesc;
+        if not DeclaresTypeAfter(ABlock, I, BaseName) then
+        begin
+          BaseSym := FTable.Lookup(BaseName);
+          if (BaseSym <> nil) and (BaseSym.Kind = skType) then
+            BaseType := BaseSym.TypeDesc;
+        end;
         AliasDesc := FTable.NewPointerType(TD.Name, BaseType);
       end
       else if (Length(AliasName) > 9) and (StrHead(AliasName, 9) = 'class of ') then
@@ -11837,8 +12456,15 @@ begin
           enum descriptor (with the base enum's members copied, so every
           tyEnum-cast path stays valid) carrying IsSubrange + the ordinal bounds
           — the array-index resolver and the High/Low fold read them (GH #182). }
-        LowRef := ResolveEnumMember(AliasDef.SubrangeLowName, nil);
-        HighRef := ResolveEnumMember(AliasDef.SubrangeHighName, nil);
+        LowRef := Self.EnumMemberNamed(AliasDef.SubrangeLowName, nil);
+        HighRef := nil;
+        if LowRef <> nil then
+          HighRef := Self.EnumMemberNamed(AliasDef.SubrangeHighName,
+            LowRef.EnumDesc);
+        { a low name that several enumerations share follows the high one }
+        if (HighRef <> nil) and (HighRef.EnumDesc <> LowRef.EnumDesc) then
+          LowRef := Self.EnumMemberNamed(AliasDef.SubrangeLowName,
+            HighRef.EnumDesc);
         if (LowRef = nil) or (HighRef = nil) then
         begin
           SemanticError(Format(
@@ -11859,14 +12485,8 @@ begin
             [AliasDef.SubrangeLowName, AliasDef.SubrangeHighName]), TD.Line, TD.Col);
           Continue;
         end;
-        SubEnum := FTable.NewEnumType(TD.Name);
-        for K := 0 to LowRef.EnumDesc.Members.Count - 1 do
-          SubEnum.AddMember(LowRef.EnumDesc.Members.Strings[K],
-            LowRef.EnumDesc.OrdinalAt(K));
-        SubEnum.IsSubrange := True;
-        SubEnum.SubrangeLow := LowRef.Ordinal;
-        SubEnum.SubrangeHigh := HighRef.Ordinal;
-        AliasDesc := SubEnum;
+        AliasDesc := FTable.NewEnumSubrangeType(TD.Name, LowRef.EnumDesc,
+          LowRef.Ordinal, HighRef.Ordinal);
       end
       else if AliasDef.IsSubrange then
       begin
@@ -11891,21 +12511,13 @@ begin
       else
       begin
         { Simple alias or constructed alias (array[L..H] of T, etc.).
-          Try direct lookup first; fall through to FindTypeOrInstantiate
-          for names the symbol table doesn't hold yet (e.g. array types
-          that are created on demand). }
-        BaseSym := FTable.Lookup(AliasName);
-        if (BaseSym <> nil) and (BaseSym.Kind = skType) then
-          AliasDesc := BaseSym.TypeDesc
-        else
+          A constructed type is created on demand. }
+        AliasDesc := FindTypeOrInstantiate(AliasName);
+        if AliasDesc = nil then
         begin
-          AliasDesc := FindTypeOrInstantiate(AliasName);
-          if AliasDesc = nil then
-          begin
-            SemanticError(Format('Unknown type ''%s'' in type alias', [AliasName]),
-              TD.Line, TD.Col);
-            Continue;
-          end;
+          SemanticError(Format('Unknown type ''%s'' in type alias', [AliasName]),
+            TD.Line, TD.Col);
+          Continue;
         end;
       end;
       Sym := TSymbol.Create(TD.Name, skType, AliasDesc);
@@ -12049,6 +12661,7 @@ begin
     begin
       FieldList  := TRecordTypeDef(TD.Def).Fields;
       MethodList := TRecordTypeDef(TD.Def).Methods;
+      CheckGenericMethodsUnique(TD.Name, MethodList);
       { Resolve param and return types for record methods. }
       if MethodList <> nil then
         for J := 0 to MethodList.Count - 1 do
@@ -12063,8 +12676,7 @@ begin
           if MDecl.TypeParams <> nil then
           begin
             MDecl.OwnerTypeName := RT.Name;
-            if FGenericMethodTemplates.IndexOf(RT.Name + '.' + MDecl.Name) < 0 then
-              FGenericMethodTemplates.AddObject(RT.Name + '.' + MDecl.Name, MDecl);
+            RT.AddGenericMethod(MDecl.Name, MDecl);
             Continue;
           end;
           for K := 0 to MDecl.Params.Count - 1 do
@@ -12227,6 +12839,7 @@ begin
         end;
       end;
 
+      CheckGenericMethodsUnique(TD.Name, MethodList);
       { Pre-resolve param and return types for class methods so that MangleParamSig
         can compute overloaded keys correctly in the vtable pre-pass below. }
       if MethodList <> nil then
@@ -12235,12 +12848,11 @@ begin
           MDecl := TMethodDecl(MethodList.Items[J]);
           { Generic method (method-level <T>): params/return reference the
             method's own type params, unknown until a call site instantiates it.
-            Register the template keyed by OwnerType.Method and skip resolution. }
+            Register the template with the type and skip resolution. }
           if MDecl.TypeParams <> nil then
           begin
             MDecl.OwnerTypeName := RT.Name;
-            if FGenericMethodTemplates.IndexOf(RT.Name + '.' + MDecl.Name) < 0 then
-              FGenericMethodTemplates.AddObject(RT.Name + '.' + MDecl.Name, MDecl);
+            RT.AddGenericMethod(MDecl.Name, MDecl);
             Continue;
           end;
           for K := 0 to MDecl.Params.Count - 1 do
@@ -12404,7 +13016,7 @@ begin
           Sym.GlobalEmitName := ClassVarEmit;
           Sym.Visibility     := FDecl.Visibility;
           Sym.OwnerTypeName  := TD.Name;
-          if not FTable.Define(Sym) then Sym.Free();
+          if not FTable.DefineMember(RT, FldName, Sym) then Sym.Free();
         end
         else
         begin
@@ -12452,9 +13064,7 @@ begin
         if RT <> nil then
         begin
           RT.AddMethodSym(MDecl.Name, MDecl.ResolvedEmitName);
-          if MDecl.IsAbstract then
-            RT.AddMethodSym(InterfaceImplSignature(MDecl), '_AbstractMethodError')
-          else if not MDecl.IsStatic then
+          if not MDecl.IsStatic then
             RT.AddMethodSym(InterfaceImplSignature(MDecl), MDecl.ResolvedEmitName);
         end;
 
@@ -12485,7 +13095,7 @@ begin
         end;
 
         { Reject duplicate-without-overload at registration time.  Walk
-          existing FMethodIndex entries for this (TypeName.Name) — if
+          existing FMethodGroups entries for this (TypeName.Name) — if
           any sibling has IsOverload=False or the new MDecl lacks
           IsOverload, this is a duplicate-identifier error. }
         if (MDecl.OwningUnit = '') and (FCurrentUnitName <> '') then
@@ -12520,7 +13130,6 @@ begin
               ReportDuplicateOverload(MDecl, TMethodDecl(Grp.Items[K]),
                 TD.Name + '.' + MDecl.Name);
           end;
-        FMethodIndex.AddObject(Key, MDecl);
         AddGroupEntry(FMethodGroups, Key, MDecl);
         if SameText(MDecl.Name, 'Destroy') then
         begin
@@ -12543,6 +13152,9 @@ begin
               Format('Method ''%s'' marked override but no matching virtual base method found',
                 [MDecl.Name]),
               MDecl.Line, MDecl.Col);
+          { an itab thunk dispatching through the slot needs the result type }
+          if not MDecl.IsConstructor then
+            RT.SetVTableRetType(MDecl.VTableSlot, MDecl.ResolvedReturnType);
         end;
       end;
 
@@ -12581,7 +13193,7 @@ begin
         begin
           if (RT.FindField(PropDecl.ReadName) <> nil) or
              (PropDecl.IsStatic and
-              IsStaticVarOf(TD.Name, PropDecl.ReadName)) then
+              IsStaticVarOf(RT, PropDecl.ReadName)) then
             PropInfo.ReadField := PropDecl.ReadName
           else
             PropInfo.ReadMethod := DeclaredMethodCase(
@@ -12591,7 +13203,7 @@ begin
         begin
           if (RT.FindField(PropDecl.WriteName) <> nil) or
              (PropDecl.IsStatic and
-              IsStaticVarOf(TD.Name, PropDecl.WriteName)) then
+              IsStaticVarOf(RT, PropDecl.WriteName)) then
             PropInfo.WriteField := PropDecl.WriteName
           else
             PropInfo.WriteMethod := DeclaredMethodCase(
@@ -12605,6 +13217,7 @@ begin
         PropInfo.Visibility    := PropDecl.Visibility;
         PropInfo.DeclaringUnit := FCurrentUnitName;
         PropInfo.DeclaringType := TD.Name;
+        Self.CheckPropertyAccessors(RT, PropInfo, PropDecl.Line, PropDecl.Col);
         RT.AddProperty(PropInfo);
       end;
 
@@ -12670,8 +13283,18 @@ begin
                   [CD.Name, CD.ArrayElements.Count, CD.ArrayIndexType,
                    ELo, EHi, Expected]),
                   CD.Line, CD.Col);
-              ArrTD := FTable.NewStaticArrayType(ElemTD, ELo, EHi);
+              ArrTD := FTable.StaticArrayTypeFor(ElemTD, ELo, EHi,
+          IndexEnumOf(EnumDesc));
             end;
+          end;
+          ElemTD := ArrTD;
+          while ElemTD is TStaticArrayTypeDesc do
+            ElemTD := TStaticArrayTypeDesc(ElemTD).ElementType;
+          FConstOwner := TD.Name;
+          try
+            Self.FoldConstArrayElements(CD, ElemTD);
+          finally
+            FConstOwner := '';
           end;
           Sym := TSymbol.Create(TD.Name + '.' + CD.Name, skConstant, ArrTD);
           Sym.IsGlobal := True;
@@ -12682,11 +13305,14 @@ begin
             mints it -- a BARE Arr[I] inside a method resolves to this symbol,
             and without the label codegen read through no symbol at all
             (x86-64 segfaulted, arm64 rejected it) }
-          Sym.ConstArrayLabel := TD.Name + '_' + CD.Name;
+          CD.ResolvedEmitName := CurrentUnitPrefix() + TD.Name + '_' + CD.Name;
+          Sym.ConstArrayLabel := CD.ResolvedEmitName;
+          { for the unit's .bif, as for a unit-level array const }
+          CD.ResolvedArrayType := ConstArrayTypeSpelling(ArrTD);
           Sym.ConstArray := TStringList.Create();
           for K := 0 to CD.ArrayElements.Count - 1 do
             Sym.ConstArray.Add(CD.ArrayElements[K]);
-          if not FTable.Define(Sym) then
+          if not FTable.DefineMember(RT, CD.Name, Sym) then
             Sym.Free();
         end
         else
@@ -12718,7 +13344,7 @@ begin
           Sym.Visibility := CD.Visibility;
           Sym.OwnerTypeName := TD.Name;
           Sym.OwningUnit := FCurrentUnitName;
-          if not FTable.Define(Sym) then
+          if not FTable.DefineMember(RT, CD.Name, Sym) then
             Sym.Free();
         end;
       end;
@@ -12869,18 +13495,15 @@ var
   SavedMethodOwner: TRecordTypeDesc;
   SavedMethodDecl: TMethodDecl;
   SavedEnclosing: TMethodDecl;
-  TKey:       string;
 begin
   { Generic method (method-level <T>): its params/body reference the method's
     own type parameters, which are not in scope until a call site instantiates
-    it.  Register the template keyed by OwnerType.Method and defer analysis to
+    it.  Register the template with the type and defer analysis to
     InstantiateGenericMethod.  (A method of a generic CLASS uses OwnerTypeParams,
     not TypeParams, and is NOT skipped here.) }
   if AMethod.TypeParams <> nil then
   begin
-    TKey := AClassType.Name + '.' + AMethod.Name;
-    if FGenericMethodTemplates.IndexOf(TKey) < 0 then
-      FGenericMethodTemplates.AddObject(TKey, AMethod);
+    AClassType.AddGenericMethod(AMethod.Name, AMethod);
     AMethod.OwnerTypeName := AClassType.Name;
     Exit;
   end;
@@ -12905,6 +13528,9 @@ begin
     and instance methods alike, so a strict-private member is reachable from its
     own type's methods regardless of static-ness. }
   FCurrentMethodOwner := AClassType;
+  { outside the scope of the parameters, which hide a static var }
+  FTable.PushScope();
+  Self.BindTypeStaticVars(AClassType);
   FTable.PushScope();
   Inc(FScopeDepth);
   try
@@ -12940,6 +13566,7 @@ begin
         Sym := TSymbol.Create(Par.ParamName, skVarParameter, Par.ResolvedType)
       else
         Sym := TSymbol.Create(Par.ParamName, skParameter, Par.ResolvedType);
+      Sym.IsConstParam := Par.IsConstParam;
       if not FTable.Define(Sym) then
       begin
         Sym.Free();
@@ -12962,6 +13589,8 @@ begin
   finally
     Dec(FScopeDepth);
     FTable.PopScope();
+    Self.UnbindTypeStaticVars();
+    FTable.PopScope();
     FCurrentClass := SavedClass;
     FCurrentEnclosingDecl := SavedEnclosing;
     FCurrentMethodOwner := SavedMethodOwner;
@@ -12969,88 +13598,53 @@ begin
   end;
 end;
 
-function TSemanticAnalyser.FindMethodDecl(
-  const ATypeName, AMethodName: string): TMethodDecl;
+function TSemanticAnalyser.MethodsDeclaredBy(AType: TRecordTypeDesc;
+  const AMethodName: string): TObjectList;
 var
-  CurrName: string;
-  Idx, K:   Int;
-  Key:      string;
-  Sym:      TSymbol;
-  RT:       TRecordTypeDesc;
-  OwnerUnit: string;
-  Grp:      TObjectList;
-  Walk:     TRecordTypeDesc;
+  Grp: TObjectList;
+  K: Int;
+  Cand: TMethodDecl;
+begin
+  Result := TObjectList.Create(False);
+  Grp := GroupOf(FMethodGroups, AType.Name + '.' + AMethodName);
+  if Grp = nil then Exit;
+  for K := 0 to Grp.Count - 1 do
+  begin
+    Cand := TMethodDecl(Grp.Items[K]);
+    if (AType.OwningUnit = '') or (Cand.OwningUnit = '') or
+       SameText(Cand.OwningUnit, AType.OwningUnit) then
+      Result.Add(Cand);
+  end;
+  { A generic instance's methods may name another of the units that made it.
+    A type that declares no method of this name gets none: a program TGauge
+    without a Create bound TGauge.Create to a used unit's TGauge.Create,
+    whose vtable slot lay past the end of the program class's vtable. }
+  if (Result.Count = 0) and (AType.FindMethodSym(AMethodName) <> '') then
+    for K := 0 to Grp.Count - 1 do
+      Result.Add(Grp.Items[K]);
+end;
+
+function TSemanticAnalyser.FindMethodDecl(AType: TRecordTypeDesc;
+  const AMethodName: string): TMethodDecl;
+var
+  Methods: TObjectList;
+  Walk:    TRecordTypeDesc;
 begin
   { Pick<Int>: a generic method's instance, never in the method index }
   if StrPos('<', AMethodName) >= 0 then
-    Exit(Self.GenericMethodInstanceVia(ATypeName, AMethodName));
-  Walk := nil;
-  CurrName := ATypeName;
-  while CurrName <> '' do
+    Exit(Self.GenericMethodInstanceVia(AType, AMethodName));
+  { Visibility is NOT enforced here: FindMethodDecl is also used to resolve
+    property getters/setters, Free/Create existence probes, and inherited
+    lookups, where the access is legitimate regardless of the member's
+    declared visibility.  Enforcement happens at the user-written call /
+    member-access sites (EnforceMethodVisible / AssertMemberVisibleV). }
+  Walk := AType;
+  while Walk <> nil do
   begin
-    Key := CurrName + '.' + AMethodName;
-    Idx := FMethodIndex.IndexOf(Key);
-    if Idx >= 0 then
-    begin
-      Result := TMethodDecl(FMethodIndex.Objects[Idx]);
-      { Visibility is NOT enforced here: FindMethodDecl is also used to resolve
-        property getters/setters, Free/Create existence probes, and inherited
-        lookups, where the access is legitimate regardless of the member's
-        declared visibility.  Enforcement happens at the user-written call /
-        member-access sites (EnforceMethodVisible / AssertMemberVisibleV). }
-      { Cross-unit last-wins: two used units may export a same-named type, so
-        the group holds both their methods under one key.  FMethodIndex returns
-        the first-registered, which may belong to the OTHER unit; bind instead
-        to the method on the type that actually resolved (its owning unit). }
-      OwnerUnit := '';
-      Sym := nil;
-      if Walk <> nil then
-        OwnerUnit := Walk.OwningUnit
-      else
-      begin
-        Sym := FTable.Lookup(CurrName);
-        if Sym <> nil then OwnerUnit := Sym.OwningUnit;
-      end;
-      if (OwnerUnit <> '') and not SameText(Result.OwningUnit, OwnerUnit) then
-      begin
-        Grp := GroupOf(FMethodGroups, Key);
-        if Grp <> nil then
-          for K := 0 to Grp.Count - 1 do
-            if SameText(TMethodDecl(Grp.Items[K]).OwningUnit, OwnerUnit) then
-            begin
-              Result := TMethodDecl(Grp.Items[K]);
-              Break;
-            end;
-        { Only the namesake declares it: a program TGauge without a Create
-          bound TGauge.Create to a used unit's TGauge.Create, whose vtable
-          slot lay past the end of the program class's vtable.  The resolved
-          type's own descriptor records every method it declares, so when
-          it has none of this name, look in its parent instead. }
-        if Walk <> nil then
-          RT := Walk
-        else if (Sym <> nil) and (Sym.TypeDesc is TRecordTypeDesc) then
-          RT := TRecordTypeDesc(Sym.TypeDesc)
-        else
-          RT := nil;
-        if not SameText(Result.OwningUnit, OwnerUnit) and (RT <> nil) and
-           (RT.FindMethodSym(AMethodName) = '') then
-          Result := nil;
-      end;
-      if Result <> nil then
-        Exit;
-    end;
-    { Walk to parent: by descriptor once the receiver is resolved, so an
-      ancestor from a unit the caller does not use is still found. }
-    if Walk = nil then
-    begin
-      Sym := FTable.Lookup(CurrName);
-      if (Sym <> nil) and (Sym.TypeDesc is TRecordTypeDesc) then
-        Walk := TRecordTypeDesc(Sym.TypeDesc);
-    end;
-    if (Walk = nil) or (Walk.Parent = nil) then
-      Break;
+    Methods := MethodsDeclaredBy(Walk, AMethodName);
+    if Methods.Count > 0 then
+      Exit(TMethodDecl(Methods.Items[0]));
     Walk := Walk.Parent;
-    CurrName := Walk.Name;
   end;
   Result := nil;
 end;
@@ -13063,35 +13657,145 @@ begin
   Walk := ART;
   while Walk <> nil do
   begin
-    if FMethodIndex.IndexOf(Walk.Name + '.' + AMethodName) >= 0 then
+    if MethodsDeclaredBy(Walk, AMethodName).Count > 0 then
       Exit(Walk);
     Walk := Walk.Parent;
   end;
   Result := ART;
 end;
 
-function TSemanticAnalyser.PropAccessorVSlot(
-  const ATypeName, AMethodName: string): Int;
-var
-  TDesc: TTypeDesc;
+{ An accessor is called with, or read as, the property's type with no
+  conversion in between, so the two must be one type. }
+function AccessorTypeMatches(A, B: TTypeDesc): Boolean;
 begin
-  Result := -1;
-  TDesc := LookupDeclaredType(ATypeName);
-  if TDesc is TRecordTypeDesc then
-    Result := TRecordTypeDesc(TDesc).FindVTableSlot(AMethodName);
+  if (A = nil) or (B = nil) then Exit(A = B);
+  if ProcParamTypesMatch(A, B) then Exit(True);
+  if A.Kind <> B.Kind then Exit(False);
+  case A.Kind of
+    tyEnum:
+      Result := SameEnumeration(A, B);
+    tyDynArray:
+      Result := DynArrayTypesMatch(A, B);
+    tySet:
+      Result := SameEnumeration(TSetTypeDesc(A).BaseType,
+        TSetTypeDesc(B).BaseType);
+    tyProcedural:
+      Result := TProceduralTypeDesc(A).IsCompatibleWith(TProceduralTypeDesc(B));
+    tyClass, tyInterface, tyRecord, tyStaticArray, tyOpenArray, tyPointer:
+      Result := False;
+  else
+    Result := True;
+  end;
 end;
 
-function TSemanticAnalyser.ResolveMethodOverload(
-  const ATypeName, AMethodName: string;
-  AArgs: TObjectList; ALine, ACol: Int): TMethodDecl;
+procedure TSemanticAnalyser.CheckPropertyAccessors(AOwner: TRecordTypeDesc;
+  AProp: TPropertyInfo; ALine, ACol: Int);
+
+  procedure CheckField(const AFieldName: string);
+  var
+    Fld: TFieldInfo;
+  begin
+    Fld := AOwner.FindField(AFieldName);
+    { a static var of the type is checked where it is used }
+    if (Fld = nil) or AccessorTypeMatches(AProp.TypeDesc, Fld.TypeDesc) then
+      Exit;
+    SemanticError(Format(
+      'Property ''%s'' is ''%s'' but its field ''%s'' is ''%s''',
+      [AProp.Name, ShownTypeName(AProp.TypeDesc), AFieldName,
+       ShownTypeName(Fld.TypeDesc)]), ALine, ACol);
+  end;
+
+begin
+  if AProp.ReadField <> '' then
+    CheckField(AProp.ReadField);
+  if AProp.WriteField <> '' then
+    CheckField(AProp.WriteField);
+  if AProp.ReadMethod <> '' then
+    Self.CheckAccessorMethod(AOwner, AProp, AProp.ReadMethod, True, ALine, ACol);
+  if AProp.WriteMethod <> '' then
+    Self.CheckAccessorMethod(AOwner, AProp, AProp.WriteMethod, False, ALine,
+      ACol);
+end;
+
+procedure TSemanticAnalyser.CheckAccessorMethod(AOwner: TRecordTypeDesc;
+  AProp: TPropertyInfo; const AMethodName: string; AIsRead: Boolean;
+  ALine, ACol: Int);
 var
-  CurrName:    string;
-  Sym:         TSymbol;
-  RT:          TRecordTypeDesc;
-  Key:         string;
-  OwnerHint:   string;
+  Decl: TMethodDecl;
+  Wanted: TObjectList;
+  Par: TMethodParam;
+  What, Expected: string;
+  I: Int;
+  Fits: Boolean;
+begin
+  if AIsRead then
+    What := 'read'
+  else
+    What := 'write';
+  Decl := Self.FindMethodDecl(AOwner, AMethodName);
+  if Decl = nil then
+  begin
+    { a method an imported type keeps to itself has no declaration here }
+    if AOwner.FindMethodSym(AMethodName) <> '' then Exit;
+    SemanticError(Format(
+      'Property ''%s'': %s accessor ''%s'' is not a field or method of ''%s''',
+      [AProp.Name, What, AMethodName, ShownTypeName(AOwner)]),
+      ALine, ACol);
+  end;
+  Wanted := TObjectList.Create(False);
+  if AProp.IndexParamName <> '' then
+    Wanted.Add(AProp.IndexTypeDesc);
+  if not AIsRead then
+    Wanted.Add(AProp.TypeDesc);
+  Fits := (Decl.Params.Count = Wanted.Count) and
+    (not AIsRead or
+     AccessorTypeMatches(AProp.TypeDesc, Decl.ResolvedReturnType));
+  I := 0;
+  while Fits and (I < Wanted.Count) do
+  begin
+    Par := TMethodParam(Decl.Params.Items[I]);
+    Fits := not Par.IsVarParam and
+      AccessorTypeMatches(TTypeDesc(Wanted.Items[I]), Par.ResolvedType);
+    I := I + 1;
+  end;
+  { the accessor is called by its plain name, which an overloaded method's
+    symbol is not }
+  if Decl.IsOverload and (Self.MethodsDeclaredBy(
+       Self.PropAccessorOwnerDesc(AOwner, AMethodName), AMethodName).Count > 1) then
+    SemanticError(Format(
+      'Property ''%s'': %s accessor ''%s'' is overloaded, which is not supported',
+      [AProp.Name, What, AMethodName]), ALine, ACol);
+  if Fits then Exit;
+  Expected := '';
+  for I := 0 to Wanted.Count - 1 do
+  begin
+    if I > 0 then
+      Expected := Expected + ', ';
+    Expected := Expected + ShownTypeName(TTypeDesc(Wanted.Items[I]));
+  end;
+  Expected := '(' + Expected + ')';
+  if AIsRead then
+    Expected := 'function' + Expected + ': ' +
+      ShownTypeName(AProp.TypeDesc)
+  else
+    Expected := 'procedure' + Expected;
+  SemanticError(Format(
+    'Property ''%s'': %s accessor ''%s'' does not match, expected ''%s''',
+    [AProp.Name, What, AMethodName, Expected]), ALine, ACol);
+end;
+
+function TSemanticAnalyser.PropAccessorVSlot(AType: TRecordTypeDesc;
+  const AMethodName: string): Int;
+begin
+  Result := AType.FindVTableSlot(AMethodName);
+end;
+
+function TSemanticAnalyser.ResolveMethodOverload(AType: TRecordTypeDesc;
+  const AMethodName: string; AArgs: TObjectList;
+  ALine, ACol: Int): TMethodDecl;
+var
   Cand:        TMethodDecl;
-  Grp:         TObjectList;
+  Methods:     TObjectList;
   ArityMatch:  TObjectList;
   K:           Int;
   Best:        TMethodDecl;
@@ -13099,35 +13803,28 @@ var
   TotalCnt:    Int;
   Arity:       Int;
   SawHiding:   Boolean;
-  LevelSym:    TSymbol;
-  LevelDesc:   TRecordTypeDesc;
   Walk:        TRecordTypeDesc;
-  LevelOwner:  string;
-  HasOwn:      Boolean;
   AllGeneric:  Boolean;
 begin
   Result    := nil;
   AllGeneric := True;
-  { Consume the one-shot receiver owner hint set by the caller. }
-  OwnerHint := FMethodOwnerHint;
-  FMethodOwnerHint := '';
   { Pick<Int>(..): explicit type arguments name exactly one instance (a
     generic method is not overloaded); it matches when the arguments fit }
   if StrPos('<', AMethodName) >= 0 then
   begin
-    Cand := Self.GenericMethodInstanceVia(ATypeName, AMethodName);
+    Cand := Self.GenericMethodInstanceVia(AType, AMethodName);
     if (Cand = nil) or (AArgs = nil) then Exit(Cand);
     if (AArgs.Count < MinArity(Cand)) or (AArgs.Count > Cand.Params.Count) then
       SemanticError(
         Format('Method ''%s.%s'' expects %d argument(s) but got %d',
-          [ATypeName, AMethodName, Cand.Params.Count, AArgs.Count]),
+          [AType.Name, AMethodName, Cand.Params.Count, AArgs.Count]),
         ALine, ACol);
     if AArgs.Count = 0 then Exit(Cand);
     ArityMatch := TObjectList.Create(False);
     try
       ArityMatch.Add(Cand);
       if Self.PickBestCandidate(ArityMatch, AArgs, Ambiguous) = nil then
-        Self.RejectCallArgs(ArityMatch, AArgs, ATypeName + '.' + AMethodName,
+        Self.RejectCallArgs(ArityMatch, AArgs, AType.Name + '.' + AMethodName,
           ALine, ACol);
     finally
       ArityMatch.Free();
@@ -13138,88 +13835,33 @@ begin
   TotalCnt  := 0;
   ArityMatch := TObjectList.Create(False);
   try
-    Walk := nil;
-    CurrName := ATypeName;
-    while CurrName <> '' do
+    { by descriptor, so an ancestor from a unit the caller does not use is
+      still found }
+    Walk := AType;
+    while Walk <> nil do
     begin
-      Key := CurrName + '.' + AMethodName;
-      Grp := GroupOf(FMethodGroups, Key);
+      Methods := MethodsDeclaredBy(Walk, AMethodName);
       SawHiding := False;
-      { The group is keyed by type NAME, so it also holds the methods of a
-        same-named type in another unit (a program TGauge and a used unit's
-        TGauge).  Keep only the candidates of the type this level resolves
-        to: its own unit's, or -- when it declares no method of this name --
-        none at all, so the walk moves on to its parent.  At the receiver's
-        own level an owner hint is authoritative (a qualified tcb.TShape is
-        not the flat-table TShape), and the hint filter below applies. }
-      LevelOwner := '';
-      HasOwn := False;
-      LevelSym := nil;
-      LevelDesc := nil;
-      if Walk <> nil then
+      for K := 0 to Methods.Count - 1 do
       begin
-        LevelDesc := Walk;
-        LevelOwner := Walk.OwningUnit;
-      end
-      else
-      begin
-        if not ((OwnerHint <> '') and SameText(CurrName, ATypeName)) then
-          LevelSym := FTable.Lookup(CurrName);
-        if LevelSym <> nil then
-        begin
-          LevelOwner := LevelSym.OwningUnit;
-          if LevelSym.TypeDesc is TRecordTypeDesc then
-            LevelDesc := TRecordTypeDesc(LevelSym.TypeDesc);
-        end;
+        Cand := TMethodDecl(Methods.Items[K]);
+        Inc(TotalCnt);
+        if Cand.TypeParams = nil then AllGeneric := False;
+        { A method declared WITHOUT `overload` hides all inherited methods of
+          the same name — once seen at this (more-derived) level, the parent
+          chain is not consulted.  Methods WITH `overload` merge with the
+          inherited overload set, so the walk continues to the parent. }
+        if not Cand.IsOverload then SawHiding := True;
+        if (Arity < 0) or
+           ((Arity >= MinArity(Cand)) and (Arity <= Cand.Params.Count)) then
+          ArityMatch.Add(Cand);
       end;
-      if (Grp <> nil) and (LevelOwner <> '') then
-        for K := 0 to Grp.Count - 1 do
-          if SameText(TMethodDecl(Grp.Items[K]).OwningUnit, LevelOwner) then
-            HasOwn := True;
-      if Grp <> nil then
-        for K := 0 to Grp.Count - 1 do
-        begin
-          Cand := TMethodDecl(Grp.Items[K]);
-          if (LevelOwner <> '') and (Cand.OwningUnit <> '') and
-             not SameText(Cand.OwningUnit, LevelOwner) and
-             (HasOwn or ((LevelDesc <> nil) and
-               (LevelDesc.FindMethodSym(AMethodName) = ''))) then
-            Continue;
-          { Cross-unit last-wins: at the receiver's OWN type level the group can
-            also hold a same-named method on another used unit's same-named type.
-            Bind to the receiver's actual unit (the hint) — a name re-lookup
-            would pick the flat-table winner instead. }
-          if (OwnerHint <> '') and SameText(CurrName, ATypeName) and
-             (Cand.OwningUnit <> '') and
-             not SameText(Cand.OwningUnit, OwnerHint) then
-            Continue;
-          Inc(TotalCnt);
-          if Cand.TypeParams = nil then AllGeneric := False;
-          { A method declared WITHOUT `overload` hides all inherited methods of
-            the same name — once seen at this (more-derived) level, the parent
-            chain is not consulted.  Methods WITH `overload` merge with the
-            inherited overload set, so the walk continues to the parent. }
-          if not Cand.IsOverload then SawHiding := True;
-          if (Arity < 0) or
-             ((Arity >= MinArity(Cand)) and (Arity <= Cand.Params.Count)) then
-            ArityMatch.Add(Cand);
-        end;
       { Delphi overload semantics: derived `overload` methods MERGE with the
         inherited overload set (walk continues), but a non-`overload` method at
         this level hides the inherited ones (stop).  Stop too once any class in
         the chain actually declares the name without `overload`. }
       if SawHiding then Break;
-      { Walk to parent by descriptor (see FindMethodDecl). }
-      if Walk = nil then
-      begin
-        Sym := FTable.Lookup(CurrName);
-        if (Sym <> nil) and (Sym.TypeDesc is TRecordTypeDesc) then
-          Walk := TRecordTypeDesc(Sym.TypeDesc);
-      end;
-      if (Walk = nil) or (Walk.Parent = nil) then
-        Break;
       Walk := Walk.Parent;
-      CurrName := Walk.Name;
     end;
 
     if TotalCnt = 0 then Exit;  { caller treats nil as "no method on class" }
@@ -13234,12 +13876,12 @@ begin
       if (AArgs = nil) or (ArityMatch.Count <> 1) then
         SemanticError(
           Format('''%s.%s'' is a generic method: give its type arguments ' +
-            'explicitly, as %s<T>(...)', [ATypeName, AMethodName, AMethodName]),
+            'explicitly, as %s<T>(...)', [AType.Name, AMethodName, AMethodName]),
           ALine, ACol);
       Cand := TMethodDecl(ArityMatch.Items[0]);
-      Exit(Self.ResolveMethodOverload(ATypeName,
+      Exit(Self.ResolveMethodOverload(AType,
         Self.InferGenericTypeArgs(Cand, AMethodName,
-          Format('generic method ''%s.%s''', [ATypeName, AMethodName]),
+          Format('generic method ''%s.%s''', [AType.Name, AMethodName]),
           AArgs, ALine, ACol),
         AArgs, ALine, ACol));
     end;
@@ -13247,7 +13889,7 @@ begin
     if ArityMatch.Count = 0 then
       SemanticError(
         Format('No matching overload for ''%s.%s'' with %d argument(s)',
-          [ATypeName, AMethodName, Arity]),
+          [AType.Name, AMethodName, Arity]),
         ALine, ACol);
 
     if (AArgs = nil) or (Arity = 0) then
@@ -13262,7 +13904,7 @@ begin
     Best := Self.PickBestCandidate(ArityMatch, AArgs, Ambiguous);
 
     if Best = nil then
-      Self.RejectCallArgs(ArityMatch, AArgs, ATypeName + '.' + AMethodName,
+      Self.RejectCallArgs(ArityMatch, AArgs, AType.Name + '.' + AMethodName,
         ALine, ACol);
     if Ambiguous then
     begin
@@ -13273,9 +13915,9 @@ begin
     if Ambiguous then
       SemanticError(
         Format('Ambiguous overload of ''%s.%s'' — multiple candidates match equally',
-          [ATypeName, AMethodName]),
+          [AType.Name, AMethodName]),
         ALine, ACol);
-    Self.CheckArgConventions(Best, AArgs, ATypeName + '.' + AMethodName,
+    Self.CheckArgConventions(Best, AArgs, AType.Name + '.' + AMethodName,
       ALine, ACol);
     Result := Best;
   finally
@@ -13381,53 +14023,29 @@ begin
   Result     := Best;
 end;
 
-procedure TSemanticAnalyser.GatherOperatorCandidates(const ATypeName: string;
+procedure TSemanticAnalyser.GatherOperatorCandidates(AType: TRecordTypeDesc;
   AKind: TOperatorKind; ACandidates: TObjectList);
 var
-  CurrName: string;
-  Key:      string;
-  Grp:      TObjectList;
-  Sym:      TSymbol;
-  RT:       TRecordTypeDesc;
-  Cand:     TMethodDecl;
-  I, K:     Int;
-  Dup:      Boolean;
+  Walk:    TRecordTypeDesc;
+  Methods: TObjectList;
+  Cand:    TMethodDecl;
+  K:       Int;
 begin
-  CurrName := ATypeName;
-  while CurrName <> '' do
+  { an operator declared on a base class applies to its descendants }
+  Walk := AType;
+  while Walk <> nil do
   begin
-    Key := CurrName + '.' + OperatorKindName(AKind);
-    Grp := GroupOf(FMethodGroups, Key);
-    if Grp <> nil then
-      for K := 0 to Grp.Count - 1 do
-      begin
-        Cand := TMethodDecl(Grp.Items[K]);
-        if not (Cand.IsOperator and (Cand.OperatorKind = AKind)) then Continue;
-        if Cand.Params.Count <> OperatorKindArity(AKind) then Continue;
-        { De-dup by node identity: a same-type binary operator is reachable
-          from both operand types. }
-        Dup := False;
-        for I := 0 to ACandidates.Count - 1 do
-          if TObject(ACandidates.Items[I]) = TObject(Cand) then
-          begin
-            Dup := True;
-            Break;
-          end;
-        if not Dup then ACandidates.Add(Cand);
-      end;
-    { Walk the inheritance chain — an operator declared on a base record or
-      class applies to its descendants. }
-    Sym := FTable.Lookup(CurrName);
-    if (Sym <> nil) and (Sym.TypeDesc is TRecordTypeDesc) then
+    Methods := MethodsDeclaredBy(Walk, OperatorKindName(AKind));
+    for K := 0 to Methods.Count - 1 do
     begin
-      RT := TRecordTypeDesc(Sym.TypeDesc);
-      if RT.Parent <> nil then
-        CurrName := RT.Parent.Name
-      else
-        Break;
-    end
-    else
-      Break;
+      Cand := TMethodDecl(Methods.Items[K]);
+      { a same-type binary operator is reachable from both operand types }
+      if Cand.IsOperator and (Cand.OperatorKind = AKind) and
+         (Cand.Params.Count = OperatorKindArity(AKind)) and
+         (ACandidates.IndexOf(Cand) < 0) then
+        ACandidates.Add(Cand);
+    end;
+    Walk := Walk.Parent;
   end;
 end;
 
@@ -13447,10 +14065,10 @@ begin
   Cands := TObjectList.Create(False);
   try
     if (ALType <> nil) and (ALType.Kind in [tyRecord, tyClass]) then
-      Self.GatherOperatorCandidates(ALType.Name, AKind, Cands);
+      Self.GatherOperatorCandidates(TRecordTypeDesc(ALType), AKind, Cands);
     if (ARType <> nil) and (ARType.Kind in [tyRecord, tyClass]) and
-       ((ALType = nil) or not SameText(ALType.Name, ARType.Name)) then
-      Self.GatherOperatorCandidates(ARType.Name, AKind, Cands);
+       (ARType <> ALType) then
+      Self.GatherOperatorCandidates(TRecordTypeDesc(ARType), AKind, Cands);
     if Cands.Count = 0 then Exit;
     Result := Self.PickBestCandidate(Cands, AArgs, Ambiguous);
     if Ambiguous then
@@ -13514,9 +14132,16 @@ end;
   (Unit_Class_Field), exactly as for a plain assignment and an identifier read;
   the declared name bound to no symbol at all -- an undefined-symbol link
   error on macOS, a libc lookup and a crash on Linux.  Visibility is enforced
-  as for the bare form.  Any other variable keeps its declared name. }
-function TSemanticAnalyser.StorageName(ASym: TSymbol; ALine, ACol: Int): string;
+  as for the bare form.  A module variable that several units export, or one
+  written with its unit (AQualified), goes by its owner's symbol
+  (ContestedVarEmitName): by the bare name, 'ua.V.F := 1' wrote ub's V.  Any
+  other variable keeps its declared name. }
+function TSemanticAnalyser.StorageName(ASym: TSymbol; ALine, ACol: Int;
+  AQualified: Boolean): string;
 begin
+  Result := ContestedVarEmitName(ASym, AQualified);
+  if Result <> '' then
+    Exit;
   Result := ASym.Name;
   if ASym.IsClassVar and (ASym.GlobalEmitName <> '') then
   begin
@@ -13526,13 +14151,13 @@ begin
   end;
 end;
 
-{ True when AName is a static (class-level) var declared by type ATypeName:
-  registered under the qualified key 'TFoo.Name'. }
-function TSemanticAnalyser.IsStaticVarOf(const ATypeName, AName: string): Boolean;
+{ True when AName is a static (class-level) var of AType or an ancestor. }
+function TSemanticAnalyser.IsStaticVarOf(AType: TTypeDesc;
+  const AName: string): Boolean;
 var
   Sym: TSymbol;
 begin
-  Sym := FTable.Lookup(ATypeName + '.' + AName);
+  Sym := Self.InheritedMember(AType, AName);
   Result := (Sym <> nil) and (Sym.Kind = skVariable) and Sym.IsClassVar;
 end;
 
@@ -13577,7 +14202,7 @@ begin
   if (ARecv.ResolvedType = nil) or
      not (ARecv.ResolvedType.Kind in [tyClass, tyRecord]) then
     Exit;
-  MDecl := FindMethodDecl(TRecordTypeDesc(ARecv.ResolvedType).Name,
+  MDecl := FindMethodDecl(TRecordTypeDesc(ARecv.ResolvedType),
     AProp.WriteMethod);
   if MDecl = nil then
     Exit;
@@ -13628,7 +14253,7 @@ begin
   Result := nil;
   if (AOwner = nil) or (AProp = nil) or (AProp.WriteMethod = '') then
     Exit;
-  MDecl := FindMethodDecl(AOwner.Name, AProp.WriteMethod);
+  MDecl := FindMethodDecl(AOwner, AProp.WriteMethod);
   if (MDecl = nil) or not MDecl.IsStatic then
     Exit;
   Call := TMethodCallStmt.Create();
@@ -13652,7 +14277,7 @@ end;
 procedure TSemanticAnalyser.LowerStaticPropWrite(AAssign: TFieldAssignment;
   AOwner: TRecordTypeDesc; AProp: TPropertyInfo);
 var
-  IdxType, ValType: TTypeDesc;
+  ValType: TTypeDesc;
   Sym: TSymbol;
 begin
   if AProp.WriteField <> '' then
@@ -13660,7 +14285,7 @@ begin
     { the store to the static var itself -- annotated here rather than
       re-analysed as TFoo.FVar := V, so a private backing var is not
       re-checked from outside its unit (the property's visibility governs) }
-    Sym := FTable.Lookup(AOwner.Name + '.' + AProp.WriteField);
+    Sym := Self.InheritedMember(AOwner, AProp.WriteField);
     if (Sym = nil) or not Sym.IsClassVar then
       SemanticError(Format('Static property ''%s.%s'' writes ''%s'', which ' +
         'is not a static var of the type', [AOwner.Name, AProp.Name,
@@ -13691,10 +14316,8 @@ begin
       SemanticError(
         Format('Indexed property ''%s'' requires an index expression',
           [AProp.Name]), AAssign.Line, AAssign.Col);
-    IdxType := Self.AnalyseExprSlot(AAssign.PropIndexExpr);
-    if AProp.IndexTypeDesc <> nil then
-      CheckTypesMatch(AProp.IndexTypeDesc, IdxType, 'property index',
-        AAssign.Line, AAssign.Col);
+    Self.AnalysePropIndex(AAssign.PropIndexExpr, AProp, AAssign.Line,
+      AAssign.Col);
   end
   else if AAssign.PropIndexExpr <> nil then
     SemanticError(Format('Property ''%s'' is not indexed', [AProp.Name]),
@@ -13724,15 +14347,11 @@ function TSemanticAnalyser.RetargetStaticPropWrite(AAssign: TFieldAssignment;
   ARecvType: TRecordTypeDesc; AProp: TPropertyInfo): Boolean;
 var
   Owner: TRecordTypeDesc;
-  OwnerTD: TTypeDesc;
 begin
   Result := False;
   if (AProp = nil) or not AProp.IsStatic then
     Exit;
-  Owner := ARecvType;
-  OwnerTD := FTable.FindType(AProp.DeclaringType);
-  if (OwnerTD <> nil) and (OwnerTD.Kind in [tyClass, tyRecord]) then
-    Owner := TRecordTypeDesc(OwnerTD);
+  Owner := Self.PropDeclaringType(ARecvType, AProp);
   if AAssign.ObjExpr <> nil then
   begin
     AAssign.ObjExpr.Free();
@@ -13777,14 +14396,26 @@ begin
       [AAssign.Name]), AAssign.Line, AAssign.Col);
 end;
 
+{ AIndex, the index written for indexed property AProp, is a value of the
+  property's index type: analysed and checked as an argument of the accessor. }
+procedure TSemanticAnalyser.AnalysePropIndex(var AIndex: TASTExpr;
+  AProp: TPropertyInfo; ALine, ACol: Int);
+var
+  IdxType: TTypeDesc;
+begin
+  IdxType := Self.AnalyseExprHinted(AIndex, AProp.IndexTypeDesc);
+  if AProp.IndexTypeDesc = nil then Exit;
+  Self.CheckValueMatches(AProp.IndexTypeDesc, AIndex, IdxType,
+    'property index', ALine, ACol);
+  Self.CheckConstValueInRange(AProp.IndexTypeDesc, AIndex, ALine, ACol);
+end;
+
 { The index of an interface property access (I.Items[K]): analysed against
   the property's declared index type.  An index on a plain property, or none
   on an indexed one, is an error -- the itab arms dispatched the accessor
   with whatever arguments were written, the index silently dropped. }
 procedure TSemanticAnalyser.AnalyseIntfPropIndex(AProp: TPropertyInfo;
-  AIndex: TASTExpr; const AIntfName, APropName: string; ALine, ACol: Int);
-var
-  IdxType: TTypeDesc;
+  var AIndex: TASTExpr; const AIntfName, APropName: string; ALine, ACol: Int);
 begin
   if AProp.IndexParamName = '' then
   begin
@@ -13796,10 +14427,7 @@ begin
   if AIndex = nil then
     SemanticError(Format('Interface property ''%s.%s'' requires an index',
       [AIntfName, APropName]), ALine, ACol);
-  IdxType := Self.AnalyseExprSlot(AIndex);
-  if AProp.IndexTypeDesc <> nil then
-    CheckTypesMatch(AProp.IndexTypeDesc, IdxType, 'property index',
-      ALine, ACol);
+  Self.AnalysePropIndex(AIndex, AProp, ALine, ACol);
 end;
 
 { I.Prop := V / I.Items[K] := V through an interface: the setter CALL,
@@ -13829,7 +14457,8 @@ begin
   if TryResolveBareEnumIdent(AAssign.Expr, PropInfo.TypeDesc) then
     ExprType := AAssign.Expr.ResolvedType
   else
-    ExprType := Self.AnalyseExprSlot(AAssign.Expr);
+    ExprType := Self.AnalyseValueSlot(AAssign.Expr,
+          PropInfo.TypeDesc);
   CheckValueMatches(PropInfo.TypeDesc, AAssign.Expr, ExprType, 'property assignment',
     AAssign.Line, AAssign.Col);
   AAssign.FieldName := PropInfo.WriteMethod;
@@ -14130,6 +14759,69 @@ begin
   Self.UnwrapLoweredOperator(ASlot);
 end;
 
+function TSemanticAnalyser.AnalyseValueSlot(var ASlot: TASTExpr;
+  ATarget: TTypeDesc): TTypeDesc;
+begin
+  Result := Self.AnalyseExprSlot(ASlot);
+  if not Self.ArrayConstConverts(ATarget, ASlot) then Exit;
+  Self.AdaptArrayConst(ASlot, ATarget);
+  Result := ATarget;
+end;
+
+function TSemanticAnalyser.ArrayConstConverts(ATarget: TTypeDesc;
+  AExpr: TASTExpr): Boolean;
+var
+  Src: TStaticArrayTypeDesc;
+begin
+  Result := False;
+  if (ATarget = nil) or (ATarget.Kind <> tyDynArray) or (AExpr = nil) or
+     (AExpr.ResolvedType = nil) or
+     (AExpr.ResolvedType.Kind <> tyStaticArray) then
+    Exit;
+  if AExpr is TIdentExpr then
+  begin
+    if TIdentExpr(AExpr).ConstArraySymbol = '' then
+      Exit;
+  end
+  else if AExpr is TFieldAccessExpr then
+  begin
+    { a member constant TK.C -- with an index it is a row of one }
+    if (TFieldAccessExpr(AExpr).ConstArraySymbol = '') or
+       (TFieldAccessExpr(AExpr).PropIndexExpr <> nil) then
+      Exit;
+  end
+  else
+    Exit;
+  Src := TStaticArrayTypeDesc(AExpr.ResolvedType);
+  Result := (Src.LowBound = 0) and
+    SameType(Src.ElementType, TDynArrayTypeDesc(ATarget).ElementType);
+end;
+
+procedure TSemanticAnalyser.AdaptArrayConst(var AExpr: TASTExpr;
+  ATarget: TTypeDesc);
+var
+  Call: TFuncCallExpr;
+begin
+  if not Self.ArrayConstConverts(ATarget, AExpr) then Exit;
+  Call := TFuncCallExpr.Create();
+  Call.Name := ARRAY_CONST_COPY_NAME;
+  Call.Line := AExpr.Line;
+  Call.Col := AExpr.Col;
+  Call.Args.Add(AExpr);
+  Call.ResolvedType := ATarget;
+  AExpr := Call;
+end;
+
+procedure TSemanticAnalyser.AdaptArrayConstArg(AArgs: TObjectList; AIdx: Int;
+  ATarget: TTypeDesc);
+var
+  Slot: TASTExpr;
+begin
+  Slot := TASTExpr(AArgs.Items[AIdx]);
+  Self.AdaptArrayConst(Slot, ATarget);
+  AArgs.Items[AIdx] := Slot;
+end;
+
 function TSemanticAnalyser.AnalyseListSlot(AList: TObjectList;
   AIdx: Int): TTypeDesc;
 var
@@ -14173,8 +14865,9 @@ begin
   end;
   if MDecl = nil then Exit;
 
-  { Lower to `OwnerType.OperatorName(Left, Right)`.  Analysing the synthesised
-    node re-runs the ordinary static-method-call path, which fills
+  { Lower to `OwnerType.OperatorName(Left, Right)`.  AnalyseStaticCallOn is
+    the ordinary static-method-call path, on the type itself (another unit's
+    type may share its name), which fills
     ResolvedMethod / IsStaticCall / ResolvedType and performs the usual
     argument checks — no call-shape logic is duplicated here. }
   Call            := TMethodCallExpr.Create();
@@ -14189,8 +14882,46 @@ begin
   ABin.Right := nil;
   ABin.LoweredCall     := Call;
   ABin.ResolvedOperator := MDecl;
-  Result := AnalyseExpr(Call);
+  Result := Self.AnalyseStaticCallOn(Call,
+    Self.OperatorOwner(MDecl, ALType, ARType), MDecl.OwnerTypeName);
   ABin.ResolvedType := Result;
+end;
+
+procedure TSemanticAnalyser.CompleteGenericDecl(ABody, ADecl: TMethodDecl);
+var
+  I: Int;
+begin
+  if (ABody.TypeParams.Count <> ADecl.TypeParams.Count) or
+     not ImplSpellingMatches(ABody, ADecl) then
+    ReportImplSpellingMismatch(ABody, ADecl);
+  CheckImplParamNames(ABody, ADecl);
+  TransferDefaultValues(ADecl, ABody);
+  { The body need not repeat the declaration's constraints (function F<T>(...)
+    after F<T: IShape>), but it is the template, so it inherits them: without
+    this an unsatisfied constraint went unchecked and the body failed
+    instead. }
+  if ADecl.TypeParamConstraints = nil then Exit;
+  if ABody.TypeParamConstraints = nil then
+    ABody.TypeParamConstraints := TStringList.Create();
+  while ABody.TypeParamConstraints.Count < ABody.TypeParams.Count do
+    ABody.TypeParamConstraints.Add('');
+  { '' = not written here: take the declaration's.  A constraint written on
+    both must agree. }
+  for I := 0 to ADecl.TypeParamConstraints.Count - 1 do
+    if I < ABody.TypeParamConstraints.Count then
+    begin
+      if ABody.TypeParamConstraints.Strings[I] = '' then
+        ABody.TypeParamConstraints.Strings[I] :=
+          ADecl.TypeParamConstraints.Strings[I]
+      else if (ADecl.TypeParamConstraints.Strings[I] <> '') and
+              not SameText(ABody.TypeParamConstraints.Strings[I],
+                ADecl.TypeParamConstraints.Strings[I]) then
+        SemanticError(
+          Format('Constraint of type parameter ''%s'' of ''%s'' ' +
+            'differs from its declaration',
+            [ABody.TypeParams.Strings[I], ABody.Name]),
+          ABody.Line, ABody.Col);
+    end;
 end;
 
 { Registers a generic free routine as a template for on-demand
@@ -14200,55 +14931,130 @@ procedure TSemanticAnalyser.RegisterGenericFuncTemplate(ADecl: TMethodDecl);
 var
   CurUnit:  string;
   PrevUnit: string;
-  I, J:     Int;
+  I:        Int;
   Intf:     TMethodDecl;
+  Prev:     TMethodDecl;
 begin
-  { The implementation of a unit's generic routine need not repeat the
-    interface's constraints (function F<T>(...) after F<T: IShape>), but
-    the body decl is the template, so it inherits them: without this an
-    unsatisfied constraint went unchecked and the body failed instead. }
+  if FCurrentUnitName <> '' then
+    CurUnit := FCurrentUnitName
+  else
+    CurUnit := '<program>';
+  { A second template of the name was registered and never found: every call
+    ran the first.  Instances are named by the routine's name and type
+    arguments alone, so two templates cannot be told apart. }
+  Prev := TMethodDecl(FTable.FindGenericRoutine(ADecl.Name));
+  if (Prev = ADecl) or
+     not SameText(FTable.GenericRoutineDeclUnit(ADecl.Name), CurUnit) then
+    Prev := nil;
+  if (Prev <> nil) and ((Prev.Body <> nil) or (ADecl.Body = nil)) then
+    ReportDuplicateGenericRoutine(ADecl, '');
   if (FCurrentUnit <> nil) and (FCurrentUnit.IntfBlock <> nil) then
     for I := 0 to FCurrentUnit.IntfBlock.ProcDecls.Count - 1 do
     begin
       Intf := TMethodDecl(FCurrentUnit.IntfBlock.ProcDecls.Items[I]);
       if (Intf = ADecl) or (Intf.TypeParams = nil) or
-         (Intf.TypeParamConstraints = nil) or
-         not SameText(Intf.Name, ADecl.Name) or
-         (Intf.TypeParams.Count <> ADecl.TypeParams.Count) then
+         not SameText(Intf.Name, ADecl.Name) then
         Continue;
-      if ADecl.TypeParamConstraints = nil then
-        ADecl.TypeParamConstraints := TStringList.Create();
-      while ADecl.TypeParamConstraints.Count < ADecl.TypeParams.Count do
-        ADecl.TypeParamConstraints.Add('');
-      { '' = not written here: take the interface's.  A constraint written
-        on both must agree. }
-      for J := 0 to Intf.TypeParamConstraints.Count - 1 do
-        if J < ADecl.TypeParamConstraints.Count then
-        begin
-          if ADecl.TypeParamConstraints.Strings[J] = '' then
-            ADecl.TypeParamConstraints.Strings[J] :=
-              Intf.TypeParamConstraints.Strings[J]
-          else if (Intf.TypeParamConstraints.Strings[J] <> '') and
-                  not SameText(ADecl.TypeParamConstraints.Strings[J],
-                    Intf.TypeParamConstraints.Strings[J]) then
-            SemanticError(
-              Format('Constraint of type parameter ''%s'' of ''%s'' ' +
-                'differs from its interface declaration',
-                [ADecl.TypeParams.Strings[J], ADecl.Name]),
-              ADecl.Line, ADecl.Col);
-        end;
+      CompleteGenericDecl(ADecl, Intf);
       Break;
     end;
+  if Prev <> nil then
+  begin
+    { ADecl is the body of a 'forward' declaration, which was the template
+      until now: a call cloned its missing body and did nothing }
+    CompleteGenericDecl(ADecl, Prev);
+    FGenericFuncTemplates.Objects[FGenericFuncTemplates.IndexOf(ADecl.Name)] :=
+      ADecl;
+    FTable.ReplaceGenericRoutine(ADecl.Name, ADecl);
+    Exit;
+  end;
   FGenericFuncTemplates.AddObject(ADecl.Name, ADecl);
-  if FCurrentUnitName <> '' then
-    CurUnit := FCurrentUnitName
-  else
-    CurUnit := '<program>';
   PrevUnit := FTable.RegisterGenericRoutine(ADecl.Name, ADecl, CurUnit);
   if PrevUnit <> '' then
     SemanticError(
       GenericCollisionMsg('Generic routine', ADecl.Name, PrevUnit, CurUnit),
       ADecl.Line, ADecl.Col);
+end;
+
+procedure TSemanticAnalyser.ReportDuplicateGenericRoutine(
+  ADecl: TMethodDecl; const AQualifier: string);
+begin
+  SemanticError(Format('Duplicate generic routine name ''%s%s'': generic ' +
+    'routines cannot be overloaded; rename one of them',
+    [AQualifier, ADecl.Name]), ADecl.Line, ADecl.Col);
+end;
+
+function TSemanticAnalyser.GenericRoutineHasBody(const AName: string): Boolean;
+var
+  Templ: TMethodDecl;
+begin
+  Templ := TMethodDecl(FTable.FindGenericRoutine(AName));
+  Result := (Templ <> nil) and (Templ.Body <> nil) and
+    ((FCurrentUnitName = '') or
+     SameText(FTable.GenericRoutineDeclUnit(AName), FCurrentUnitName));
+end;
+
+procedure TSemanticAnalyser.CheckForwardsImplemented(ABlock: TBlock);
+var
+  I, J: Int;
+  Decl: TMethodDecl;
+  Missing: Boolean;
+begin
+  for I := 0 to ABlock.ProcDecls.Count - 1 do
+  begin
+    Decl := TMethodDecl(ABlock.ProcDecls.Items[I]);
+    if (Decl.Body <> nil) or Decl.IsExternal or (Decl.OwnerTypeName <> '') then
+      Continue;
+    if Decl.TypeParams <> nil then
+      Missing := not GenericRoutineHasBody(Decl.Name)
+    else
+    begin
+      { a body takes the declaration's place in the index }
+      Missing := False;
+      for J := 0 to FProcIndex.Count - 1 do
+        if FProcIndex.Objects[J] = Decl then
+          Missing := True;
+    end;
+    if Missing then
+      SemanticError(
+        Format('Routine ''%s'' is declared forward but has no body',
+          [Decl.Name]), Decl.Line, Decl.Col);
+  end;
+end;
+
+procedure TSemanticAnalyser.CheckGenericIntfRoutineUnique(AUnit: TUnit;
+  AIndex: Int);
+var
+  I: Int;
+  Decl, Prev: TMethodDecl;
+begin
+  Decl := TMethodDecl(AUnit.IntfBlock.ProcDecls.Items[AIndex]);
+  for I := 0 to AIndex - 1 do
+  begin
+    Prev := TMethodDecl(AUnit.IntfBlock.ProcDecls.Items[I]);
+    if (Prev.TypeParams <> nil) and SameText(Prev.Name, Decl.Name) then
+      ReportDuplicateGenericRoutine(Decl, '');
+  end;
+end;
+
+procedure TSemanticAnalyser.CheckGenericMethodsUnique(
+  const ATypeName: string; AMethods: TObjectList);
+var
+  I, J: Int;
+  Decl, Prev: TMethodDecl;
+begin
+  if AMethods = nil then Exit;
+  for I := 1 to AMethods.Count - 1 do
+  begin
+    Decl := TMethodDecl(AMethods.Items[I]);
+    if Decl.TypeParams = nil then Continue;
+    for J := 0 to I - 1 do
+    begin
+      Prev := TMethodDecl(AMethods.Items[J]);
+      if (Prev.TypeParams <> nil) and SameText(Prev.Name, Decl.Name) then
+        ReportDuplicateGenericRoutine(Decl, ATypeName + '.');
+    end;
+  end;
 end;
 
 { The body that completes ABlock's nested 'forward' declaration at index
@@ -14344,6 +15150,9 @@ begin
           Fwd.IsOverload := True;
         Continue;
       end;
+      SemanticError(
+        Format('Routine ''%s'' is declared forward but has no body',
+          [ADecl.Name]), ADecl.Line, ADecl.Col);
     end;
 
     { Resolve return type for functions }
@@ -14382,6 +15191,7 @@ begin
       if J >= 0 then
       begin
         Fwd := TMethodDecl(FProcIndex.Objects[J]);
+        CheckImplParamNames(ADecl, Fwd);
         ADecl.IsOverload := True;
         ADecl.ResolvedEmitName := Fwd.ResolvedEmitName;
         TransferDefaultValues(Fwd, ADecl);
@@ -14467,6 +15277,8 @@ begin
         ADecl.Line, ADecl.Col);
     end;
   end;
+  if (FCurrentEnclosingDecl = nil) and (FCurrentMethodOwner = nil) then
+    CheckForwardsImplemented(ABlock);
 end;
 
 procedure TSemanticAnalyser.AnalyseStandaloneDecl(ADecl: TMethodDecl);
@@ -14513,6 +15325,12 @@ begin
     FCurrentClass := nil;
     FCurrentMethodOwner := TRecordTypeDesc(ADecl.StaticOwnerType);
   end;
+  { a closure's body is analysed at module level, outside its method's scopes }
+  if ADecl.IsAnonThunk then
+  begin
+    FTable.PushScope();
+    Self.BindTypeStaticVars(FCurrentMethodOwner);
+  end;
   FTable.PushScope();
   Inc(FScopeDepth);
   try
@@ -14534,6 +15352,7 @@ begin
         Sym := TSymbol.Create(Par.ParamName, skVarParameter, Par.ResolvedType)
       else
         Sym := TSymbol.Create(Par.ParamName, skParameter, Par.ResolvedType);
+      Sym.IsConstParam := Par.IsConstParam;
       if not FTable.Define(Sym) then
       begin
         Sym.Free();
@@ -14563,6 +15382,9 @@ begin
         if (ADecl.ForCounterNames <> nil) and
            (ADecl.ForCounterNames.IndexOf(Sym.Name) >= 0) then
           FForCounters.Add(Sym);
+        if (ADecl.ConstParamNames <> nil) and
+           (ADecl.ConstParamNames.IndexOf(Sym.Name) >= 0) then
+          Sym.IsCapturedConstParam := True;
       end;
 
     if ADecl.IsVarArgs and not ADecl.IsExternal then
@@ -14581,6 +15403,11 @@ begin
   finally
     Dec(FScopeDepth);
     FTable.PopScope();
+    if ADecl.IsAnonThunk then
+    begin
+      Self.UnbindTypeStaticVars();
+      FTable.PopScope();
+    end;
     FCurrentEnclosingDecl := SavedEncl;
     FCurrentClass := SavedClass;
     FCurrentMethodOwner := SavedOwner;
@@ -15549,7 +16376,6 @@ var
   CD:     TConstDecl;
   Typ:    TTypeDesc;
   SAT:    TStaticArrayTypeDesc;
-  J:      Int;
 begin
   CD  := ADecl.InitConst;
   Typ := ADecl.ResolvedType;
@@ -15586,13 +16412,7 @@ begin
         'Initialiser for ''%s'' has %d element(s) but the array needs %d',
         [ADecl.Names.Strings[0], CD.ArrayElements.Count,
          SAT.HighBound - SAT.LowBound + 1]), CD.Line, CD.Col);
-    { Fold any deferred bit-op element expressions to integer strings. }
-    if CD.ArrayElementParts <> nil then
-      for J := 0 to CD.ArrayElementParts.Count - 1 do
-        if (CD.ArrayElementParts.Items[J] <> nil) and
-           (J < CD.ArrayElements.Count) then
-          CD.ArrayElements.Put(J, IntToStr(FoldConstBitOpExpr(
-            TStringList(CD.ArrayElementParts.Items[J]), CD.Line, CD.Col)));
+    Self.FoldConstArrayElements(CD, SAT.ElementType);
     CD.IsExportedConst := AIsInterface;
     if CD.ResolvedEmitName = '' then
       CD.ResolvedEmitName := Self.NewArrayConstLabel(CD.Name, AIsInterface);
@@ -15659,6 +16479,7 @@ begin
       CD.Line, CD.Col);
   if CD.IntExprTokens <> nil then
     CD.IntVal := FoldConstBitOpExpr(CD.IntExprTokens, CD.Line, CD.Col);
+  Self.HintConstMember(CD.IntValueExpr, Typ);
   if (CD.IntValueExpr <> nil) and IsFloatConstExpr(CD.IntValueExpr) then
   begin
     CD.StrVal  := EvalConstFloatExpr(CD.IntValueExpr, CD.Line, CD.Col);
@@ -15702,7 +16523,13 @@ begin
       This path never builds an assignment, so the store-site checks cannot
       see it — the value is already folded into CD.IntVal. }
     if CD.IntValueExpr <> nil then
-      Self.CheckConstValueInRange(Typ, CD.IntValueExpr, CD.Line, CD.Col)
+    begin
+      if Typ.Kind = tyEnum then
+        Self.CheckConstEnumeration(Typ,
+          Self.ConstExprOrdinalType(CD.IntValueExpr), 'initialiser',
+          CD.Line, CD.Col);
+      Self.CheckConstValueInRange(Typ, CD.IntValueExpr, CD.Line, CD.Col);
+    end
     else
       Self.CheckConstIntInRange(Typ, CD.IntVal, CD.Line, CD.Col);
   end;
@@ -16001,6 +16828,10 @@ begin
     if IsNew and not Self.IsVarArgLValue(TASTExpr(ACall.Args.Items[0])) then
       SemanticError('New needs a variable, field or element to store the ' +
         'pointer in', ACall.Line, ACall.Col);
+    if IsNew then
+      Self.RejectConstParamByRef(
+        Self.ConstParamRoot(TASTExpr(ACall.Args.Items[0])),
+        ACall.Line, ACall.Col);
 
     Block := TCompoundStmt.Create();
     Block.Line := ACall.Line;
@@ -16255,7 +17086,7 @@ begin
   EnumType := nil;
   if ACollType.Kind in [tyRecord, tyClass] then
   begin
-    GetE := FindMethodDecl(TRecordTypeDesc(ACollType).Name, 'GetEnumerator');
+    GetE := FindMethodDecl(TRecordTypeDesc(ACollType), 'GetEnumerator');
     if GetE <> nil then
       EnumType := GetE.ResolvedReturnType;
   end
@@ -16672,7 +17503,7 @@ begin
       { ---- Class enumerator protocol path ---- }
       CollRT := TRecordTypeDesc(CollType);
 
-      GetEnumDecl := FindMethodDecl(CollRT.Name, 'GetEnumerator');
+      GetEnumDecl := FindMethodDecl(CollRT, 'GetEnumerator');
       if GetEnumDecl = nil then
         SemanticError(
           Format('class ''%s'' does not have a GetEnumerator method',
@@ -16687,7 +17518,7 @@ begin
           ForInS.Line, ForInS.Col);
       EnumRT := TRecordTypeDesc(EnumType);
 
-      MNDecl := FindMethodDecl(EnumRT.Name, 'MoveNext');
+      MNDecl := FindMethodDecl(EnumRT, 'MoveNext');
       if MNDecl = nil then
         SemanticError(
           Format('enumerator class ''%s'' does not have a MoveNext method',
@@ -16718,7 +17549,7 @@ begin
             [EnumRT.Name]),
           ForInS.Line, ForInS.Col);
 
-      CurDecl := FindMethodDecl(EnumRT.Name, CurProp.ReadMethod);
+      CurDecl := FindMethodDecl(EnumRT, CurProp.ReadMethod);
       if CurDecl = nil then
         SemanticError(
           Format('getter ''%s'' for Current on ''%s'' not found',
@@ -16865,6 +17696,9 @@ begin
           Format('for-in over set: loop variable ''%s'' must be an ordinal type',
             [ForInS.VarName]),
           ForInS.Line, ForInS.Col);
+      if (VarSym.TypeDesc.Kind = tyEnum) and (ElemType.Kind = tyEnum) then
+        CheckTypesMatch(VarSym.TypeDesc, ElemType,
+          'for-in loop variable', ForInS.Line, ForInS.Col);
       ForInS.VarIsGlobal    := VarSym.IsGlobal;
       ForInS.IsSetIter      := True;
       ForInS.ResolvedVarType := ElemType;
@@ -17278,7 +18112,30 @@ var
   StaticCall: TIndirectFuncCallExpr;
   StaticCallee: TFieldAccessExpr;
   StaticStmt: TExprCallStmt;
+  QualSym: TSymbol;
+  RecvUnit: string;
 begin
+  { Unit.V.M(), Unit.TFoo.M() }
+  RecvUnit := '';
+  QualSym := Self.QualifiedRecvSym(ACall.ObjExpr);
+  if (QualSym <> nil) and (QualSym.Kind = skType) and
+     (QualSym.TypeDesc <> nil) and (QualSym.TypeDesc.Kind = tyClass) and
+     Self.CallsConstructor(QualSym.TypeDesc, ACall.Name) then
+  begin
+    { Unit.TFoo.Create(): constructed through the class reference, as below }
+    if TRecordTypeDesc(QualSym.TypeDesc).HasAbstractMethods then
+      SemanticError(
+        Format('Cannot instantiate abstract class ''%s''', [QualSym.Name]),
+        ACall.Line, ACall.Col);
+    QualSym := nil;
+  end;
+  if QualSym <> nil then
+  begin
+    RecvUnit := TIdentExpr(ACall.ObjExpr).QualifierUnit;
+    ACall.ObjectName := QualSym.Name;
+    ACall.ObjExpr.Free();
+    ACall.ObjExpr := nil;
+  end;
   { Call on a receiver expression: AProg.UsedUnits.Add(UName) }
   if ACall.ObjExpr <> nil then
   begin
@@ -17295,7 +18152,7 @@ begin
        not TFuncCallExpr(ACall.ObjExpr).IsIndirectCall and
        (TFuncCallExpr(ACall.ObjExpr).Args.Count = 1) and
        (ObjType <> nil) and (ObjType.Kind = tyClass) and
-       (FindMethodDecl(TRecordTypeDesc(ObjType).Name, 'Free') = nil) then
+       (FindMethodDecl(TRecordTypeDesc(ObjType), 'Free') = nil) then
     begin
       ObjSym := FTable.Lookup(TFuncCallExpr(ACall.ObjExpr).Name);
       RecvExpr := TASTExpr(TFuncCallExpr(ACall.ObjExpr).Args.Items[0]);
@@ -17326,7 +18183,7 @@ begin
     if SameText(ACall.Name, 'Free') and (ACall.Args.Count = 0) and
        (ACall.ObjExpr is TAsExpr) and
        (ObjType <> nil) and (ObjType.Kind = tyClass) and
-       (FindMethodDecl(TRecordTypeDesc(ObjType).Name, 'Free') = nil) then
+       (FindMethodDecl(TRecordTypeDesc(ObjType), 'Free') = nil) then
     begin
       RecvExpr := TAsExpr(ACall.ObjExpr).Obj;
       if (RecvExpr <> nil) and (RecvExpr.ResolvedType <> nil) and
@@ -17401,7 +18258,7 @@ begin
     end;
     RT := TRecordTypeDesc(ObjType);
     if SameText(ACall.Name, 'Free') and (ACall.Args.Count = 0) and
-       (FindMethodDecl(RT.Name, 'Free') = nil) then
+       (FindMethodDecl(RT, 'Free') = nil) then
     begin
       ACall.ResolvedClassType := RT;
       ACall.ResolvedMethod    := nil;
@@ -17421,7 +18278,7 @@ begin
     FldInfo := CallField(RT, ACall.Name, ACall.Line, ACall.Col);
     if (FldInfo <> nil) and (FldInfo.TypeDesc <> nil) and
        (FldInfo.TypeDesc.Kind = tyProcedural) and
-       (FindMethodDecl(RT.Name, ACall.Name) = nil) then
+       (FindMethodDecl(RT, ACall.Name) = nil) then
     begin
       AnalyseProcTypeCallArgs(ACall.Args, TProceduralTypeDesc(FldInfo.TypeDesc),
         ACall.Name, ACall.Line, ACall.Col);
@@ -17432,10 +18289,10 @@ begin
       ACall.ResolvedMethod    := nil;
       Exit;
     end;
-    HintBareEnumMethodArgs(RT.Name, ACall.Name, ACall.Args);
+    HintBareEnumMethodArgs(RT, ACall.Name, ACall.Args);
     for I := 0 to ACall.Args.Count - 1 do
       Self.AnalyseArgSlot(ACall.Args, I);
-    MDecl := ResolveMethodOverload(RT.Name, ACall.Name, ACall.Args,
+    MDecl := ResolveMethodOverload(RT, ACall.Name, ACall.Args,
       ACall.Line, ACall.Col);
     ResolveDeferredArrowArgs(ACall.Args, MDecl);
     if MDecl = nil then
@@ -17457,7 +18314,10 @@ begin
     Exit;
   end;
 
-  ObjSym := FTable.Lookup(ACall.ObjectName);
+  if QualSym <> nil then
+    ObjSym := QualSym
+  else
+    ObjSym := FTable.Lookup(ACall.ObjectName);
   { TGen<Args>.StaticMethod(): instantiate the generic type on demand,
     resolving type parameters bound in scope, as AnalyseMethodCallExpr does
     for the expression form.  ObjectName is left as written: a generic
@@ -17496,9 +18356,9 @@ begin
     end;
     { TFoo.P(args); -- P a procedural STATIC VAR: a call through its value,
       as the expression form lowers it (AnalyseMethodCallExpr) }
-    if FindMethodDecl(ObjSym.Name, ACall.Name) = nil then
+    if FindMethodDecl(TRecordTypeDesc(ObjSym.TypeDesc), ACall.Name) = nil then
     begin
-      VarSym := FTable.Lookup(RT.Name + '.' + ACall.Name);
+      VarSym := Self.InheritedMember(RT, ACall.Name);
       if (VarSym <> nil) and (VarSym.Kind = skVariable) and
          VarSym.IsClassVar and (VarSym.TypeDesc <> nil) and
          (VarSym.TypeDesc.Kind = tyProcedural) then
@@ -17510,6 +18370,7 @@ begin
         StaticCallee.Line := ACall.Line;
         StaticCallee.Col := ACall.Col;
         StaticCallee.RecordName := ACall.ObjectName;
+        StaticCallee.QualifierUnit := RecvUnit;
         StaticCallee.FieldName := ACall.Name;
         StaticCall.CalleeExpr := StaticCallee;
         while ACall.Args.Count > 0 do
@@ -17525,7 +18386,7 @@ begin
     end;
     for I := 0 to ACall.Args.Count - 1 do
       Self.AnalyseArgSlot(ACall.Args, I);
-    MDecl := ResolveMethodOverload(RT.Name, ACall.Name, ACall.Args,
+    MDecl := ResolveMethodOverload(RT, ACall.Name, ACall.Args,
       ACall.Line, ACall.Col);
     ResolveDeferredArrowArgs(ACall.Args, MDecl);
     if MDecl = nil then
@@ -17552,10 +18413,26 @@ begin
   { Inside a method, class fields shadow same-named globals.  Try the
     implicit Self.Field path when there is no match (ObjSym=nil) OR when
     the only match is not a local (SelfMemberShadows). }
-  if Self.SelfMemberShadows(ObjSym) then
+  if (QualSym = nil) and Self.SelfMemberShadows(ObjSym) then
   begin
     ACall.ImplicitBaseInfo :=
       FCurrentClass.FindField(ACall.ObjectName);
+    { Prop.M(args) with Prop a property of Self (its own or inherited), not
+      a field: the receiver-expression path, which reads the property as
+      an expression reads it (BUG-20261215-property-receiver-call-stmt:
+      "Undeclared variable 'Prop'"). }
+    if (ACall.ImplicitBaseInfo = nil) and
+       (FCurrentClass.FindProperty(ACall.ObjectName) <> nil) then
+    begin
+      RecvIdent := TIdentExpr.Create();
+      RecvIdent.Line := ACall.Line;
+      RecvIdent.Col := ACall.Col;
+      RecvIdent.Name := ACall.ObjectName;
+      ACall.ObjExpr := RecvIdent;
+      ACall.ObjectName := '';
+      Self.AnalyseMethodCall(ACall);
+      Exit;
+    end;
     if (ACall.ImplicitBaseInfo <> nil) and
        (ACall.ImplicitBaseInfo.TypeDesc.Kind = tyMetaClass) then
     begin
@@ -17597,7 +18474,7 @@ begin
       end;
       RT := TRecordTypeDesc(ACall.ImplicitBaseInfo.TypeDesc);
       if SameText(ACall.Name, 'Free') and (ACall.Args.Count = 0) and
-         (FindMethodDecl(RT.Name, 'Free') = nil) then
+         (FindMethodDecl(RT, 'Free') = nil) then
       begin
         ACall.ResolvedClassType := RT;
         ACall.ResolvedMethod    := nil;
@@ -17626,7 +18503,7 @@ begin
       FldInfo := CallField(RT, ACall.Name, ACall.Line, ACall.Col);
       if (FldInfo <> nil) and (FldInfo.TypeDesc <> nil) and
          (FldInfo.TypeDesc.Kind = tyProcedural) and
-         (FindMethodDecl(RT.Name, ACall.Name) = nil) then
+         (FindMethodDecl(RT, ACall.Name) = nil) then
       begin
         RecvIdent := TIdentExpr.Create();
         RecvIdent.Line := ACall.Line;
@@ -17639,10 +18516,10 @@ begin
         Self.AnalyseMethodCall(ACall);
         Exit;
       end;
-      HintBareEnumMethodArgs(RT.Name, ACall.Name, ACall.Args);
+      HintBareEnumMethodArgs(RT, ACall.Name, ACall.Args);
       for I := 0 to ACall.Args.Count - 1 do
         Self.AnalyseArgSlot(ACall.Args, I);
-      MDecl := ResolveMethodOverload(RT.Name, ACall.Name, ACall.Args,
+      MDecl := ResolveMethodOverload(RT, ACall.Name, ACall.Args,
         ACall.Line, ACall.Col);
       ResolveDeferredArrowArgs(ACall.Args, MDecl);
       if MDecl = nil then
@@ -17676,7 +18553,8 @@ begin
   { A bare static var receiver (FList.Add(S) inside a method of its class)
     is the one shared global under its mangled GlobalEmitName, as for an
     identifier read; the declared name bound to no symbol at all. }
-  ACall.ObjectName := StorageName(ObjSym, ACall.Line, ACall.Col);
+  ACall.ObjectName := StorageName(ObjSym, ACall.Line, ACall.Col,
+    RecvUnit <> '');
   { Metaclass-var constructor dispatch in statement position. }
   if (ObjSym.TypeDesc.Kind = tyMetaClass) and
      Self.CallsConstructor(TMetaClassTypeDesc(ObjSym.TypeDesc).BaseClass,
@@ -17730,7 +18608,7 @@ begin
   RT := TRecordTypeDesc(ObjSym.TypeDesc);
   { Free is a built-in: if Self <> nil then free(Self). No user-defined method needed. }
   if SameText(ACall.Name, 'Free') and (ACall.Args.Count = 0) and
-     (FindMethodDecl(RT.Name, 'Free') = nil) then
+     (FindMethodDecl(RT, 'Free') = nil) then
   begin
     ACall.ResolvedClassType := RT;
     ACall.ResolvedMethod    := nil;
@@ -17758,7 +18636,7 @@ begin
   FldInfo := CallField(RT, ACall.Name, ACall.Line, ACall.Col);
   if (FldInfo <> nil) and (FldInfo.TypeDesc <> nil) and
      (FldInfo.TypeDesc.Kind = tyProcedural) and
-     (FindMethodDecl(RT.Name, ACall.Name) = nil) then
+     (FindMethodDecl(RT, ACall.Name) = nil) then
   begin
     AnalyseProcTypeCallArgs(ACall.Args, TProceduralTypeDesc(FldInfo.TypeDesc),
       ACall.Name, ACall.Line, ACall.Col);
@@ -17772,11 +18650,11 @@ begin
     Exit;
   end;
 
-  HintBareEnumMethodArgs(RT.Name, ACall.Name, ACall.Args);
+  HintBareEnumMethodArgs(RT, ACall.Name, ACall.Args);
   for I := 0 to ACall.Args.Count - 1 do
     Self.AnalyseArgSlot(ACall.Args, I);
 
-  MDecl := ResolveMethodOverload(RT.Name, ACall.Name, ACall.Args,
+  MDecl := ResolveMethodOverload(RT, ACall.Name, ACall.Args,
     ACall.Line, ACall.Col);
   if MDecl = nil then
     SemanticError(
@@ -18166,7 +19044,7 @@ begin
   begin
     ArgT := Self.AnalyseExprHinted(E, AEnum);
     AExpr.Args.Items[0] := E;
-    if ArgT <> AEnum then
+    if not SameEnumeration(ArgT, AEnum) then
     begin
       Arg := '?';
       if ArgT <> nil then
@@ -18287,7 +19165,8 @@ begin
       if TryResolveBareEnumIdent(AAssign.Expr, FldInfo.TypeDesc) then
         ExprType := AAssign.Expr.ResolvedType
       else
-        ExprType := Self.AnalyseExprSlot(AAssign.Expr);
+        ExprType := Self.AnalyseValueSlot(AAssign.Expr,
+          FldInfo.TypeDesc);
       Self.CheckConstValueInRange(FldInfo.TypeDesc, AAssign.Expr,
         AAssign.Line, AAssign.Col);
       CheckValueMatches(FldInfo.TypeDesc, AAssign.Expr, ExprType, 'assignment', AAssign.Line, AAssign.Col);
@@ -18364,6 +19243,9 @@ begin
     (IsSynthetic) is its initialisation }
   if VarSym.IsTypedConst and not AAssign.IsSynthetic then
     Self.RejectConstStorageWrite(AAssign.Name, AAssign.Line, AAssign.Col);
+  { a const parameter borrows the caller's value (ADR-0150) }
+  if not AAssign.IsSynthetic then
+    Self.RejectConstParamAssign(VarSym, AAssign.Line, AAssign.Col);
 
   AAssign.Name            := VarSym.Name;  { normalise to declared casing }
   { Static (class-level) var: the assignment target is the single shared global
@@ -18441,7 +19323,8 @@ begin
   if TryResolveBareEnumIdent(AAssign.Expr, VarSym.TypeDesc) then
     ExprType := AAssign.Expr.ResolvedType
   else
-    ExprType := Self.AnalyseExprSlot(AAssign.Expr);
+    ExprType := Self.AnalyseValueSlot(AAssign.Expr,
+          VarSym.TypeDesc);
   Self.CheckConstValueInRange(VarSym.TypeDesc, AAssign.Expr,
     AAssign.Line, AAssign.Col);
   CheckValueMatches(VarSym.TypeDesc, AAssign.Expr, ExprType, 'assignment', AAssign.Line, AAssign.Col);
@@ -18486,7 +19369,7 @@ begin
     Exit;
   end;
 
-  MDecl := FindMethodDecl(ParentType.Name, ACall.Name);
+  MDecl := FindMethodDecl(ParentType, ACall.Name);
   if MDecl = nil then
   begin
     { Constructor/destructor chaining: if the parent doesn't explicitly declare
@@ -18528,7 +19411,10 @@ begin
       ArgType := Self.AnalyseListSlot(ACall.Args, I);
       { [] and constant-integer literals take the formal's open-array type }
       RetypeBracketLiteralArg(TASTExpr(ACall.Args.Items[I]), Par.ResolvedType);
-      if TASTExpr(ACall.Args.Items[I]) is TArrayLiteralExpr then
+      if not Par.IsVarParam then
+        Self.AdaptArrayConstArg(ACall.Args, I, Par.ResolvedType);
+      if (TASTExpr(ACall.Args.Items[I]) is TArrayLiteralExpr) or
+         IsArrayConstCopy(TASTExpr(ACall.Args.Items[I])) then
         ArgType := TASTExpr(ACall.Args.Items[I]).ResolvedType;
     end;
     CheckValueMatches(Par.ResolvedType, TASTExpr(ACall.Args.Items[I]), ArgType,
@@ -18693,6 +19579,9 @@ begin
   if AExpr is TIdentExpr then
     Self.RejectForCounterWrite(FTable.Lookup(TIdentExpr(AExpr).Name),
       'pass it by reference', AExpr.Line, AExpr.Col);
+  { ... and a const parameter, or a part of its own storage, is read-only }
+  Self.RejectConstParamByRef(Self.ConstParamRoot(AExpr), AExpr.Line,
+    AExpr.Col);
   { BUG-001, by-ref arm: passing a for-in loop variable to a var/out parameter
     (or a mutating built-in such as Inc/SetLength) writes the per-iteration
     copy, so the mutation never reaches the collection element.  Mirrors the
@@ -18779,9 +19668,11 @@ begin
     end
     else if E is TStringSubscriptExpr then
     begin
+      { an open array is always a parameter: only ConstParamRoot meets one }
       E := TStringSubscriptExpr(E).StrExpr;
       if (E = nil) or (E.ResolvedType = nil) or
-         not (E.ResolvedType.Kind in [tyStaticArray, tyString]) then
+         not (E.ResolvedType.Kind in [tyStaticArray, tyString,
+                                      tyOpenArray]) then
         Exit;
     end
     else
@@ -18815,6 +19706,95 @@ procedure TSemanticAnalyser.RejectConstStorageWrite(const AName: string;
 begin
   SemanticError(Format('Cannot assign to ''%s'': it is a constant', [AName]),
     ALine, ACol);
+end;
+
+function TSemanticAnalyser.ConstParamRoot(AExpr: TASTExpr): TSymbol;
+var
+  Name: string;
+begin
+  Result := nil;
+  if (AExpr is TIdentExpr) and TIdentExpr(AExpr).IsImplicitSelf then
+    Exit;
+  Name := Self.ValueStorageRoot(AExpr);
+  if Name = '' then
+    Exit;
+  Result := FTable.Lookup(Name);
+  if not Self.IsReadOnlyParam(Result) then
+    Result := nil;
+end;
+
+function TSemanticAnalyser.IsReadOnlyParam(ASym: TSymbol): Boolean;
+begin
+  Result := (ASym <> nil) and
+    ((ASym.IsConstParam and (ASym.Kind = skParameter)) or
+     ASym.IsCapturedConstParam);
+end;
+
+procedure TSemanticAnalyser.NoteCapturableConstParams(AThunk: TMethodDecl);
+var
+  D:     TMethodDecl;
+  Names: TStringList;
+  I:     Int;
+
+  procedure Consider(const AName: string);
+  begin
+    if (Names.IndexOf(AName) < 0) and
+       Self.IsReadOnlyParam(FTable.Lookup(AName)) then
+      Names.Add(AName);
+  end;
+
+begin
+  Names := TStringList.Create();
+  Names.CaseSensitive := False;
+  { the enclosing routines, innermost first; a name is taken only when the
+    symbol it resolves to here is read-only, so a local that shadows an
+    outer const parameter is not }
+  D := FCurrentEnclosingDecl;
+  if D = nil then
+    D := FCurrentMethodDecl;
+  while D <> nil do
+  begin
+    for I := 0 to D.Params.Count - 1 do
+      Consider(TMethodParam(D.Params.Items[I]).ParamName);
+    { a literal inside a literal: the outer thunk's captured const params }
+    if D.ConstParamNames <> nil then
+      for I := 0 to D.ConstParamNames.Count - 1 do
+        Consider(D.ConstParamNames.Strings[I]);
+    D := D.EnclosingDecl;
+  end;
+  if (FCurrentMethodDecl <> nil) and
+     (FCurrentMethodDecl <> FCurrentEnclosingDecl) then
+    for I := 0 to FCurrentMethodDecl.Params.Count - 1 do
+      Consider(TMethodParam(FCurrentMethodDecl.Params.Items[I]).ParamName);
+  if Names.Count > 0 then
+    AThunk.ConstParamNames := Names
+  else
+    Names.Free();
+end;
+
+function TSemanticAnalyser.FieldWriteReachesShared(AAssign: TFieldAssignment;
+  AFld: TFieldInfo): Boolean;
+begin
+  Result := (AAssign.PropIndexExpr <> nil) and (AFld <> nil) and
+    (AFld.TypeDesc <> nil) and
+    (AFld.TypeDesc.Kind in [tyDynArray, tyClass, tyInterface]);
+end;
+
+procedure TSemanticAnalyser.RejectConstParamAssign(ASym: TSymbol;
+  ALine, ACol: Int);
+begin
+  if Self.IsReadOnlyParam(ASym) then
+    SemanticError(Format('Cannot assign to const parameter ''%s''',
+      [ASym.Name]), ALine, ACol);
+end;
+
+procedure TSemanticAnalyser.RejectConstParamByRef(ASym: TSymbol;
+  ALine, ACol: Int);
+begin
+  if Self.IsReadOnlyParam(ASym) then
+    SemanticError(Format('Cannot pass const parameter ''%s'' as a var or ' +
+      'out argument, or to a built-in that modifies it: it is read-only',
+      [ASym.Name]), ALine, ACol);
 end;
 
 { BUG-029: L[I] := V on a static-array or string loop variable, or on a
@@ -18902,6 +19882,7 @@ begin
     Info.IsOpenArray := Par.IsOpenArray;
     if (Par.DefaultValue <> nil) or Par.HasDefault then
       Info.DefaultParam := Par;
+    Info.DeclUnit := FCurrentUnitName;
     if (not Info.IsOpenArray) and (StrPos('<', Info.TypeName) < 0) then
       Info.TypeDesc := LookupDeclaredType(Info.TypeName);
     Result.Add(Info);
@@ -18955,7 +19936,7 @@ begin
       Par.ResolvedType := Self.ResolveIntfParam(Info);
     FXrefSuspended := FXrefSuspended + 1;
     try
-      AnalyseDefaultValueExpr(Par, AName, ALine, ACol);
+      Self.AnalyseDefaultInDeclUnit(Par, Info.DeclUnit, AName, ALine, ACol);
     finally
       FXrefSuspended := FXrefSuspended - 1;
     end;
@@ -19087,6 +20068,8 @@ begin
     ParT := Self.ResolveIntfParam(Info);
     if ParT = nil then
       Continue;
+    if not Info.IsVar then
+      Self.AdaptArrayConstArg(AArgs, I, ParT);
     Slot := TASTExpr(AArgs.Items[I]);
     RetypeBracketLiteralArg(Slot, ParT);
     { an open-array literal through an interface dispatch is built as a
@@ -19138,7 +20121,7 @@ begin
       ACall.Line, ACall.Col);
 
   ParentType := FCurrentClass.Parent;
-  MDecl := FindMethodDecl(ParentType.Name, ACall.Name);
+  MDecl := FindMethodDecl(ParentType, ACall.Name);
   if MDecl = nil then
     SemanticError(
       Format('Parent class ''%s'' has no method ''%s''',
@@ -19175,7 +20158,10 @@ begin
       ArgType := Self.AnalyseListSlot(ACall.Args, I);
       { [] and constant-integer literals take the formal's open-array type }
       RetypeBracketLiteralArg(TASTExpr(ACall.Args.Items[I]), Par.ResolvedType);
-      if TASTExpr(ACall.Args.Items[I]) is TArrayLiteralExpr then
+      if not Par.IsVarParam then
+        Self.AdaptArrayConstArg(ACall.Args, I, Par.ResolvedType);
+      if (TASTExpr(ACall.Args.Items[I]) is TArrayLiteralExpr) or
+         IsArrayConstCopy(TASTExpr(ACall.Args.Items[I])) then
         ArgType := TASTExpr(ACall.Args.Items[I]).ResolvedType;
     end;
     CheckValueMatches(Par.ResolvedType, TASTExpr(ACall.Args.Items[I]), ArgType,
@@ -19309,10 +20295,10 @@ begin
       AAssign.Line, AAssign.Col);
     Exit;
   end;
-  IdxType := Self.AnalyseExprSlot(AAssign.PropIndexExpr);
+  IdxType := Self.AnalyseArrayIndex(AAssign.PropIndexExpr, AFieldType);
   if not IdxType.IsArrayIndex() then
     SemanticError('Array index must be an ordinal type', AAssign.Line, AAssign.Col);
-  Self.CheckConstArrayIndexInRange(AAssign.PropIndexExpr, AFieldType,
+  Self.CheckArrayIndex(AAssign.PropIndexExpr, AFieldType,
     AAssign.FieldName, AAssign.Line, AAssign.Col);
   AAssign.PropIndexExpr := Self.CheckedIndex(AAssign.PropIndexExpr, AFieldType, '');
   { Hint a bracket set literal against the element set type — a plain-variable
@@ -19382,12 +20368,11 @@ begin
   AAssign.PropWriteInfo     := DefProp;
   AAssign.PropOwnerType     := PropAccessorOwnerDesc(DefRT, DefProp.WriteMethod).Name;
   AAssign.PropOwnerDesc := PropAccessorOwnerDesc(DefRT, DefProp.WriteMethod);
-  AAssign.PropAccessorVSlot := PropAccessorVSlot(DefRT.Name, DefProp.WriteMethod);
-  IdxType := Self.AnalyseExprSlot(AAssign.PropIndexExpr);
-  if DefProp.IndexTypeDesc <> nil then
-    CheckTypesMatch(DefProp.IndexTypeDesc, IdxType, 'default property index',
-      AAssign.Line, AAssign.Col);
-  ValType := Self.AnalyseExprSlot(AAssign.Expr);
+  AAssign.PropAccessorVSlot := PropAccessorVSlot(DefRT, DefProp.WriteMethod);
+  Self.AnalysePropIndex(AAssign.PropIndexExpr, DefProp, AAssign.Line,
+    AAssign.Col);
+  ValType := Self.AnalyseValueSlot(AAssign.Expr,
+          DefProp.TypeDesc);
   CheckValueMatches(DefProp.TypeDesc, AAssign.Expr, ValType, 'default property assignment',
     AAssign.Line, AAssign.Col);
   AAssign.SetterCall := BuildSetterCall(AAssign.ObjExpr, DefProp,
@@ -19407,7 +20392,17 @@ var
   ObjType:  TTypeDesc;
   ForInRoot: string;
   VarSym:   TSymbol;
+  Qualified: Boolean;
 begin
+  { Unit.V.F := X, Unit.TFoo.StaticVar := X }
+  RecSym := Self.QualifiedRecvSym(AAssign.ObjExpr);
+  Qualified := RecSym <> nil;
+  if Qualified then
+  begin
+    AAssign.RecordName := RecSym.Name;
+    AAssign.ObjExpr.Free();
+    AAssign.ObjExpr := nil;
+  end;
   { ObjExpr path: receiver is an arbitrary expression (e.g. typecast result) }
   if AAssign.ObjExpr <> nil then
   begin
@@ -19479,7 +20474,8 @@ begin
               Format('Indexed property ''%s'' requires an index expression',
                 [AAssign.FieldName]),
               AAssign.Line, AAssign.Col);
-          Self.AnalyseExprSlot(AAssign.PropIndexExpr);
+          Self.AnalysePropIndex(AAssign.PropIndexExpr, PropInfo, AAssign.Line,
+            AAssign.Col);
         end;
         if (ObjType.Kind = tyRecord) and
            Self.IsRecordTemporary(AAssign.ObjExpr) then
@@ -19493,8 +20489,9 @@ begin
           PropAccessorOwnerDesc(RT, PropInfo.WriteMethod).Name;
         AAssign.PropOwnerDesc := PropAccessorOwnerDesc(RT, PropInfo.WriteMethod);
         AAssign.PropAccessorVSlot :=
-          PropAccessorVSlot(RT.Name, PropInfo.WriteMethod);
-        ExprType := Self.AnalyseExprSlot(AAssign.Expr);
+          PropAccessorVSlot(RT, PropInfo.WriteMethod);
+        ExprType := Self.AnalyseValueSlot(AAssign.Expr,
+          PropInfo.TypeDesc);
         CheckValueMatches(PropInfo.TypeDesc, AAssign.Expr, ExprType, 'property assignment',
           AAssign.Line, AAssign.Col);
         AAssign.SetterCall := BuildSetterCall(AAssign.ObjExpr, PropInfo,
@@ -19522,6 +20519,11 @@ begin
         Format('Cannot assign to field ''%s'' of a temporary ''%s'' record ' +
           '(a call result or getter read): the write would be lost',
           [AAssign.FieldName, ObjType.Name]), AAssign.Line, AAssign.Col);
+    { R.Inner.X := V, R.SA[I] := V with R a const record parameter }
+    if (ObjType.Kind = tyRecord) and
+       not Self.FieldWriteReachesShared(AAssign, FldInfo) then
+      Self.RejectConstParamAssign(Self.ConstParamRoot(AAssign.ObjExpr),
+        AAssign.Line, AAssign.Col);
     AAssign.IsClassAccess := ObjType.Kind = tyClass;
     AAssign.FieldInfo     := FldInfo;
     if TryAnalyseFieldElemWrite(AAssign, FldInfo.TypeDesc) then
@@ -19529,11 +20531,14 @@ begin
     Self.AnalyseFieldStoreValue(AAssign, FldInfo.TypeDesc);
     Exit;
   end;
-  RecSym := FTable.Lookup(AAssign.RecordName);
-  { inside a method a record / class field shadows a same-named global, as
-    for a bare identifier: R.N := 5 wrote the global R }
-  if FieldShadowsGlobal(AAssign.RecordName, RecSym) then
-    RecSym := nil;
+  if not Qualified then
+  begin
+    RecSym := FTable.Lookup(AAssign.RecordName);
+    { inside a method a record / class field shadows a same-named global, as
+      for a bare identifier: R.N := 5 wrote the global R }
+    if FieldShadowsGlobal(AAssign.RecordName, RecSym) then
+      RecSym := nil;
+  end;
   { TTally<Int>.Total := V: a generic instance named only here }
   if (RecSym = nil) and (StrPos('<', AAssign.RecordName) >= 0) and
      (FindTypeOrInstantiate(AAssign.RecordName) <> nil) then
@@ -19593,15 +20598,17 @@ begin
                   Format('Indexed property ''%s'' requires an index expression',
                     [AAssign.FieldName]),
                   AAssign.Line, AAssign.Col);
-              Self.AnalyseExprSlot(AAssign.PropIndexExpr);
+              Self.AnalysePropIndex(AAssign.PropIndexExpr, PropInfo, AAssign.Line,
+                AAssign.Col);
             end;
             AAssign.PropWriteInfo := PropInfo;
             AAssign.PropOwnerType :=
               PropAccessorOwnerDesc(RT, PropInfo.WriteMethod).Name;
             AAssign.PropOwnerDesc := PropAccessorOwnerDesc(RT, PropInfo.WriteMethod);
             AAssign.PropAccessorVSlot :=
-              PropAccessorVSlot(RT.Name, PropInfo.WriteMethod);
-            ExprType := Self.AnalyseExprSlot(AAssign.Expr);
+              PropAccessorVSlot(RT, PropInfo.WriteMethod);
+            ExprType := Self.AnalyseValueSlot(AAssign.Expr,
+          PropInfo.TypeDesc);
             CheckValueMatches(PropInfo.TypeDesc, AAssign.Expr, ExprType, 'property assignment',
               AAssign.Line, AAssign.Col);
             if BaseType.Kind in [tyClass, tyRecord] then
@@ -19654,10 +20661,7 @@ begin
     'StaticVar := V' form a static method writes. }
   if RecSym.Kind = skType then
   begin
-    VarSym := FTable.Lookup(AAssign.RecordName + '.' + AAssign.FieldName);
-    { TCnt<Int>.Count := V: the instance's key is its canonical name }
-    if (VarSym = nil) and (RecSym.TypeDesc <> nil) then
-      VarSym := FTable.Lookup(RecSym.TypeDesc.Name + '.' + AAssign.FieldName);
+    VarSym := Self.InheritedMember(RecSym.TypeDesc, AAssign.FieldName);
     if (VarSym <> nil) and (VarSym.Kind = skVariable) and VarSym.IsClassVar then
     begin
       AssertStaticVarVisible(VarSym.Visibility, VarSym.OwningUnit,
@@ -19689,7 +20693,8 @@ begin
         Exit;
       end;
       ResolveDiamond(AAssign.Expr, VarSym.TypeDesc);
-      ExprType := Self.AnalyseExprSlot(AAssign.Expr);
+      ExprType := Self.AnalyseValueSlot(AAssign.Expr,
+          VarSym.TypeDesc);
       Self.CheckConstValueInRange(VarSym.TypeDesc, AAssign.Expr,
         AAssign.Line, AAssign.Col);
       CheckValueMatches(VarSym.TypeDesc, AAssign.Expr, ExprType, 'static var assignment',
@@ -19732,7 +20737,8 @@ begin
   if RecSym.IsTypedConst then
     Self.RejectConstStorageWrite(RecSym.Name, AAssign.Line, AAssign.Col);
 
-  AAssign.RecordName    := StorageName(RecSym, AAssign.Line, AAssign.Col);
+  AAssign.RecordName    := StorageName(RecSym, AAssign.Line, AAssign.Col,
+    Qualified);
   AAssign.IsClassAccess := RecSym.TypeDesc.Kind = tyClass;
   AAssign.IsGlobal      := RecSym.IsGlobal;
   { Treat value record/array params as by-reference at the ABI level. }
@@ -19773,15 +20779,17 @@ begin
               Format('Indexed property ''%s'' requires an index expression',
                 [AAssign.FieldName]),
               AAssign.Line, AAssign.Col);
-          Self.AnalyseExprSlot(AAssign.PropIndexExpr);
+          Self.AnalysePropIndex(AAssign.PropIndexExpr, PropInfo, AAssign.Line,
+            AAssign.Col);
         end;
         AAssign.PropWriteInfo := PropInfo;
         AAssign.PropOwnerType :=
           PropAccessorOwnerDesc(RT, PropInfo.WriteMethod).Name;
         AAssign.PropOwnerDesc := PropAccessorOwnerDesc(RT, PropInfo.WriteMethod);
         AAssign.PropAccessorVSlot :=
-          PropAccessorVSlot(RT.Name, PropInfo.WriteMethod);
-        ExprType := Self.AnalyseExprSlot(AAssign.Expr);
+          PropAccessorVSlot(RT, PropInfo.WriteMethod);
+        ExprType := Self.AnalyseValueSlot(AAssign.Expr,
+          PropInfo.TypeDesc);
         CheckValueMatches(PropInfo.TypeDesc, AAssign.Expr, ExprType, 'property assignment',
           AAssign.Line, AAssign.Col);
         if RecSym.TypeDesc.Kind in [tyClass, tyRecord] then
@@ -19809,6 +20817,11 @@ begin
                          FldInfo.DeclaringType, AAssign.FieldName,
                          AAssign.Line, AAssign.Col);
 
+  { R.X := V with R a const record parameter (ADR-0150); through a const
+    class reference the object stays writable }
+  if (RecSym.TypeDesc.Kind = tyRecord) and
+     not Self.FieldWriteReachesShared(AAssign, FldInfo) then
+    Self.RejectConstParamAssign(RecSym, AAssign.Line, AAssign.Col);
   AAssign.FieldInfo := FldInfo;
   if TryAnalyseFieldElemWrite(AAssign, FldInfo.TypeDesc) then
     Exit;
@@ -19841,7 +20854,8 @@ begin
   if TryResolveBareEnumIdent(AAssign.Expr, ATarget) then
     ExprType := AAssign.Expr.ResolvedType
   else
-    ExprType := Self.AnalyseExprSlot(AAssign.Expr);
+    ExprType := Self.AnalyseValueSlot(AAssign.Expr,
+          ATarget);
   Self.CheckConstValueInRange(ATarget, AAssign.Expr, AAssign.Line, AAssign.Col);
   CheckValueMatches(ATarget, AAssign.Expr, ExprType, 'field assignment', AAssign.Line, AAssign.Col);
 end;
@@ -19850,6 +20864,7 @@ function TSemanticAnalyser.MangleTypeCode(AType: TTypeDesc;
   AVarParam: Boolean): string;
 var
   Base: string;
+  Own:  string;
   PT:   TPointerTypeDesc;
   SA:   TStaticArrayTypeDesc;
 begin
@@ -19857,6 +20872,10 @@ begin
   begin
     Exit('?');
   end;
+  { a local type by its key: 'P(R: TRec)' of two TRecs are two overloads }
+  Own := AType.LocalKey;
+  if Own = '' then
+    Own := AType.Name;
   case AType.Kind of
     tyInteger:  Base := 'i';
     tyInt64:    Base := 'l';
@@ -19871,10 +20890,10 @@ begin
     tySingle:   Base := 's';
     tyString:   Base := 'S';
     tyPChar:    Base := 'C';
-    tyEnum:     Base := 'E' + AType.Name;
-    tyRecord:   Base := 'R' + AType.Name;
+    tyEnum:     Base := 'E' + Own;
+    tyRecord:   Base := 'R' + Own;
     tyClass:    Base := 'K' + AType.Name;
-    tyInterface:Base := 'I' + AType.Name;
+    tyInterface:Base := 'I' + Own;
     tyPointer:
       begin
         PT := TPointerTypeDesc(AType);
@@ -19885,8 +20904,8 @@ begin
       end;
     tyOpenArray: Base := 'A' + MangleTypeCode(
                           TOpenArrayTypeDesc(AType).ElementType, False);
-    tySet:       Base := 'T' + AType.Name;
-    tyProcedural:Base := 'F' + AType.Name;
+    tySet:       Base := 'T' + Own;
+    tyProcedural:Base := 'F' + Own;
     { Array types are structural -- two declared names of one shape are the
       same type, and the descriptor's name is the shape ('array[0..1] of
       Integer', not label-safe) -- so the code spells the shape.  A negative
@@ -20069,6 +21088,33 @@ begin
          ParamList(AImpl), ResultText(AImpl)]),
       AImpl.Line, AImpl.Col);
   end;
+  CheckImplParamNames(AImpl, ADecl);
+end;
+
+{ The parameter names are part of what an implementation repeats (ADR-0120;
+  FPC: "function header doesn't match forward : var name changes"): two
+  same-typed parameters swapped between declaration and implementation pass
+  every type check, and callers read the declaration's names (GH #289). }
+procedure TSemanticAnalyser.CheckImplParamNames(AImpl, ADecl: TMethodDecl);
+var
+  I: Int;
+  QualName, ImplName, DeclName: string;
+begin
+  if AImpl.Params.Count <> ADecl.Params.Count then Exit;
+  for I := 0 to AImpl.Params.Count - 1 do
+  begin
+    ImplName := TMethodParam(AImpl.Params.Items[I]).ParamName;
+    DeclName := TMethodParam(ADecl.Params.Items[I]).ParamName;
+    if SameText(ImplName, DeclName) then Continue;
+    QualName := AImpl.Name;
+    if AImpl.OwnerTypeName <> '' then
+      QualName := AImpl.OwnerTypeName + '.' + QualName;
+    SemanticError(
+      Format('Implementation of ''%s'' does not match its declaration at ' +
+        'line %d: parameter %d is declared as ''%s'', implemented as ''%s''',
+        [QualName, ADecl.Line, I + 1, DeclName, ImplName]),
+      AImpl.Line, AImpl.Col);
+  end;
 end;
 
 { The generic form of CheckImplMatchesDecl: a generic method's parameters
@@ -20099,11 +21145,14 @@ end;
 
 procedure TSemanticAnalyser.ReportImplSpellingMismatch(AImpl,
   ADecl: TMethodDecl);
+var
+  QualName: string;
 
   function Spelled(AM: TMethodDecl): string;
   var
     I: Int;
     P: TMethodParam;
+    TP: string;
   begin
     Result := '';
     for I := 0 to AM.Params.Count - 1 do
@@ -20122,16 +21171,29 @@ procedure TSemanticAnalyser.ReportImplSpellingMismatch(AImpl,
       Result := Result + P.TypeName;
     end;
     Result := '(' + Result + ')';
+    if AM.TypeParams <> nil then
+    begin
+      TP := '';
+      for I := 0 to AM.TypeParams.Count - 1 do
+      begin
+        if I > 0 then
+          TP := TP + ', ';
+        TP := TP + AM.TypeParams.Strings[I];
+      end;
+      Result := '<' + TP + '>' + Result;
+    end;
     if AM.ReturnTypeName <> '' then
       Result := Result + ': ' + AM.ReturnTypeName;
   end;
 
 begin
+  QualName := AImpl.Name;
+  if AImpl.OwnerTypeName <> '' then
+    QualName := AImpl.OwnerTypeName + '.' + QualName;
   SemanticError(
-    Format('Implementation of ''%s.%s'' does not match its declaration at ' +
+    Format('Implementation of ''%s'' does not match its declaration at ' +
       'line %d: declared %s, implemented %s',
-      [AImpl.OwnerTypeName, AImpl.Name, ADecl.Line, Spelled(ADecl),
-       Spelled(AImpl)]),
+      [QualName, ADecl.Line, Spelled(ADecl), Spelled(AImpl)]),
     AImpl.Line, AImpl.Col);
 end;
 
@@ -20257,16 +21319,30 @@ begin
           (APar.DefaultValue is TStringLiteral) or
           (APar.DefaultValue is TNilLiteral)    or
           (APar.DefaultValue is TIdentExpr)     or
+          (APar.DefaultValue is TFieldAccessExpr) or
           { a negated number: -1, -0.5, -K }
           ((APar.DefaultValue is TNegExpr) and
            ((TNegExpr(APar.DefaultValue).Expr is TIntLiteral) or
             (TNegExpr(APar.DefaultValue).Expr is TFloatLiteral) or
-            (TNegExpr(APar.DefaultValue).Expr is TIdentExpr)))) then
+            (TNegExpr(APar.DefaultValue).Expr is TIdentExpr) or
+            (TNegExpr(APar.DefaultValue).Expr is TFieldAccessExpr)))) then
     SemanticError(
       Format('Default value for parameter ''%s'' must be a literal or named constant',
         [APar.ParamName]),
       ALine, ACol);
-  T := Self.AnalyseExprSlot(APar.DefaultValue);
+  if TryResolveBareEnumIdent(APar.DefaultValue, APar.ResolvedType) then
+    T := APar.DefaultValue.ResolvedType
+  else
+    T := Self.AnalyseExprSlot(APar.DefaultValue);
+  if ((APar.DefaultValue is TFieldAccessExpr) and
+      not Self.IsConstMember(APar.DefaultValue)) or
+     ((APar.DefaultValue is TNegExpr) and
+      (TNegExpr(APar.DefaultValue).Expr is TFieldAccessExpr) and
+      not Self.IsConstMember(TNegExpr(APar.DefaultValue).Expr)) then
+    SemanticError(
+      Format('Default value for parameter ''%s'' must be a constant expression',
+        [APar.ParamName]),
+      ALine, ACol);
   if (APar.DefaultValue is TNegExpr) and
      (TNegExpr(APar.DefaultValue).Expr is TIdentExpr) and
      not TIdentExpr(TNegExpr(APar.DefaultValue).Expr).IsConstant then
@@ -20285,6 +21361,33 @@ begin
     ALine, ACol);
   Self.CheckConstValueInRange(APar.ResolvedType, APar.DefaultValue,
     ALine, ACol);
+end;
+
+procedure TSemanticAnalyser.AnalyseDefaultInDeclUnit(APar: TMethodParam;
+  const ADeclUnit, AContext: string; ALine, ACol: Int);
+var
+  Viewed, Hidden: Boolean;
+begin
+  { Only the first call that omits the argument analyses the default; the
+    resolved node is then cloned at every call site.  Analysed in the
+    calling unit's scope it failed when that unit did not use the
+    constant's unit, and took a same-named constant of the caller's
+    instead (BUG-20261214-default-param-caller-scope).  The program and
+    the unit being analysed need no view. }
+  if (APar.DefaultValue = nil) or (APar.DefaultValue.ResolvedType <> nil) then
+    Exit;
+  Viewed := False;
+  if (ADeclUnit <> '') and not SameText(ADeclUnit, FCurrentUnitName) then
+    Viewed := Self.EnterGenericView(ADeclUnit, ADeclUnit, True, Hidden);
+  if Viewed then
+    TGenericViewFrame(FGenericViews.Items[FGenericViews.Count - 1]).AtCallSite :=
+      True;
+  try
+    Self.AnalyseDefaultValueExpr(APar, AContext, ALine, ACol);
+  finally
+    if Viewed then
+      Self.LeaveGenericView();
+  end;
 end;
 
 procedure TSemanticAnalyser.AnalyseDefaultSetLiteral(APar: TMethodParam;
@@ -20315,7 +21418,8 @@ begin
   for I := 0 to AExpr.Elements.Count - 1 do
   begin
     Elem := TASTExpr(AExpr.Elements.Items[I]);
-    if (Elem is TIdentExpr) and not TIdentExpr(Elem).IsConstant then
+    if ((Elem is TIdentExpr) and not TIdentExpr(Elem).IsConstant) or
+       ((Elem is TFieldAccessExpr) and not Self.IsConstMember(Elem)) then
       SemanticError(
         Format('Default value for parameter ''%s'' must be a set of constants',
           [APar.ParamName]), ALine, ACol);
@@ -20326,7 +21430,7 @@ end;
 function TSemanticAnalyser.IsDefaultSetConstNode(AExpr: TASTExpr): Boolean;
 begin
   Result := (AExpr is TIntLiteral) or (AExpr is TStringLiteral) or
-            (AExpr is TIdentExpr) or
+            (AExpr is TIdentExpr) or (AExpr is TFieldAccessExpr) or
             ((AExpr is TNegExpr) and (TNegExpr(AExpr).Expr is TIntLiteral));
 end;
 
@@ -20337,6 +21441,7 @@ var
   SLit: TStringLiteral;
   Ident: TIdentExpr;
   SrcId: TIdentExpr;
+  Member: TFieldAccessExpr;
   NegE:  TNegExpr;
   ALit:  TArrayLiteralExpr;
   SRng:  TSetRangeExpr;
@@ -20392,6 +21497,21 @@ begin
     Ident.Col         := SrcId.Col;
     Ident.ResolvedType := SrcId.ResolvedType;
     Result := Ident;
+  end
+  else if ASrc is TFieldAccessExpr then
+  begin
+    { TEnum.Member, TFoo.Max: a constant, so only its value is carried }
+    Member := TFieldAccessExpr.Create();
+    Member.RecordName    := TFieldAccessExpr(ASrc).RecordName;
+    Member.FieldName     := TFieldAccessExpr(ASrc).FieldName;
+    Member.QualifierUnit := TFieldAccessExpr(ASrc).QualifierUnit;
+    Member.IsConstant    := TFieldAccessExpr(ASrc).IsConstant;
+    Member.ConstValue    := TFieldAccessExpr(ASrc).ConstValue;
+    Member.ConstString   := TFieldAccessExpr(ASrc).ConstString;
+    Member.Line          := ASrc.Line;
+    Member.Col           := ASrc.Col;
+    Member.ResolvedType  := ASrc.ResolvedType;
+    Result := Member;
   end
   else if ASrc is TNegExpr then
   begin
@@ -20473,7 +21593,7 @@ begin
 end;
 
 procedure TSemanticAnalyser.AppendDefaultArg(AArgs: TObjectList;
-  Par: TMethodParam; const AContext: string; ALine, ACol: Int);
+  Par: TMethodParam; const AContext, ADeclUnit: string; ALine, ACol: Int);
 begin
   if Par.DefaultValue = nil then
     SemanticError(
@@ -20481,7 +21601,7 @@ begin
         [Par.ParamName, AContext]), ALine, ACol);
   FXrefSuspended := FXrefSuspended + 1;
   try
-    AnalyseDefaultValueExpr(Par, AContext, ALine, ACol);
+    Self.AnalyseDefaultInDeclUnit(Par, ADeclUnit, AContext, ALine, ACol);
   finally
     FXrefSuspended := FXrefSuspended - 1;
   end;
@@ -20492,10 +21612,14 @@ procedure TSemanticAnalyser.AppendDefaultArgs(AArgs: TObjectList;
   ADecl: TMethodDecl; const AContext: string; ALine, ACol: Int);
 var
   I: Int;
+  DeclUnit: string;
 begin
   if ADecl = nil then Exit;
+  DeclUnit := ADecl.VisibilityUnit;
+  if DeclUnit = '' then
+    DeclUnit := ADecl.OwningUnit;
   for I := AArgs.Count to ADecl.Params.Count - 1 do
-    AppendDefaultArg(AArgs, TMethodParam(ADecl.Params.Items[I]), AContext,
+    AppendDefaultArg(AArgs, TMethodParam(ADecl.Params.Items[I]), AContext, DeclUnit,
       ALine, ACol);
 end;
 
@@ -20537,8 +21661,13 @@ begin
   if AMDecl.Params.Count < N then
     N := AMDecl.Params.Count;
   for I := 0 to N - 1 do
+  begin
     RetypeBracketLiteralArg(TASTExpr(AArgs.Items[I]),
       TMethodParam(AMDecl.Params.Items[I]).ResolvedType);
+    if not TMethodParam(AMDecl.Params.Items[I]).IsVarParam then
+      Self.AdaptArrayConstArg(AArgs, I,
+        TMethodParam(AMDecl.Params.Items[I]).ResolvedType);
+  end;
 end;
 
 function TSemanticAnalyser.LiteralHasRange(AExpr: TArrayLiteralExpr): Boolean;
@@ -20668,8 +21797,8 @@ begin
      not SameText(TOpenArrayTypeDesc(AParamType).ElementType.Name, 'TVarRec') and
      not ((AArg.ResolvedType <> nil) and
           (AArg.ResolvedType.Kind = tyOpenArray) and
-          (TOpenArrayTypeDesc(AArg.ResolvedType).ElementType =
-           TOpenArrayTypeDesc(AParamType).ElementType)) then
+          SameType(TOpenArrayTypeDesc(AArg.ResolvedType).ElementType,
+            TOpenArrayTypeDesc(AParamType).ElementType)) then
     Self.AnalyseArrayLiteralAs(TArrayLiteralExpr(AArg), AParamType, True);
   { (an already-typed literal skipped the retyping above) }
   if (AParamType.Kind = tyOpenArray) and
@@ -20861,6 +21990,10 @@ begin
         TASTExpr(TArrayLiteralExpr(AArgExpr).Elements.Items[I]));
     Exit;
   end;
+  { copying an array constant into a dynamic array costs more than passing
+    it as an open array, which copies nothing }
+  if Self.ArrayConstConverts(AParam, AArgExpr) then
+    Exit(1);
   { An enum argument reaches an integer formal through the enum/integer
     ordinal crossover, and ranks as the signed 4-byte ordinal it is stored
     as, so F(Int32) beats F(Int64) and F(UInt32) for it (GH #268: without
@@ -20946,8 +22079,8 @@ begin
       Result := 2
     else if TSetTypeDesc(AParam).BaseType.Kind in [tyByte, tyBoolean] then
       Result := 2
-    else if TSetTypeDesc(AParam).BaseType =
-            SetLiteralBaseEnum(TArrayLiteralExpr(AArgExpr)) then
+    else if SameEnumeration(TSetTypeDesc(AParam).BaseType,
+              SetLiteralBaseEnum(TArrayLiteralExpr(AArgExpr))) then
       Result := 2;
     Exit;
   end;
@@ -21003,8 +22136,8 @@ begin
      not SameText(TOpenArrayTypeDesc(AParam).ElementType.Name, 'TVarRec') and
      not LiteralHasRange(TArrayLiteralExpr(AArgExpr)) and
      not ((AArg <> nil) and (AArg.Kind = tyOpenArray) and
-          (TOpenArrayTypeDesc(AArg).ElementType =
-           TOpenArrayTypeDesc(AParam).ElementType)) then
+          SameType(TOpenArrayTypeDesc(AArg).ElementType,
+            TOpenArrayTypeDesc(AParam).ElementType)) then
   begin
     if Self.LiteralNarrowsVariable(TOpenArrayTypeDesc(AParam).ElementType,
          TArrayLiteralExpr(AArgExpr)) then
@@ -21044,25 +22177,33 @@ begin
   { Same-kind, same-name, structurally identical types count as exact —
     catches multiple TOpenArrayTypeDesc instances over the same element. }
   if (AParam.Kind = tyOpenArray) and (AArg.Kind = tyOpenArray) and
-     (TOpenArrayTypeDesc(AParam).ElementType =
-      TOpenArrayTypeDesc(AArg).ElementType) then
+     SameType(TOpenArrayTypeDesc(AParam).ElementType,
+       TOpenArrayTypeDesc(AArg).ElementType) then
   begin
     Exit(2);
   end;
   { Static array coerced to open-array: widening match (score 1) }
   if (AParam.Kind = tyOpenArray) and (AArg.Kind = tyStaticArray) and
-     (TOpenArrayTypeDesc(AParam).ElementType =
-      TStaticArrayTypeDesc(AArg).ElementType) then
+     SameType(TOpenArrayTypeDesc(AParam).ElementType,
+       TStaticArrayTypeDesc(AArg).ElementType) then
   begin
     Exit(1);
   end;
   { Dynamic array coerced to open-array: widening match (score 1).  A dynamic
     array passes its (data ptr, high) to an open-array formal. }
   if (AParam.Kind = tyOpenArray) and (AArg.Kind = tyDynArray) and
-     (TOpenArrayTypeDesc(AParam).ElementType =
-      TDynArrayTypeDesc(AArg).ElementType) then
+     SameType(TOpenArrayTypeDesc(AParam).ElementType,
+       TDynArrayTypeDesc(AArg).ElementType) then
   begin
     Exit(1);
+  end;
+  { A subrange of the same enumeration is a conversion: the overload for the
+    argument's own type wins.  Another enumeration does not match. }
+  if (AParam.Kind = tyEnum) and (AArg.Kind = tyEnum) then
+  begin
+    if SameEnumeration(AParam, AArg) then
+      Exit(1);
+    Exit(0);
   end;
   { Same numeric kind = exact match (same kind, just possibly different
     descriptor instance). }
@@ -21100,6 +22241,9 @@ begin
   if (AParam.Kind = tyOpenArray) and (AArgExpr is TArrayLiteralExpr) and
      Self.LiteralHasRange(TArrayLiteralExpr(AArgExpr)) then
     Exit(1);
+  { an array constant copied into a dynamic-array parameter }
+  if Self.ArrayConstConverts(AParam, AArgExpr) then
+    Exit(1);
   { Fall-through: probe full assignability via CheckTypesMatch.  This
     covers nil-literal, class subtypes, untyped-Pointer compatibility,
     enum/integer crossover, procedural-type signature compatibility,
@@ -21134,8 +22278,9 @@ begin
          (ArgMatchScore(Par.ResolvedType, Arg.ResolvedType, Arg) = 0) then
         SemanticError(
           Format('Type mismatch in argument %d of ''%s'': expected ''%s'' '
-                 + 'but got ''%s''',
-            [J + 1, AName, Par.ResolvedType.Name, Arg.ResolvedType.Name]),
+                 + 'but got ''%s''%s',
+            [J + 1, AName, Par.ResolvedType.Name, Arg.ResolvedType.Name,
+             StaticToDynArrayHint(Par.ResolvedType, Arg.ResolvedType)]),
           ALine, ACol);
     end;
   end;
@@ -21619,6 +22764,11 @@ begin
   else
     SrcType := Self.AnalyseExprHinted(Slot,
       TDynArrayTypeDesc(ArrType).ElementType);
+  if Self.ArrayConstConverts(ArrType, Slot) then
+  begin
+    Self.AdaptArrayConst(Slot, ArrType);
+    SrcType := ArrType;
+  end;
   if not DynArrayTypesMatch(SrcType, ArrType) then
   begin
     { an element: insert the literal [X], which checks X as an assignment
@@ -21714,18 +22864,18 @@ begin
       (Sym.IsGlobal) or
       not (Sym.Kind in [skVariable, skParameter, skVarParameter])) then
   begin
-    MDecl := FindMethodDecl(BareOwner.Name, ACall.Name);
+    MDecl := FindMethodDecl(BareOwner, ACall.Name);
     if MDecl <> nil then
     begin
       { Analyse args first so overload resolution can score by type
         ('->' lambda args are deferred and scored by shape — Phase 9b). }
-      HintBareEnumMethodArgs(BareOwner.Name, ACall.Name, ACall.Args);
+      HintBareEnumMethodArgs(BareOwner, ACall.Name, ACall.Args);
       for I := 0 to ACall.Args.Count - 1 do
         Self.AnalyseArgSlot(ACall.Args, I);
       { Use overload resolution so the correct variant is chosen when
         multiple overloads exist (e.g. AssertEquals(string,string,string)
         vs AssertEquals(string,Integer,Integer)). }
-      MDecl := ResolveMethodOverload(BareOwner.Name, ACall.Name,
+      MDecl := ResolveMethodOverload(BareOwner, ACall.Name,
         ACall.Args, ACall.Line, ACall.Col);
       if MDecl = nil then
         SemanticError(
@@ -22035,6 +23185,10 @@ begin
       WarnIfVarArgIsForInLoopVar(TASTExpr(ACall.Args.Items[0]));
       if ACall.Args.Count >= 2 then
       begin
+        { a bare member is one of the set's enumeration }
+        if TASTExpr(ACall.Args.Items[0]).ResolvedType.Kind = tySet then
+          TryResolveBareEnumIdent(TASTExpr(ACall.Args.Items[1]),
+            TSetTypeDesc(TASTExpr(ACall.Args.Items[0]).ResolvedType).BaseType);
         ArgType := Self.AnalyseListSlot(ACall.Args, 1);
         if TASTExpr(ACall.Args.Items[0]).ResolvedType.Kind = tySet then
         begin
@@ -22053,13 +23207,18 @@ begin
                    ArgType.Name]),
                 ACall.Line, ACall.Col);
           end
-          else if ArgType <> TSetTypeDesc(TASTExpr(ACall.Args.Items[0]).ResolvedType).BaseType then
+          else if not SameEnumeration(ArgType,
+                    TSetTypeDesc(TASTExpr(ACall.Args.Items[0]).ResolvedType).BaseType) then
             SemanticError(
               Format('Second argument of ''%s'' must be type ''%s'', got ''%s''',
                 [ACall.Name,
                  TSetTypeDesc(TASTExpr(ACall.Args.Items[0]).ResolvedType).BaseType.Name,
                  ArgType.Name]),
-              ACall.Line, ACall.Col);
+              ACall.Line, ACall.Col)
+          else
+            Self.CheckConstValueInRange(
+              TSetTypeDesc(TASTExpr(ACall.Args.Items[0]).ResolvedType).BaseType,
+              TASTExpr(ACall.Args.Items[1]), ACall.Line, ACall.Col);
         end;
       end;
     end
@@ -22469,7 +23628,7 @@ begin
      (TMethodDecl(Result.Decl).EnclosingDecl = nil) then
     Exit(nil);
   BareOwner := BareMemberOwner();
-  if (BareOwner <> nil) and (FindMethodDecl(BareOwner.Name, AName) <> nil) then
+  if (BareOwner <> nil) and (FindMethodDecl(BareOwner, AName) <> nil) then
     Result := nil;
 end;
 
@@ -22570,7 +23729,7 @@ begin
   { an implicit-Self method of the name still comes first }
   BareOwner := BareMemberOwner();
   if (BareOwner <> nil) and (AQualUnit = '') and
-     (FindMethodDecl(BareOwner.Name, AName) <> nil) then
+     (FindMethodDecl(BareOwner, AName) <> nil) then
     Exit;
   if not Self.HasVisibleStandalone(AName, AQualUnit) then
     Exit;
@@ -22594,6 +23753,9 @@ var
 begin
   { an index check this pass made (ADR-0144) is analysed already }
   if IsIndexCheck(AExpr) then
+    Exit(AExpr.ResolvedType);
+  { nor is a conversion of an array constant analysed again (ADR-0151) }
+  if IsArrayConstCopy(AExpr) then
     Exit(AExpr.ResolvedType);
   if SameText(AExpr.Name, '__WriteFmt') then
     Exit(Self.AnalyseWriteFmt(AExpr));
@@ -22902,15 +24064,15 @@ begin
       (Sym.IsGlobal) or
       not (Sym.Kind in [skVariable, skParameter, skVarParameter])) then
   begin
-    MDecl := FindMethodDecl(BareOwner.Name, AExpr.Name);
+    MDecl := FindMethodDecl(BareOwner, AExpr.Name);
     if MDecl <> nil then
     begin
       { Analyse args first so overload resolution can score by type
         ('->' lambda args are deferred and scored by shape — Phase 9b). }
-      HintBareEnumMethodArgs(BareOwner.Name, AExpr.Name, AExpr.Args);
+      HintBareEnumMethodArgs(BareOwner, AExpr.Name, AExpr.Args);
       for I := 0 to AExpr.Args.Count - 1 do
         Self.AnalyseArgSlot(AExpr.Args, I);
-      MDecl := ResolveMethodOverload(BareOwner.Name, AExpr.Name,
+      MDecl := ResolveMethodOverload(BareOwner, AExpr.Name,
         AExpr.Args, AExpr.Line, AExpr.Col);
       if MDecl = nil then
         SemanticError(
@@ -23048,7 +24210,7 @@ begin
       symbol that is gone by codegen, so a backend resolving the cast's name
       found no type 'T' (BUG-20261028-arm64-typeparam-cast). }
     if (Sym.TypeDesc <> nil) and (FActiveTypeParams.IndexOf(Sym.Name) >= 0) then
-      AExpr.Name := TypeKeyName(Sym.TypeDesc);
+      AExpr.Name := TypeKeyName(PlainType(Sym.TypeDesc));
     ArgType := Self.AnalyseListSlot(AExpr.Args, 0);
     { an ordinal cast of a float is no conversion at all -- the backends
       would reinterpret its bit pattern (Integer(3.7) was -1717986918) or,
@@ -23414,7 +24576,8 @@ begin
       Self.AnalyseListSlot(AExpr.Args, I);
     Result := TMetaClassTypeDesc(TASTExpr(AExpr.Args.Items[0]).ResolvedType).BaseClass;
     AExpr.ResolvedType := Result;
-    AExpr.ResolvedDecl := FindMethodDecl(Result.Name, 'Create');
+    if Result is TRecordTypeDesc then
+      AExpr.ResolvedDecl := FindMethodDecl(TRecordTypeDesc(Result), 'Create');
     Exit;
   end;
 
@@ -23542,6 +24705,16 @@ begin
       SemanticError(Format('''%s'' takes no arguments', [AExpr.Name]),
                     AExpr.Line, AExpr.Col);
     Result := FTable.TypeInteger;
+    AExpr.ResolvedType := Result;
+    Exit;
+  end;
+
+  if SameText(AExpr.Name, 'CurrentExceptionMessage') then
+  begin
+    if AExpr.Args.Count <> 0 then
+      SemanticError('CurrentExceptionMessage takes no arguments', AExpr.Line,
+        AExpr.Col);
+    Result := FTable.TypeString;
     AExpr.ResolvedType := Result;
     Exit;
   end;
@@ -23782,6 +24955,64 @@ begin
   Result := Self.AnalyseStandaloneFuncCall(AExpr, ArgsAnalysed);
 end;
 
+function TSemanticAnalyser.AnalyseStaticCallOn(AExpr: TMethodCallExpr;
+  AType: TRecordTypeDesc; const ATypeName: string): TTypeDesc;
+var
+  I: Int;
+  MDecl: TMethodDecl;
+begin
+  for I := 0 to AExpr.Args.Count - 1 do
+    Self.AnalyseArgSlot(AExpr.Args, I);
+  MDecl := ResolveMethodOverload(AType, AExpr.Name, AExpr.Args,
+    AExpr.Line, AExpr.Col);
+  if MDecl = nil then
+    MDecl := FindMethodDecl(AType, AExpr.Name);
+  FinishArrowArgs(AExpr.Args, MDecl);
+  if MDecl = nil then
+    SemanticError(
+      Format('Type ''%s'' has no method ''%s''', [ATypeName, AExpr.Name]),
+      AExpr.Line, AExpr.Col);
+  if not MDecl.IsStatic then
+    SemanticError(
+      Format('''%s.%s'' is not a static method — call it on an instance',
+        [ATypeName, AExpr.Name]),
+      AExpr.Line, AExpr.Col);
+  { Set-literal args: see BUG-20260722-native-set-literal-arg. }
+  RetypeSetLiteralArgs(AExpr.Args, MDecl);
+  CheckConstArgsInRange(AExpr.Args, MDecl, AExpr.Line, AExpr.Col);
+  AppendDefaultArgs(AExpr.Args, MDecl, AExpr.Name, AExpr.Line, AExpr.Col);
+  ValidateMethodVarArgs(AExpr.Args, MDecl, AExpr.Name, AExpr.Line, AExpr.Col);
+  EnforceMethodVisible(MDecl, AExpr.Line, AExpr.Col);
+  AExpr.ResolvedMethod    := MDecl;
+  AExpr.ResolvedClassType := AType;
+  AExpr.IsStaticCall      := True;
+  Result := MDecl.ResolvedReturnType;
+  AExpr.ResolvedType := Result;
+end;
+
+{ The operand type, or ancestor of one, that declares operator AMDecl. }
+function TSemanticAnalyser.OperatorOwner(AMDecl: TMethodDecl;
+  ALType, ARType: TTypeDesc): TRecordTypeDesc;
+var
+  I: Int;
+  Operand: TTypeDesc;
+begin
+  for I := 0 to 1 do
+  begin
+    if I = 0 then Operand := ALType else Operand := ARType;
+    if (Operand = nil) or not (Operand.Kind in [tyRecord, tyClass]) then
+      Continue;
+    Result := TRecordTypeDesc(Operand);
+    while Result <> nil do
+    begin
+      if MethodsDeclaredBy(Result, AMDecl.Name).IndexOf(AMDecl) >= 0 then
+        Exit;
+      Result := Result.Parent;
+    end;
+  end;
+  Result := nil;
+end;
+
 function TSemanticAnalyser.AnalyseMethodCallExpr(AExpr: TMethodCallExpr): TTypeDesc;
 var
   GProp: TPropertyInfo;
@@ -23886,7 +25117,7 @@ begin
     FldInfo := CallField(RT, AExpr.Name, AExpr.Line, AExpr.Col);
     if (FldInfo <> nil) and (FldInfo.TypeDesc <> nil) and
        (FldInfo.TypeDesc.Kind = tyProcedural) and
-       (FindMethodDecl(RT.Name, AExpr.Name) = nil) then
+       (FindMethodDecl(RT, AExpr.Name) = nil) then
     begin
       AnalyseProcTypeCallArgs(AExpr.Args, TProceduralTypeDesc(FldInfo.TypeDesc),
         AExpr.Name, AExpr.Line, AExpr.Col);
@@ -23903,11 +25134,10 @@ begin
     end;
     { Analyse args first so overload resolution can score by type
       ('->' lambda args are deferred and scored by shape — Phase 9b). }
-    HintBareEnumMethodArgs(RT.Name, AExpr.Name, AExpr.Args);
+    HintBareEnumMethodArgs(RT, AExpr.Name, AExpr.Args);
     for I := 0 to AExpr.Args.Count - 1 do
       Self.AnalyseArgSlot(AExpr.Args, I);
-    FMethodOwnerHint := RT.OwningUnit;
-      MDecl := ResolveMethodOverload(RT.Name, AExpr.Name, AExpr.Args,
+      MDecl := ResolveMethodOverload(RT, AExpr.Name, AExpr.Args,
         AExpr.Line, AExpr.Col);
     { Built-in TObject.ToString: virtual dispatch via vtable slot 1, when
       the class declares no ToString of its own.  A declared one -- an
@@ -24069,7 +25299,7 @@ begin
       FldInfo := CallField(RT, AExpr.Name, AExpr.Line, AExpr.Col);
       if (FldInfo <> nil) and (FldInfo.TypeDesc <> nil) and
          (FldInfo.TypeDesc.Kind = tyProcedural) and
-         (FindMethodDecl(RT.Name, AExpr.Name) = nil) then
+         (FindMethodDecl(RT, AExpr.Name) = nil) then
       begin
         AnalyseProcTypeCallArgs(AExpr.Args, TProceduralTypeDesc(FldInfo.TypeDesc),
           AExpr.Name, AExpr.Line, AExpr.Col);
@@ -24084,11 +25314,10 @@ begin
         Exit;
       end;
       { Analyse args first so overload resolution can score by type. }
-      HintBareEnumMethodArgs(RT.Name, AExpr.Name, AExpr.Args);
+      HintBareEnumMethodArgs(RT, AExpr.Name, AExpr.Args);
       for I := 0 to AExpr.Args.Count - 1 do
         Self.AnalyseArgSlot(AExpr.Args, I);
-      FMethodOwnerHint := RT.OwningUnit;
-        MDecl := ResolveMethodOverload(RT.Name, AExpr.Name, AExpr.Args,
+        MDecl := ResolveMethodOverload(RT, AExpr.Name, AExpr.Args,
           AExpr.Line, AExpr.Col);
       FinishArrowArgs(AExpr.Args, MDecl);
       if MDecl = nil then
@@ -24152,9 +25381,9 @@ begin
       a call through the value it holds -- the indirect call on the
       qualified read, as F := TFoo.P; F(args) does.  Checked before the
       args are analysed, so they are typed once, against P's signature. }
-    if FindMethodDecl(ObjSym.Name, AExpr.Name) = nil then
+    if FindMethodDecl(TRecordTypeDesc(ObjSym.TypeDesc), AExpr.Name) = nil then
     begin
-      VarSym := FTable.Lookup(ObjSym.TypeDesc.Name + '.' + AExpr.Name);
+      VarSym := Self.InheritedMember(ObjSym.TypeDesc, AExpr.Name);
       if (VarSym <> nil) and (VarSym.Kind = skVariable) and
          VarSym.IsClassVar and (VarSym.TypeDesc <> nil) and
          (VarSym.TypeDesc.Kind = tyProcedural) then
@@ -24176,34 +25405,8 @@ begin
         Exit;
       end;
     end;
-    for I := 0 to AExpr.Args.Count - 1 do
-      Self.AnalyseArgSlot(AExpr.Args, I);
-    MDecl := ResolveMethodOverload(ObjSym.Name, AExpr.Name, AExpr.Args,
-      AExpr.Line, AExpr.Col);
-    if MDecl = nil then
-      MDecl := FindMethodDecl(ObjSym.Name, AExpr.Name);
-    FinishArrowArgs(AExpr.Args, MDecl);
-    if MDecl = nil then
-      SemanticError(
-        Format('Type ''%s'' has no method ''%s''', [ObjSym.Name, AExpr.Name]),
-        AExpr.Line, AExpr.Col);
-    if not MDecl.IsStatic then
-      SemanticError(
-        Format('''%s.%s'' is not a static method — call it on an instance',
-          [ObjSym.Name, AExpr.Name]),
-        AExpr.Line, AExpr.Col);
-    { Set-literal args: see BUG-20260722-native-set-literal-arg. }
-    RetypeSetLiteralArgs(AExpr.Args, MDecl);
-    CheckConstArgsInRange(AExpr.Args, MDecl, AExpr.Line, AExpr.Col);
-    AppendDefaultArgs(AExpr.Args, MDecl, AExpr.Name, AExpr.Line, AExpr.Col);
-    ValidateMethodVarArgs(AExpr.Args, MDecl, AExpr.Name, AExpr.Line, AExpr.Col);
-    EnforceMethodVisible(MDecl, AExpr.Line, AExpr.Col);
-    AExpr.ResolvedMethod    := MDecl;
-    AExpr.ResolvedClassType := ObjSym.TypeDesc;
-    AExpr.IsStaticCall      := True;
-    Result := MDecl.ResolvedReturnType;
-    AExpr.ResolvedType := Result;
-    Exit;
+    Exit(Self.AnalyseStaticCallOn(AExpr, TRecordTypeDesc(ObjSym.TypeDesc),
+      ObjSym.Name));
   end;
 
   { Constructor call with args: TypeName.Create(arg1, arg2, ...) or any
@@ -24219,26 +25422,17 @@ begin
       SemanticError(
         Format('Cannot instantiate abstract class ''%s''', [ObjSym.Name]),
         AExpr.Line, AExpr.Col);
-    HintBareEnumMethodArgs(TRecordTypeDesc(ObjSym.TypeDesc).Name,
+    HintBareEnumMethodArgs(TRecordTypeDesc(ObjSym.TypeDesc),
       AExpr.Name, AExpr.Args);
     for I := 0 to AExpr.Args.Count - 1 do
       Self.AnalyseArgSlot(AExpr.Args, I);
     { Try to find a user-defined constructor method for type checking.
       Use overload resolution so the correct variant is chosen when multiple
-      constructors with the same name (e.g. Create) are declared.  Look up
-      on the type descriptor's CANONICAL class name, not ObjSym.Name: for a
-      type alias (type TAlias = TThing) the symbol is named 'TAlias', which
-      has no method table, so the lookup silently missed the user ctor and
-      TAlias.Create() allocated WITHOUT running the constructor body.
-      Generic instances are unaffected (their symbol and descriptor names
-      agree).  The owner hint binds to the descriptor's own unit, not to a
-      same-named class elsewhere (a program TGauge without a constructor
-      took a used unit's TGauge.Create). }
-    FMethodOwnerHint := TRecordTypeDesc(ObjSym.TypeDesc).OwningUnit;
-    MDecl := ResolveMethodOverload(TRecordTypeDesc(ObjSym.TypeDesc).Name,
+      constructors with the same name (e.g. Create) are declared. }
+    MDecl := ResolveMethodOverload(TRecordTypeDesc(ObjSym.TypeDesc),
       AExpr.Name, AExpr.Args, AExpr.Line, AExpr.Col);
     if MDecl = nil then
-      MDecl := FindMethodDecl(TRecordTypeDesc(ObjSym.TypeDesc).Name, AExpr.Name);
+      MDecl := FindMethodDecl(TRecordTypeDesc(ObjSym.TypeDesc), AExpr.Name);
     { CreateFmt(fmt, [args]) with no declared CreateFmt method desugars to
       Create(Format(fmt, [args])): move the two args into a synthesized
       Format call and re-resolve as a plain Create.  Without this the args
@@ -24262,11 +25456,10 @@ begin
         Format node is new — analyse it so its string ResolvedType is set
         before overload resolution matches it against Create(string) }
       AnalyseExpr(FmtCall);
-      FMethodOwnerHint := TRecordTypeDesc(ObjSym.TypeDesc).OwningUnit;
-      MDecl := ResolveMethodOverload(TRecordTypeDesc(ObjSym.TypeDesc).Name,
+      MDecl := ResolveMethodOverload(TRecordTypeDesc(ObjSym.TypeDesc),
         'Create', AExpr.Args, AExpr.Line, AExpr.Col);
       if MDecl = nil then
-        MDecl := FindMethodDecl(TRecordTypeDesc(ObjSym.TypeDesc).Name, 'Create');
+        MDecl := FindMethodDecl(TRecordTypeDesc(ObjSym.TypeDesc), 'Create');
     end;
     { Any remaining undeclared Create* variant WITH args is an error — a
       silent arg-drop (as CreateFmt did before the desugar above) is never
@@ -24302,7 +25495,8 @@ begin
       AExpr.Line, AExpr.Col);
   { A bare static var receiver (N := FList.Add(S)): its storage is the
     mangled GlobalEmitName, as in statement position. }
-  AExpr.ObjectName := StorageName(ObjSym, AExpr.Line, AExpr.Col);
+  AExpr.ObjectName := StorageName(ObjSym, AExpr.Line, AExpr.Col,
+    AExpr.QualifierUnit <> '');
 
   { Built-in InheritsFrom on a Pointer/metaclass receiver.
     Called as AClass.InheritsFrom(BClass) where both sides are typeinfo
@@ -24393,7 +25587,7 @@ begin
   FldInfo := CallField(RT, AExpr.Name, AExpr.Line, AExpr.Col);
   if (FldInfo <> nil) and (FldInfo.TypeDesc <> nil) and
      (FldInfo.TypeDesc.Kind = tyProcedural) and
-     (FindMethodDecl(RT.Name, AExpr.Name) = nil) then
+     (FindMethodDecl(RT, AExpr.Name) = nil) then
   begin
     AnalyseProcTypeCallArgs(AExpr.Args, TProceduralTypeDesc(FldInfo.TypeDesc),
       AExpr.Name, AExpr.Line, AExpr.Col);
@@ -24416,7 +25610,7 @@ begin
     directly (it is not part of the overload set). }
   if StrPos('<', AExpr.Name) >= 0 then
   begin
-    MDecl := GenericMethodInstanceVia(RT.Name, AExpr.Name);
+    MDecl := GenericMethodInstanceVia(RT, AExpr.Name);
     if MDecl = nil then
       SemanticError(Format('Class ''%s'' has no generic method ''%s''',
         [RT.Name, AExpr.Name]), AExpr.Line, AExpr.Col);
@@ -24448,11 +25642,10 @@ begin
     AExpr.ResolvedType := Result;
     Exit;
   end;
-  FMethodOwnerHint := RT.OwningUnit;
-    MDecl := ResolveMethodOverload(RT.Name, AExpr.Name, AExpr.Args,
+    MDecl := ResolveMethodOverload(RT, AExpr.Name, AExpr.Args,
       AExpr.Line, AExpr.Col);
   if MDecl = nil then
-    MDecl := FindMethodDecl(RT.Name, AExpr.Name);
+    MDecl := FindMethodDecl(RT, AExpr.Name);
   ResolveDeferredArrowArgs(AExpr.Args, MDecl);
   { Built-in TObject.ToString: virtual dispatch yielding string.
     Every class inherits this from TObject (vtable slot 1). }
@@ -24504,6 +25697,10 @@ begin
     begin
       InferArrowFromTarget(TASTExpr(AExpr.Args.Items[I]), Par.ResolvedType);
       ArgType := Self.AnalyseListSlot(AExpr.Args, I);
+      if not Par.IsVarParam then
+        Self.AdaptArrayConstArg(AExpr.Args, I, Par.ResolvedType);
+      if IsArrayConstCopy(TASTExpr(AExpr.Args.Items[I])) then
+        ArgType := Par.ResolvedType;
     end;
     CheckValueMatches(Par.ResolvedType, TASTExpr(AExpr.Args.Items[I]), ArgType,
       Format('argument %d of ''%s''', [I + 1, AExpr.Name]),
@@ -24698,7 +25895,7 @@ begin
       end;
       { Bare zero-arg method reference — error: mandatory () required.  A
         property of the name hides an inherited method, so it reads. }
-      if (FindMethodDecl(FCurrentClass.Name, TIdentExpr(AExpr).Name) <> nil) and
+      if (FindMethodDecl(FCurrentClass, TIdentExpr(AExpr).Name) <> nil) and
          (FCurrentClass.FindProperty(TIdentExpr(AExpr).Name) = nil) then
         SemanticError(
           Format('Bare reference to ''%s'' requires () for a call',
@@ -24719,7 +25916,7 @@ begin
         if PropInfo.ReadMethod <> '' then
         begin
           TIdentExpr(AExpr).ImplicitMethodDecl :=
-            FindMethodDecl(FCurrentClass.Name, PropInfo.ReadMethod);
+            FindMethodDecl(FCurrentClass, PropInfo.ReadMethod);
           if TIdentExpr(AExpr).ImplicitMethodDecl <> nil then
           begin
             if PropInfo.IndexParamName = '' then
@@ -25095,19 +26292,15 @@ function TSemanticAnalyser.LowerStaticPropRead(AAccess: TFieldAccessExpr;
 var
   Sym: TSymbol;
   Owner: TRecordTypeDesc;
-  OwnerTD: TTypeDesc;
   MDecl: TMethodDecl;
 begin
-  Owner := ARecvType;
-  OwnerTD := FTable.FindType(AProp.DeclaringType);
-  if (OwnerTD <> nil) and (OwnerTD.Kind in [tyClass, tyRecord]) then
-    Owner := TRecordTypeDesc(OwnerTD);
+  Owner := Self.PropDeclaringType(ARecvType, AProp);
   if AProp.ReadField <> '' then
   begin
     { the read of the static var itself -- annotated here, not re-analysed
       as TFoo.FVar: the property's own visibility governs the access, and a
       private backing var must not be re-checked from outside its unit }
-    Sym := FTable.Lookup(Owner.Name + '.' + AProp.ReadField);
+    Sym := Self.InheritedMember(Owner, AProp.ReadField);
     if (Sym = nil) or not Sym.IsClassVar then
       SemanticError(Format('Static property ''%s.%s'' reads ''%s'', which ' +
         'is not a static var of the type', [Owner.Name, AProp.Name,
@@ -25134,7 +26327,7 @@ begin
   if AProp.ReadMethod = '' then
     SemanticError(Format('Static property ''%s.%s'' is write-only',
       [Owner.Name, AProp.Name]), AAccess.Line, AAccess.Col);
-  MDecl := FindMethodDecl(Owner.Name, AProp.ReadMethod);
+  MDecl := FindMethodDecl(Owner, AProp.ReadMethod);
   if (MDecl = nil) or not MDecl.IsStatic then
     SemanticError(
       Format('Static property ''%s.%s'' getter ''%s'' is not a static method',
@@ -25255,7 +26448,8 @@ begin
       Format('Indexed property ''%s'' requires an index expression',
         [AAccess.FieldName]),
       AAccess.Line, AAccess.Col);
-  Self.AnalyseExprSlot(AAccess.PropIndexExpr);
+  Self.AnalysePropIndex(AAccess.PropIndexExpr, AProp, AAccess.Line,
+    AAccess.Col);
   Call := TMethodCallExpr.Create();
   Call.Line := AAccess.Line;
   Call.Col := AAccess.Col;
@@ -25305,7 +26499,7 @@ begin
     if BaseType.Kind = tyMetaClass then
     begin
       RT  := TRecordTypeDesc(TMetaClassTypeDesc(BaseType).BaseClass);
-      Sym := FTable.Lookup(RT.Name + '.' + AAccess.FieldName);
+      Sym := Self.InheritedMember(RT, AAccess.FieldName);
       if (Sym <> nil) and (Sym.Kind = skVariable) and Sym.IsClassVar then
       begin
         AssertStaticVarVisible(Sym.Visibility, Sym.OwningUnit,
@@ -25331,7 +26525,7 @@ begin
             Format('Static property ''%s.%s'' has no readable static getter',
               [RT.Name, AAccess.FieldName]),
             AAccess.Line, AAccess.Col);
-        MDecl := FindMethodDecl(RT.Name, PropInfo.ReadMethod);
+        MDecl := FindMethodDecl(RT, PropInfo.ReadMethod);
         if (MDecl = nil) or not MDecl.IsStatic then
           SemanticError(
             Format('Static property ''%s.%s'' getter ''%s'' is not a static method',
@@ -25349,7 +26543,7 @@ begin
       { TFoo.Method without () names a routine: say so, as for an instance
         method, rather than sending the reader looking for a typo
         (BUG-20261128-static-noparen-diagnostic) }
-      if FindMethodDecl(RT.Name, AAccess.FieldName) <> nil then
+      if FindMethodDecl(RT, AAccess.FieldName) <> nil then
         SemanticError(
           Format('Bare reference to ''%s'' requires () for a call',
             [AAccess.FieldName]),
@@ -25448,21 +26642,22 @@ begin
               Format('Indexed property ''%s'' requires an index expression',
                 [AAccess.FieldName]),
               AAccess.Line, AAccess.Col);
-          Self.AnalyseExprSlot(AAccess.PropIndexExpr);
+          Self.AnalysePropIndex(AAccess.PropIndexExpr, PropInfo, AAccess.Line,
+            AAccess.Col);
         end;
         AAccess.PropRead := PropInfo;
         AAccess.PropOwnerType :=
           PropAccessorOwnerDesc(RT, PropInfo.ReadMethod).Name;
         AAccess.PropOwnerDesc := PropAccessorOwnerDesc(RT, PropInfo.ReadMethod);
         AAccess.PropAccessorVSlot :=
-          PropAccessorVSlot(RT.Name, PropInfo.ReadMethod);
-        AAccess.PropReadDecl := FindMethodDecl(RT.Name, PropInfo.ReadMethod);
+          PropAccessorVSlot(RT, PropInfo.ReadMethod);
+        AAccess.PropReadDecl := FindMethodDecl(RT, PropInfo.ReadMethod);
         Result := PropInfo.TypeDesc;
         AAccess.ResolvedType := Result;
         Exit;
       end;
       { Zero-arg method call via field access: Obj.Method (no parens) — error }
-      if FindMethodDecl(RT.Name, AAccess.FieldName) <> nil then
+      if FindMethodDecl(RT, AAccess.FieldName) <> nil then
         SemanticError(
           Format('Bare reference to ''%s'' requires () for a call',
             [AAccess.FieldName]),
@@ -25475,15 +26670,18 @@ begin
             [AAccess.FieldName]),
           AAccess.Line, AAccess.Col);
       { Class-level constant (scalar or array): look up ClassName.ConstName }
-      Sym := FTable.Lookup(BaseType.Name + '.' + AAccess.FieldName);
+      Sym := Self.InheritedMember(BaseType, AAccess.FieldName);
       if (Sym <> nil) and (Sym.Kind = skConstant) then
       begin
+        AssertStaticVarVisible(Sym.Visibility, Sym.OwningUnit,
+                               Sym.OwnerTypeName, AAccess.FieldName,
+                               AAccess.Line, AAccess.Col);
         AAccess.IsConstant := True;
         AAccess.ConstValue := Sym.ConstValue;
         AAccess.ConstString := Sym.ConstString;
         if Sym.ConstArray <> nil then
         begin
-          AAccess.ConstArraySymbol := BaseType.Name + '_' + AAccess.FieldName;
+          AAccess.ConstArraySymbol := Sym.ConstArrayLabel;
           AAccess.ConstArrayType := Sym.TypeDesc;
           { Range-check a constant subscript here too, for the arms that
             reach a member const array through this path. }
@@ -25491,7 +26689,9 @@ begin
              (Sym.TypeDesc <> nil) and
              (Sym.TypeDesc.Kind = tyStaticArray) then
           begin
-            Self.CheckConstArrayIndexInRange(AAccess.PropIndexExpr,
+            if AAccess.PropIndexExpr.ResolvedType = nil then
+              Self.AnalyseArrayIndex(AAccess.PropIndexExpr, Sym.TypeDesc);
+            Self.CheckArrayIndex(AAccess.PropIndexExpr,
               Sym.TypeDesc, AAccess.FieldName, AAccess.Line, AAccess.Col);
             AAccess.PropIndexExpr := Self.CheckedIndex(AAccess.PropIndexExpr,
               Sym.TypeDesc, '');
@@ -25600,17 +26800,18 @@ begin
                     Format('Indexed property ''%s'' requires an index expression',
                       [AAccess.FieldName]),
                     AAccess.Line, AAccess.Col);
-                Self.AnalyseExprSlot(AAccess.PropIndexExpr);
+                Self.AnalysePropIndex(AAccess.PropIndexExpr, PropInfo, AAccess.Line,
+                  AAccess.Col);
               end;
               AAccess.PropRead := PropInfo;
               AAccess.PropOwnerType :=
                 PropAccessorOwnerDesc(RT, PropInfo.ReadMethod).Name;
               AAccess.PropOwnerDesc := PropAccessorOwnerDesc(RT, PropInfo.ReadMethod);
               AAccess.PropAccessorVSlot :=
-                PropAccessorVSlot(RT.Name, PropInfo.ReadMethod);
+                PropAccessorVSlot(RT, PropInfo.ReadMethod);
               { as on the leaf and chained arms: the native aggregate-result
                 (sret) paths key on PropReadDecl }
-              AAccess.PropReadDecl := FindMethodDecl(RT.Name,
+              AAccess.PropReadDecl := FindMethodDecl(RT,
                 PropInfo.ReadMethod);
               Result := PropInfo.TypeDesc;
               AAccess.ResolvedType := Result;
@@ -25618,7 +26819,7 @@ begin
             end;
           end;
           { Zero-arg method on the implicit-Self field — error: mandatory () }
-          if FindMethodDecl(RT.Name, AAccess.FieldName) <> nil then
+          if FindMethodDecl(RT, AAccess.FieldName) <> nil then
             SemanticError(
               Format('Bare reference to ''%s'' requires () for a call',
                 [AAccess.FieldName]),
@@ -25667,7 +26868,8 @@ begin
       AAccess.Line, AAccess.Col);
   end;
 
-  AAccess.RecordName := StorageName(RecSym, AAccess.Line, AAccess.Col);
+  AAccess.RecordName := StorageName(RecSym, AAccess.Line, AAccess.Col,
+    AAccess.QualifierUnit <> '');
 
   { Type-qualified enum member: TMyEnum.meValue.  Resolve the member straight
     from the named enum's own member list, so the reference is unambiguous even
@@ -25699,9 +26901,9 @@ begin
       constructor on non-class type' (GH #175 Stage 0). }
     { ... or a static var or static property of a RECORD (TVec.Count) }
     if (RecSym.TypeDesc.Kind <> tyClass) and
-       not IsTypeConstMember(AAccess.RecordName, AAccess.FieldName) and
+       not IsTypeConstMember(RecSym.TypeDesc, AAccess.FieldName) and
        not ((RecSym.TypeDesc.Kind = tyRecord) and
-            (IsStaticVarOf(RecSym.Name, AAccess.FieldName) or
+            (IsStaticVarOf(RecSym.TypeDesc, AAccess.FieldName) or
              ((TRecordTypeDesc(RecSym.TypeDesc).FindProperty(AAccess.FieldName) <> nil) and
               TRecordTypeDesc(RecSym.TypeDesc).FindProperty(AAccess.FieldName).IsStatic))) then
       SemanticError(
@@ -25711,7 +26913,7 @@ begin
     if not SameText(AAccess.FieldName, 'Create') then
     begin
       { Check for a class-level constant registered as TypeName.ConstName }
-      Sym := FTable.Lookup(AAccess.RecordName + '.' + AAccess.FieldName);
+      Sym := Self.InheritedMember(RecSym.TypeDesc, AAccess.FieldName);
       if (Sym <> nil) and (Sym.Kind = skConstant) then
       begin
         { Member consts are visibility-checked like any other member: a
@@ -25726,16 +26928,17 @@ begin
         AAccess.ConstString := Sym.ConstString;
         if Sym.ConstArray <> nil then
         begin
-          AAccess.ConstArraySymbol := AAccess.RecordName + '_' + AAccess.FieldName;
+          AAccess.ConstArraySymbol := Sym.ConstArrayLabel;
           AAccess.ConstArrayType := Sym.TypeDesc;
           if AAccess.PropIndexExpr <> nil then
           begin
-            Self.AnalyseExprSlot(AAccess.PropIndexExpr);
+            Self.AnalyseArrayIndex(AAccess.PropIndexExpr,
+            Sym.TypeDesc);
             { A member const array is indexed like any other static array, so
               a constant out-of-range index is the same compile-time error
               (BUG-20260922-class-const-array-index-unchecked — this arm used
               to return the element type without ever checking the index). }
-            Self.CheckConstArrayIndexInRange(AAccess.PropIndexExpr,
+            Self.CheckArrayIndex(AAccess.PropIndexExpr,
               Sym.TypeDesc, AAccess.FieldName, AAccess.Line, AAccess.Col);
             AAccess.PropIndexExpr := Self.CheckedIndex(AAccess.PropIndexExpr,
               Sym.TypeDesc, '');
@@ -25781,7 +26984,7 @@ begin
             Format('Static property ''%s.%s'' has no readable static getter',
               [AAccess.RecordName, AAccess.FieldName]),
             AAccess.Line, AAccess.Col);
-        MDecl := FindMethodDecl(TRecordTypeDesc(RecSym.TypeDesc).Name, PropInfo.ReadMethod);
+        MDecl := FindMethodDecl(TRecordTypeDesc(RecSym.TypeDesc), PropInfo.ReadMethod);
         if (MDecl = nil) or not MDecl.IsStatic then
           SemanticError(
             Format('Static property ''%s.%s'' getter ''%s'' is not a static method',
@@ -25798,7 +27001,7 @@ begin
         Exit(MDecl.ResolvedReturnType);
       end;
       { TFoo.Method without (): see BUG-20261128-static-noparen-diagnostic }
-      if FindMethodDecl(TRecordTypeDesc(RecSym.TypeDesc).Name,
+      if FindMethodDecl(TRecordTypeDesc(RecSym.TypeDesc),
            AAccess.FieldName) <> nil then
         SemanticError(
           Format('Bare reference to ''%s'' requires () for a call',
@@ -25814,7 +27017,7 @@ begin
         Format('Cannot instantiate abstract class ''%s''', [AAccess.RecordName]),
         AAccess.Line, AAccess.Col);
     AAccess.IsConstructorCall := True;
-    AAccess.ResolvedMethod    := FindMethodDecl(TRecordTypeDesc(RecSym.TypeDesc).Name, 'Create');
+    AAccess.ResolvedMethod    := FindMethodDecl(TRecordTypeDesc(RecSym.TypeDesc), 'Create');
     Exit(RecSym.TypeDesc);
   end;
 
@@ -25872,7 +27075,7 @@ begin
     RT := TRecordTypeDesc(TMetaClassTypeDesc(RecSym.TypeDesc).BaseClass);
     if (RT <> nil) and
        (SameText(AAccess.FieldName, 'Create') or
-        (FindMethodDecl(RT.Name, AAccess.FieldName) <> nil)) then
+        (FindMethodDecl(RT, AAccess.FieldName) <> nil)) then
       SemanticError(
         Format('Bare reference to ''%s'' requires () for a call',
           [AAccess.FieldName]),
@@ -25915,7 +27118,7 @@ begin
   begin
     { Zero-arg method call via field access: Obj.Method (no parens) — error;
       a property of the name hides an inherited method, so it reads }
-    if (FindMethodDecl(RT.Name, AAccess.FieldName) <> nil) and
+    if (FindMethodDecl(RT, AAccess.FieldName) <> nil) and
        (RT.FindProperty(AAccess.FieldName) = nil) then
       SemanticError(
         Format('Bare reference to ''%s'' requires () for a call',
@@ -25963,38 +27166,43 @@ begin
               Format('Indexed property ''%s'' requires an index expression',
                 [AAccess.FieldName]),
               AAccess.Line, AAccess.Col);
-          Self.AnalyseExprSlot(AAccess.PropIndexExpr);
+          Self.AnalysePropIndex(AAccess.PropIndexExpr, PropInfo, AAccess.Line,
+            AAccess.Col);
         end;
         AAccess.PropRead := PropInfo;
         AAccess.PropOwnerType :=
           PropAccessorOwnerDesc(RT, PropInfo.ReadMethod).Name;
         AAccess.PropOwnerDesc := PropAccessorOwnerDesc(RT, PropInfo.ReadMethod);
         AAccess.PropAccessorVSlot :=
-          PropAccessorVSlot(RT.Name, PropInfo.ReadMethod);
-        AAccess.PropReadDecl := FindMethodDecl(RT.Name, PropInfo.ReadMethod);
+          PropAccessorVSlot(RT, PropInfo.ReadMethod);
+        AAccess.PropReadDecl := FindMethodDecl(RT, PropInfo.ReadMethod);
         Result := PropInfo.TypeDesc;
         AAccess.ResolvedType := Result;
         Exit;
       end;
     end;
     { Class-level constant (scalar or array) via instance: T.Const }
-    Sym := FTable.Lookup(RT.Name + '.' + AAccess.FieldName);
+    Sym := Self.InheritedMember(RT, AAccess.FieldName);
     if (Sym <> nil) and (Sym.Kind = skConstant) then
     begin
+      AssertStaticVarVisible(Sym.Visibility, Sym.OwningUnit,
+                             Sym.OwnerTypeName, AAccess.FieldName,
+                             AAccess.Line, AAccess.Col);
       AAccess.IsConstant := True;
       AAccess.ConstValue := Sym.ConstValue;
       AAccess.ConstString := Sym.ConstString;
       if Sym.ConstArray <> nil then
       begin
-        AAccess.ConstArraySymbol := RT.Name + '_' + AAccess.FieldName;
+        AAccess.ConstArraySymbol := Sym.ConstArrayLabel;
         AAccess.ConstArrayType := Sym.TypeDesc;
         if AAccess.PropIndexExpr <> nil then
         begin
-          Self.AnalyseExprSlot(AAccess.PropIndexExpr);
+          Self.AnalyseArrayIndex(AAccess.PropIndexExpr,
+            Sym.TypeDesc);
           { Same check as the TypeName.Const arm above — reading the member
             const through an INSTANCE is a separate resolution path and had
             the same omission. }
-          Self.CheckConstArrayIndexInRange(AAccess.PropIndexExpr,
+          Self.CheckArrayIndex(AAccess.PropIndexExpr,
             Sym.TypeDesc, AAccess.FieldName, AAccess.Line, AAccess.Col);
           AAccess.PropIndexExpr := Self.CheckedIndex(AAccess.PropIndexExpr,
             Sym.TypeDesc, '');
@@ -26042,7 +27250,7 @@ var
   var
     IdxType: TTypeDesc;
   begin
-    IdxType := Self.AnalyseExprSlot(AAccess.PropIndexExpr);
+    IdxType := Self.AnalyseArrayIndex(AAccess.PropIndexExpr, AFldType);
     if (IdxType <> nil) and
        ((AStatic and not IdxType.IsArrayIndex()) or
         (not AStatic and (not IdxType.IsNumeric() or IdxType.IsFloat()))) then
@@ -26098,13 +27306,14 @@ begin
     end;
     if PropInfo <> nil then
     begin
-      Self.AnalyseExprSlot(AAccess.PropIndexExpr);
+      Self.AnalysePropIndex(AAccess.PropIndexExpr, PropInfo, AAccess.Line,
+        AAccess.Col);
       AAccess.PropRead      := PropInfo;
       AAccess.PropOwnerType := PropAccessorOwnerDesc(
         TRecordTypeDesc(AFldType), PropInfo.ReadMethod).Name;
       AAccess.PropOwnerDesc := PropAccessorOwnerDesc(TRecordTypeDesc(AFldType), PropInfo.ReadMethod);
       AAccess.PropAccessorVSlot := PropAccessorVSlot(
-        TRecordTypeDesc(AFldType).Name, PropInfo.ReadMethod);
+        TRecordTypeDesc(AFldType), PropInfo.ReadMethod);
       { Resolve the getter DECL too, not just the property.  The native
         record-return path keys on PropReadDecl (PropRead alone is not
         enough): without it a getter returning a RECORD is emitted with no
@@ -26113,7 +27322,7 @@ begin
         becomes the index and the callee dereferences it.  Reading
         Obj.ListField[I] where the element is a record segfaulted. }
       AAccess.PropReadDecl := FindMethodDecl(
-        TRecordTypeDesc(AFldType).Name, PropInfo.ReadMethod);
+        TRecordTypeDesc(AFldType), PropInfo.ReadMethod);
       Result := PropInfo.TypeDesc;
     end;
   end
@@ -26126,7 +27335,7 @@ begin
   else if AFldType.Kind = tyStaticArray then
   begin
     AnalyseElementIndex('Static array', True);
-    Self.CheckConstArrayIndexInRange(AAccess.PropIndexExpr,
+    Self.CheckArrayIndex(AAccess.PropIndexExpr,
       AFldType, AAccess.FieldName, AAccess.Line, AAccess.Col);
     AAccess.PropIndexExpr := Self.CheckedIndex(AAccess.PropIndexExpr, AFldType, '');
     AAccess.IsArrayAccess := True;
@@ -26395,9 +27604,11 @@ begin
       are not constant fall back to the full enum size (conservative). }
     if (ABin.Right is TArrayLiteralExpr) and (LType.Kind = tyEnum) then
     begin
-      Self.CheckEnumSetBase(TEnumTypeDesc(LType), LType.Name,
+      { of the enumeration itself: a subrange value may be tested against
+        members outside the subrange }
+      Self.CheckEnumSetBase(TEnumTypeDesc(LType).Host(), LType.Name,
         ABin.Line, ABin.Col);
-      TmpSet := FTable.NewSetType('', TEnumTypeDesc(LType));
+      TmpSet := FTable.NewSetType('', TEnumTypeDesc(LType).Host());
       RType := AnalyseSetLiteralExpr(TArrayLiteralExpr(ABin.Right), TmpSet);
       TmpSet.BitCount := SetLiteralBitCount(TArrayLiteralExpr(ABin.Right),
         TEnumTypeDesc(LType));
@@ -26426,7 +27637,7 @@ begin
             ['ordinal', TSetTypeDesc(RType).BaseType.Name, LType.Name]),
           ABin.Line, ABin.Col);
     end
-    else if LType <> TSetTypeDesc(RType).BaseType then
+    else if not SameEnumeration(LType, TSetTypeDesc(RType).BaseType) then
       SemanticError(
         Format('Left operand of ''in'' must be type ''%s'', got ''%s''',
           [TSetTypeDesc(RType).BaseType.Name, LType.Name]),
@@ -26495,6 +27706,17 @@ begin
        ((LType = nil) or (LType.Kind = tyOpenArray)) then
       LType := Self.AnalyseArrayLiteralAs(TArrayLiteralExpr(ABin.Left),
         RType, True);
+    { an array constant joins as a copy of itself, like a literal }
+    if Self.ArrayConstConverts(LType, ABin.Right) then
+    begin
+      Self.AdaptArrayConst(ABin.Right, LType);
+      RType := LType;
+    end
+    else if Self.ArrayConstConverts(RType, ABin.Left) then
+    begin
+      Self.AdaptArrayConst(ABin.Left, RType);
+      LType := RType;
+    end;
     if ((LType <> nil) and (LType.Kind = tyDynArray)) or
        ((RType <> nil) and (RType.Kind = tyDynArray)) then
     begin
@@ -26735,7 +27957,10 @@ begin
       { before the type check: SizeOf(X) beside a UInt64 is not folded by
         the constant-operand rule, but adapts all the same }
       Self.AdoptUInt64ForConst(ABin, LType, RType);
-      CheckTypesMatch(LType, RType, 'binary expression', ABin.Line, ABin.Col);
+      { enumerations compute as their ordinals, so two may be mixed here as
+        in 'and' / 'or' and the shifts }
+      if not ((LType.Kind = tyEnum) and (RType.Kind = tyEnum)) then
+        CheckTypesMatch(LType, RType, 'binary expression', ABin.Line, ABin.Col);
       { Int64 / UInt64 wins over narrower integer types so codegen emits
         l-typed instructions and the high bits are preserved.  Signed and
         unsigned 64-bit types cannot be mixed without an explicit cast. }
@@ -26809,7 +28034,8 @@ begin
     ANeg.Expr := nil;
     ANeg.LoweredCall := Call;
     ANeg.ResolvedOperator := MDecl;
-    Exit(AnalyseExpr(Call));
+    Exit(Self.AnalyseStaticCallOn(Call, Self.OperatorOwner(MDecl, T, nil),
+      MDecl.OwnerTypeName));
   end;
   if (T = nil) or not T.IsNumeric() then
   begin
@@ -26994,7 +28220,7 @@ begin
       begin
         Names.Add(FActiveTypeParams.Strings[K]);
         { The canonical name: a bare one may name another unit's type here. }
-        Args.Add(TypeKeyName(Sym.TypeDesc));
+        Args.Add(TypeKeyName(PlainType(Sym.TypeDesc)));
       end;
     end;
     if Names.Count = 0 then Exit;
@@ -27333,7 +28559,8 @@ end;
   routine's constants (outermost first), unless the literal declares the
   name itself.  An integer or string constant is copied as its value, so it
   means what it meant where it was declared even when the literal shadows a
-  name it was computed from.  Array constants are not copied. }
+  name it was computed from.  An array constant is copied whole and gets
+  its own data label, so it is never captured as a variable. }
 procedure TSemanticAnalyser.InheritEnclosingConsts(ADecl: TMethodDecl);
 var
   Chain: TObjectList;
@@ -27378,7 +28605,7 @@ begin
         for J := 0 to D.Body.ConstDecls.Count - 1 do
         begin
           CD := TConstDecl(D.Body.ConstDecls.Items[J]);
-          if CD.IsArrayConst or (Own.IndexOf(LowerCase(CD.Name)) >= 0) then
+          if Own.IndexOf(LowerCase(CD.Name)) >= 0 then
             Continue;
           Own.Add(LowerCase(CD.Name));
           Copy_ := CloneConstDecl(CD);
@@ -27456,7 +28683,6 @@ var
   ProcParam: TProcParamInfo;
   ValVD:     TVarDecl;
   I:         Int;
-  ParamSym:  TSymbol;
 begin
   if AExpr.ResolvedType <> nil then Exit(AExpr.ResolvedType);  { idempotent }
   { A literal nested in a '->' body under overload trial would be lifted
@@ -27532,6 +28758,8 @@ begin
       for I := 0 to FForCounters.Count - 1 do
         MD.ForCounterNames.Add(TSymbol(FForCounters.Items[I]).Name);
     end;
+    { ... and so do the enclosing routines' const parameters }
+    Self.NoteCapturableConstParams(MD);
     { Hidden VALUE slot for argument-position materialisation: a 16-byte
       local of this literal's reference type in the enclosing frame.  The
       native backend builds the fat value here when the literal is consumed
@@ -27584,24 +28812,15 @@ begin
       MD.AnonViewUnit := TGenericViewFrame(FGenericViews.Items[FGenericViews.Count - 1]).DeclUnit;
       MD.AnonViewInst := TGenericViewFrame(FGenericViews.Items[FGenericViews.Count - 1]).InstName;
     end;
-    { and the type parameters bound here: the body may name one where
-      SubstActiveTypeParamsInAnonDecl does not rewrite it (SizeOf(T)), and by
-      the time the thunk is analysed they are no longer bound }
-    for I := 0 to FActiveTypeParams.Count - 1 do
-    begin
-      ParamSym := FTable.Lookup(FActiveTypeParams.Strings[I]);
-      if (ParamSym <> nil) and (ParamSym.Kind = skType) and (ParamSym.TypeDesc <> nil) then
-      begin
-        if MD.AnonTypeParamNames = nil then
-        begin
-          MD.AnonTypeParamNames := TStringList.Create();
-          MD.AnonTypeParamNames.CaseSensitive := False;
-          MD.AnonTypeParamTypes := TObjectList.Create(False);
-        end;
-        MD.AnonTypeParamNames.Add(FActiveTypeParams.Strings[I]);
-        MD.AnonTypeParamTypes.Add(ParamSym.TypeDesc);
-      end;
-    end;
+    { and the types declared or bound inside the module's scope: the
+      enclosing routines' own types, which are out of scope by the time the
+      thunk is analysed, and a generic's type parameters, which the body may
+      name where SubstActiveTypeParamsInAnonDecl does not rewrite them
+      (SizeOf(T)) }
+    MD.AnonTypeNames := TStringList.Create();
+    MD.AnonTypeNames.CaseSensitive := False;
+    MD.AnonTypes := TObjectList.Create(False);
+    FTable.CollectLocalTypes(MD.AnonTypeNames, MD.AnonTypes);
     FPendingAnonDecls.Add(MD);
     Self.RecordAnonNestedRoutines(MD);
     { Phase 2/3: capture promotion.  Runs NOW, while the enclosing frame's
@@ -28130,8 +29349,8 @@ procedure TSemanticAnalyser.DrainPendingAnonDecls(ABlock: TBlock);
   generic's view (AnonViewUnit), as the instance's own methods do: on a
   warm rebuild an instance made while a cached interface was imported is
   repaired in the program, whose uses need not include the generic's unit.
-  The type parameters bound where it was lifted (AnonTypeParamNames) are
-  bound again around it. }
+  The local types and type parameters in scope where it was lifted
+  (AnonTypeNames) are bound again around it. }
 var
   MD:     TMethodDecl;
   Viewed, Hidden: Boolean;
@@ -28145,17 +29364,17 @@ begin
     if MD.AnonViewUnit <> '' then
       Viewed := EnterGenericView(MD.AnonViewUnit, MD.AnonViewInst, False, Hidden);
     try
-      if MD.AnonTypeParamNames <> nil then
+      if MD.AnonTypeNames <> nil then
       begin
         FTable.PushScope();
-        for I := 0 to MD.AnonTypeParamNames.Count - 1 do
-          FTable.Define(TSymbol.Create(MD.AnonTypeParamNames.Strings[I],
-            skType, TTypeDesc(MD.AnonTypeParamTypes.Items[I])));
+        for I := 0 to MD.AnonTypeNames.Count - 1 do
+          FTable.Define(TSymbol.Create(MD.AnonTypeNames.Strings[I],
+            skType, TTypeDesc(MD.AnonTypes.Items[I])));
       end;
       try
         AnalysePendingAnonDecl(MD, ABlock);
       finally
-        if MD.AnonTypeParamNames <> nil then
+        if MD.AnonTypeNames <> nil then
           FTable.PopScope();
       end;
     finally
@@ -28450,7 +29669,7 @@ begin
   PI := ART.FindProperty(AName);
   if (PI = nil) or (PI.TypeDesc = nil) or (PI.TypeDesc.Kind <> tyProcedural) or
      (PI.IndexParamName <> '') or PI.IsStatic or
-     (FindMethodDecl(ART.Name, AName) <> nil) then
+     (FindMethodDecl(ART, AName) <> nil) then
     Exit;
   AssertMemberVisibleV(PI.Visibility, PI.DeclaringUnit, PI.DeclaringType,
     AName, ALine, ACol);
@@ -28476,7 +29695,7 @@ begin
      (Result.TypeDesc.Kind <> tyProcedural) or
      (Result.IndexParamName <> '') or Result.IsStatic or
      (Result.ReadMethod = '') or (Result.ReadField <> '') or
-     (FindMethodDecl(ART.Name, AName) <> nil) then
+     (FindMethodDecl(ART, AName) <> nil) then
     Exit(nil);
   AssertMemberVisibleV(Result.Visibility, Result.DeclaringUnit,
     Result.DeclaringType, AName, ALine, ACol);
@@ -28505,8 +29724,8 @@ begin
   FA.PropRead := AProp;
   FA.PropOwnerType := PropAccessorOwnerDesc(ART, AProp.ReadMethod).Name;
   FA.PropOwnerDesc := PropAccessorOwnerDesc(ART, AProp.ReadMethod);
-  FA.PropAccessorVSlot := PropAccessorVSlot(ART.Name, AProp.ReadMethod);
-  FA.PropReadDecl := FindMethodDecl(ART.Name, AProp.ReadMethod);
+  FA.PropAccessorVSlot := PropAccessorVSlot(ART, AProp.ReadMethod);
+  FA.PropReadDecl := FindMethodDecl(ART, AProp.ReadMethod);
   FA.ResolvedType := AProp.TypeDesc;
   PT := TProceduralTypeDesc(AProp.TypeDesc);
   Result := TIndirectFuncCallExpr.Create();
@@ -28657,10 +29876,47 @@ begin
   AExpr := AME;
 end;
 
+{ True when AExpr names storage a const parameter borrows: the parameter
+  itself, or a field reached from a const RECORD parameter through record
+  fields only (a class field belongs to its instance, which owns it).  Such
+  a slot holds the caller's reference without owning one, so nothing may
+  replace what it holds (BUG-20261217-const-string-byte-addr).  A name a
+  closure captured is the env's own copy, an ordinary variable there. }
+function TSemanticAnalyser.IsBorrowedSlot(AExpr: TASTExpr): Boolean;
+var
+  E: TASTExpr;
+  F: TFieldAccessExpr;
+  Sym: TSymbol;
+begin
+  Result := False;
+  E := AExpr;
+  while E is TFieldAccessExpr do
+  begin
+    F := TFieldAccessExpr(E);
+    if F.IsClassAccess or F.IsConstant or (F.PropRead <> nil) then
+      Exit;
+    if F.Base = nil then
+    begin
+      if F.RecordName = '' then
+        Exit;
+      Sym := FTable.Lookup(F.RecordName);
+      Exit((Sym <> nil) and Sym.IsConstParam and (Sym.TypeDesc <> nil) and
+           (Sym.TypeDesc.Kind = tyRecord));
+    end;
+    if (F.Base.ResolvedType = nil) or (F.Base.ResolvedType.Kind <> tyRecord) then
+      Exit;
+    E := F.Base;
+  end;
+  if (E is TIdentExpr) and not TIdentExpr(E).IsImplicitSelf then
+  begin
+    Sym := FTable.Lookup(TIdentExpr(E).Name);
+    Result := (Sym <> nil) and Sym.IsConstParam;
+  end;
+end;
+
 function TSemanticAnalyser.AnalyseAddrOfExpr(AExpr: TAddrOfExpr): TTypeDesc;
 var
   InnerType: TTypeDesc;
-  PtrName: string;
   PT: TPointerTypeDesc;
   Sym, FSym: TSymbol;
   IdentExpr: TIdentExpr;
@@ -28742,7 +29998,7 @@ begin
   begin
     IdentExpr := TIdentExpr(AExpr.Expr);
     FSym := FTable.Lookup(IdentExpr.Name);
-    MD := FindMethodDecl(FCurrentClass.Name, IdentExpr.Name);
+    MD := FindMethodDecl(FCurrentClass, IdentExpr.Name);
     if (FSym = nil) and (MD <> nil) and MD.IsStatic then
       SemanticError(Format('''%s'' is a static method: it has no receiver, ' +
         'so it cannot be bound into a method pointer',
@@ -28810,7 +30066,7 @@ begin
       BaseType := Self.AnalyseExprSlot(FldExpr.Base);
     if (BaseType <> nil) and (BaseType.Kind = tyClass) then
     begin
-      MD := FindMethodDecl(TRecordTypeDesc(BaseType).Name, FldExpr.FieldName);
+      MD := FindMethodDecl(TRecordTypeDesc(BaseType), FldExpr.FieldName);
       if (MD <> nil) and MD.IsStatic then
         SemanticError(Format('''%s'' is a static method: it has no receiver, ' +
           'so it cannot be bound into a method pointer',
@@ -28875,17 +30131,14 @@ begin
               (TFieldAccessExpr(TStringSubscriptExpr(AExpr.Expr).StrExpr).PropRead.ReadMethod = '')))) then
       SemanticError('Cannot take the address of a byte of a string that is ' +
         'not a variable or field (it would dangle)', AExpr.Line, AExpr.Col);
+    if AExpr.Expr is TStringSubscriptExpr then
+      AExpr.BorrowedStr := Self.IsBorrowedSlot(
+        TStringSubscriptExpr(AExpr.Expr).StrExpr)
+    else
+      AExpr.BorrowedStr := Self.IsBorrowedSlot(AExpr.Expr);
     InnerType := FTable.TypeByte;
   end;
-  PtrName := '^' + TypeKeyName(InnerType);
-  Result := FindTypeOrInstantiate(PtrName);
-  if Result = nil then
-  begin
-    PT := FTable.NewPointerType(PtrName, InnerType);
-    Sym := TSymbol.Create(PtrName, skType, PT);
-    FTable.DefineGlobal(Sym);
-    Result := PT;
-  end;
+  Result := FTable.PointerTypeFor(InnerType);
   AExpr.ResolvedType := Result;
 end;
 
@@ -29010,7 +30263,8 @@ begin
     if (FldAccess.PropRead <> nil) and (FldAccess.PropRead.IndexParamName <> '') and
        (FldAccess.PropIndexExpr = nil) then
     begin
-      IdxType := Self.AnalyseExprSlot(AExpr.IndexExpr);
+      Self.AnalysePropIndex(AExpr.IndexExpr, FldAccess.PropRead, AExpr.Line,
+        AExpr.Col);
       FldAccess.PropIndexExpr := AExpr.IndexExpr;
       AExpr.IndexExpr := nil;
       Result := FldAccess.PropRead.TypeDesc;
@@ -29021,12 +30275,12 @@ begin
   { Static array element access: A[I] where A is a static array local }
   if StrType.Kind = tyStaticArray then
   begin
-    IdxType := Self.AnalyseExprSlot(AExpr.IndexExpr);
+    IdxType := Self.AnalyseArrayIndex(AExpr.IndexExpr, StrType);
     if not IdxType.IsArrayIndex() then
       SemanticError(
         Format('Static array index must be an ordinal type, got ''%s''', [IdxType.Name]),
         AExpr.Line, AExpr.Col);
-    Self.CheckConstArrayIndexInRange(AExpr.IndexExpr, StrType,
+    Self.CheckArrayIndex(AExpr.IndexExpr, StrType,
       IndexBaseDescr(AExpr.StrExpr), AExpr.Line, AExpr.Col);
     AExpr.IndexExpr := Self.CheckedIndex(AExpr.IndexExpr, StrType, '');
     Result := TStaticArrayTypeDesc(StrType).ElementType;
@@ -29256,6 +30510,12 @@ begin
     if Self.IsConstStorage(AStmt.BaseExpr) then
       Self.RejectConstStorageWrite(Self.ValueStorageRoot(AStmt.BaseExpr),
         AStmt.Line, AStmt.Col);
+    { an element of a static array or a byte of a string held in a const
+      parameter's own storage; an element of a dynamic array is not }
+    if (AStmt.ResolvedArrayType <> nil) and
+       (AStmt.ResolvedArrayType.Kind in [tyStaticArray, tyString]) then
+      Self.RejectConstParamAssign(Self.ConstParamRoot(AStmt.BaseExpr),
+        AStmt.Line, AStmt.Col);
     if (AStmt.ResolvedArrayType <> nil) and
        AStmt.ResolvedArrayType.IsString() then
     begin
@@ -29282,10 +30542,8 @@ begin
       DefProp := TRecordTypeDesc(AStmt.ResolvedArrayType).FindDefaultProperty();
       if (DefProp <> nil) and (DefProp.WriteMethod <> '') then
       begin
-        IdxType := Self.AnalyseExprSlot(AStmt.IndexExpr);
-        if DefProp.IndexTypeDesc <> nil then
-          CheckTypesMatch(DefProp.IndexTypeDesc, IdxType,
-            'default property index', AStmt.Line, AStmt.Col);
+        Self.AnalysePropIndex(AStmt.IndexExpr, DefProp, AStmt.Line,
+          AStmt.Col);
         ValType := AnalyseExprHinted(AStmt.ValueExpr, DefProp.TypeDesc);
         CheckTypesMatch(DefProp.TypeDesc, ValType,
           'default property assignment', AStmt.Line, AStmt.Col);
@@ -29342,10 +30600,11 @@ begin
       ElemT := TDynArrayTypeDesc(AStmt.ResolvedArrayType).ElementType
     else
       ElemT := TStaticArrayTypeDesc(AStmt.ResolvedArrayType).ElementType;
-    IdxType := Self.AnalyseExprSlot(AStmt.IndexExpr);
+    IdxType := Self.AnalyseArrayIndex(AStmt.IndexExpr,
+            AStmt.ResolvedArrayType);
     if not IdxType.IsArrayIndex() then
       SemanticError('Array index must be an ordinal type', AStmt.Line, AStmt.Col);
-    Self.CheckConstArrayIndexInRange(AStmt.IndexExpr, AStmt.ResolvedArrayType,
+    Self.CheckArrayIndex(AStmt.IndexExpr, AStmt.ResolvedArrayType,
       AStmt.ArrayName, AStmt.Line, AStmt.Col);
     AStmt.IndexExpr := Self.CheckedIndex(AStmt.IndexExpr,
       AStmt.ResolvedArrayType, '');
@@ -29364,6 +30623,12 @@ begin
   if (Sym <> nil) and (Sym.IsTypedConst or
      ((Sym.Kind = skConstant) and (Sym.ConstArray <> nil))) then
     Self.RejectConstStorageWrite(Sym.Name, AStmt.Line, AStmt.Col);
+  { A[I] := V of a const static array, S[I] := B of a const string; the
+    elements of a const dynamic array stay writable (ADR-0150), and a const
+    open array keeps its own diagnostic below }
+  if (Sym <> nil) and (Sym.TypeDesc <> nil) and
+     (Sym.TypeDesc.Kind in [tyStaticArray, tyString]) then
+    Self.RejectConstParamAssign(Sym, AStmt.Line, AStmt.Col);
   if Sym = nil then
   begin
     { Implicit Self.Field[I] := V — ArrayName is an array-typed field of the
@@ -29395,10 +30660,10 @@ begin
           ElemT := TDynArrayTypeDesc(BaseInfo.TypeDesc).ElementType
         else
           ElemT := TStaticArrayTypeDesc(BaseInfo.TypeDesc).ElementType;
-        IdxType := Self.AnalyseExprSlot(AStmt.IndexExpr);
+        IdxType := Self.AnalyseArrayIndex(AStmt.IndexExpr, BaseInfo.TypeDesc);
         if not IdxType.IsArrayIndex() then
           SemanticError('Array index must be an ordinal type', AStmt.Line, AStmt.Col);
-        Self.CheckConstArrayIndexInRange(AStmt.IndexExpr, BaseInfo.TypeDesc,
+        Self.CheckArrayIndex(AStmt.IndexExpr, BaseInfo.TypeDesc,
           AStmt.ArrayName, AStmt.Line, AStmt.Col);
         AStmt.IndexExpr := Self.CheckedIndex(AStmt.IndexExpr,
           BaseInfo.TypeDesc, '');
@@ -29438,9 +30703,8 @@ begin
       if (BaseInfo = nil) and (DefProp <> nil) and
          (DefProp.IndexTypeDesc <> nil) and (DefProp.WriteMethod <> '') then
       begin
-        IdxType := Self.AnalyseExprSlot(AStmt.IndexExpr);
-        CheckTypesMatch(DefProp.IndexTypeDesc, IdxType, 'property index',
-          AStmt.Line, AStmt.Col);
+        Self.AnalysePropIndex(AStmt.IndexExpr, DefProp, AStmt.Line,
+          AStmt.Col);
         ValType := AnalyseExprHinted(AStmt.ValueExpr, DefProp.TypeDesc);
         CheckTypesMatch(DefProp.TypeDesc, ValType, 'property assignment',
           AStmt.Line, AStmt.Col);
@@ -29455,10 +30719,10 @@ begin
             DefProp, AStmt.IndexExpr, AStmt.ValueExpr, AStmt);
         Exit;
       end;
-      { Implicit Self.Field[I] := V where Field is a class with a writable
+      { Implicit Self.Field[I] := V where Field is a class or record with a writable
         default array property — lower to its setter on the field's object. }
       if (BaseInfo <> nil) and (BaseInfo.TypeDesc <> nil) and
-         (BaseInfo.TypeDesc.Kind = tyClass) then
+         (BaseInfo.TypeDesc.Kind in [tyClass, tyRecord]) then
       begin
         DefProp := TRecordTypeDesc(BaseInfo.TypeDesc).FindDefaultProperty();
         if (DefProp <> nil) and (DefProp.WriteMethod <> '') then
@@ -29470,11 +30734,9 @@ begin
             TRecordTypeDesc(BaseInfo.TypeDesc), DefProp.WriteMethod).Name;
           AStmt.PropOwnerDesc := PropAccessorOwnerDesc(TRecordTypeDesc(BaseInfo.TypeDesc), DefProp.WriteMethod);
           AStmt.PropAccessorVSlot := PropAccessorVSlot(
-            TRecordTypeDesc(BaseInfo.TypeDesc).Name, DefProp.WriteMethod);
-          IdxType := Self.AnalyseExprSlot(AStmt.IndexExpr);
-          if DefProp.IndexTypeDesc <> nil then
-            CheckTypesMatch(DefProp.IndexTypeDesc, IdxType, 'default property index',
-              AStmt.Line, AStmt.Col);
+            TRecordTypeDesc(BaseInfo.TypeDesc), DefProp.WriteMethod);
+          Self.AnalysePropIndex(AStmt.IndexExpr, DefProp, AStmt.Line,
+            AStmt.Col);
           ValType := AnalyseExprHinted(AStmt.ValueExpr, DefProp.TypeDesc);
           CheckTypesMatch(DefProp.TypeDesc, ValType, 'default property assignment',
             AStmt.Line, AStmt.Col);
@@ -29494,9 +30756,8 @@ begin
       if (DefProp <> nil) and DefProp.IsStatic and
          (DefProp.IndexTypeDesc <> nil) and (DefProp.WriteMethod <> '') then
       begin
-        IdxType := Self.AnalyseExprSlot(AStmt.IndexExpr);
-        CheckTypesMatch(DefProp.IndexTypeDesc, IdxType, 'property index',
-          AStmt.Line, AStmt.Col);
+        Self.AnalysePropIndex(AStmt.IndexExpr, DefProp, AStmt.Line,
+          AStmt.Col);
         ValType := AnalyseExprHinted(AStmt.ValueExpr, DefProp.TypeDesc);
         CheckTypesMatch(DefProp.TypeDesc, ValType, 'property assignment',
           AStmt.Line, AStmt.Col);
@@ -29549,11 +30810,9 @@ begin
         PropAccessorOwnerDesc(TRecordTypeDesc(Sym.TypeDesc), DefProp.WriteMethod).Name;
       AStmt.PropOwnerDesc := PropAccessorOwnerDesc(TRecordTypeDesc(Sym.TypeDesc), DefProp.WriteMethod);
       AStmt.PropAccessorVSlot :=
-        PropAccessorVSlot(TRecordTypeDesc(Sym.TypeDesc).Name, DefProp.WriteMethod);
-      IdxType := Self.AnalyseExprSlot(AStmt.IndexExpr);
-      if (DefProp.IndexTypeDesc <> nil) then
-        CheckTypesMatch(DefProp.IndexTypeDesc, IdxType, 'default property index',
-          AStmt.Line, AStmt.Col);
+        PropAccessorVSlot(TRecordTypeDesc(Sym.TypeDesc), DefProp.WriteMethod);
+      Self.AnalysePropIndex(AStmt.IndexExpr, DefProp, AStmt.Line,
+        AStmt.Col);
       ValType := AnalyseExprHinted(AStmt.ValueExpr, DefProp.TypeDesc);
       CheckTypesMatch(DefProp.TypeDesc, ValType, 'default property assignment',
         AStmt.Line, AStmt.Col);
@@ -29648,10 +30907,10 @@ begin
   AStmt.IsGlobal := Sym.IsGlobal;
   AStmt.IsVarParam := Sym.Kind = skVarParameter;
   AStmt.ResolvedArrayType := ArrType;
-  IdxType := Self.AnalyseExprSlot(AStmt.IndexExpr);
+  IdxType := Self.AnalyseArrayIndex(AStmt.IndexExpr, ArrType);
   if not IdxType.IsArrayIndex() then
     SemanticError('Array index must be an ordinal type', AStmt.Line, AStmt.Col);
-  Self.CheckConstArrayIndexInRange(AStmt.IndexExpr, ArrType,
+  Self.CheckArrayIndex(AStmt.IndexExpr, ArrType,
     AStmt.ArrayName, AStmt.Line, AStmt.Col);
   AStmt.IndexExpr := Self.CheckedIndex(AStmt.IndexExpr, ArrType, '');
   ValType := AnalyseExprHinted(AStmt.ValueExpr, ArrType.ElementType);
@@ -29848,7 +31107,7 @@ begin
     BType := ABound.ResolvedType
   else
     BType := AnalyseExpr(ABound);
-  if BType <> ABaseEnum then
+  if not SameEnumeration(BType, ABaseEnum) then
     SemanticError(
       Format('Set range %s bound has type ''%s''; expected ''%s''',
         [AWhich, BType.Name, ABaseEnum.Name]),
@@ -29864,7 +31123,8 @@ end;
 procedure TSemanticAnalyser.ExpandSetRanges(AExpr: TArrayLiteralExpr;
   ABaseEnum: TEnumTypeDesc);
 { Replace every TSetRangeExpr element [lo..hi] with the individual member
-  idents lo, lo+1, ..., hi.  Constant ascending ranges only; a reversed
+  idents lo, lo+1, ..., hi.  With explicit ordinals the values between two
+  members are in the range too, as in a set constant or a case label.  Constant ascending ranges only; a reversed
   range is a compile-time error (not a silent empty set).  Runs before the
   element validation loop so the rest of the pipeline only ever sees plain
   member idents.  Issue #105. }
@@ -29920,7 +31180,7 @@ begin
         MemberId            := TIdentExpr.Create();
         MemberId.Line       := Range.Line;
         MemberId.Col        := Range.Col;
-        MemberId.Name       := ABaseEnum.Members.Strings[J];
+        MemberId.Name       := ABaseEnum.MemberAtOrdinal(J);
         MemberId.IsConstant := True;
         MemberId.ConstValue := J;
         MemberId.ResolvedType := ABaseEnum;
@@ -30107,11 +31367,14 @@ begin
             [I + 1, ElemType.Name, ASetType.BaseType.Name]),
           AExpr.Line, AExpr.Col);
     end
-    else if ElemType <> ASetType.BaseType then
+    else if not SameEnumeration(ElemType, ASetType.BaseType) then
       SemanticError(
         Format('Set literal element %d has type ''%s''; expected ''%s''',
           [I + 1, ElemType.Name, ASetType.BaseType.Name]),
-        AExpr.Line, AExpr.Col);
+        AExpr.Line, AExpr.Col)
+    else
+      Self.CheckConstValueInRange(ASetType.BaseType,
+        TASTExpr(AExpr.Elements.Items[I]), AExpr.Line, AExpr.Col);
   end;
   AExpr.ResolvedType := ASetType;
   Result := ASetType;
