@@ -34,7 +34,7 @@
 #              first attempt at the fix, and the most common one in practice
 #              (edit a registry, rebuild incrementally).
 #
-# THE AGGREGATOR UNIT IS LOAD-BEARING.  `all` interface-uses every plugin,
+# THE AGGREGATOR UNIT IS LOAD-BEARING.  `all` interface-uses the first six plugins,
 # which is what pulls the plugins ahead of the registry in an interface-only
 # ordering.  Without it the order comes out workable by luck and none of the
 # legs fail even on a broken compiler.  (That is Guard.Rules.All's shape.)
@@ -104,12 +104,37 @@ end.
 EOF
 done
 
-# all: the aggregator — interface-uses every plugin (see the header note).
+# plug7 is linked only through all's implementation. Its dependency on the
+# normally imported registry passes through a unit with no initializer.
+cat > "$SRC/bridge.pas" <<'EOF'
+unit bridge;
+interface
+procedure RegisterPlugin();
+implementation
+uses reg;
+procedure RegisterPlugin();
+begin
+  Register('p7');
+end;
+end.
+EOF
+cat > "$SRC/plug7.pas" <<'EOF'
+unit plug7;
+interface
+implementation
+uses bridge;
+initialization
+  RegisterPlugin();
+end.
+EOF
+
+# all: the aggregator for the imported and link-only plugins.
 cat > "$SRC/all.pas" <<'EOF'
 unit all;
 interface
 uses plug1, plug2, plug3, plug4, plug5, plug6;
 implementation
+uses plug7;
 end.
 EOF
 
@@ -126,8 +151,8 @@ APPC="$WORK/appcache"
 TESTC="$WORK/testcache"
 mkdir -p "$APPC" "$TESTC"
 
-# Every plugin registers exactly once, so a correct run prints 6.
-EXPECT=6
+# Every plugin registers exactly once.
+EXPECT=7
 
 run_leg() {   # $1 = leg name, $2 = output binary
   local leg="$1" bin="$2" out rc
