@@ -23,11 +23,16 @@ unit async.sync;
 //
 // Each object uses a BRIEF, non-suspending pthread_mutex to protect its own
 // state + waiter list; the design explicitly permits that ("brief,
-// non-suspending critical sections may still use a raw pthread mutex").  The
-// waiter list stores TFiberTask handles; parking a fiber records the current
-// task under the lock, then releases the lock, then parks — a waker pops a
-// waiter under the lock and resumes it.  The park/resume handshake in
-// async.fibers closes the lost-wakeup window.
+// non-suspending critical sections may still use a raw pthread mutex").
+//
+// A wait ends only when it is GRANTED: the waiting fiber queues a TFiberWaiter
+// under the lock and parks until a waker has taken that entry off the list and
+// marked it.  Being resumed is not enough, since a fiber may be resumed
+// without cause (see FiberParkCurrent).  A cancelled fiber takes its own entry
+// off the list before it raises, and until it has run to do so a waker passes
+// it over, so nothing is ever granted to a fiber that has gone or is about to
+// go.  One that was granted first keeps what it got, and observes the
+// cancellation at its next suspension point.
 //
 // NATIVE BACKEND ONLY (async.fibers pulls in the inline-asm context leaf).
 
@@ -37,18 +42,39 @@ uses
   SysUtils, generics.collections, async.fibers, async.fibers.context;
 
 type
-  { A FIFO of parked fibers, guarded by the owning object's lock.  Backed by
-    TQueue so Push/Pop are O(1) — a TList with Delete(0) is O(n) per pop and
-    turns a channel with thousands of parked senders into O(n^2). }
-  TWaiterQueue = class
-  private
-    FItems: TQueue<TFiberTask>;
+  { One fiber's wait.  Owned by the waiting fiber, which stays in
+    TWaitList.Park until the entry is off the list. }
+  TFiberWaiter = class
   public
-    constructor Create;
-    destructor Destroy; override;
-    procedure Push(ATask: TFiberTask);
-    function Pop: TFiberTask;      { nil when empty }
-    function Count: Int;
+    Task: TFiberTask;
+    Granted: Boolean;             { a waker ended the wait }
+    Shielded: Boolean;            { cancellation does not end the wait }
+    [Unretained] Prev: TFiberWaiter;
+    [Unretained] Next: TFiberWaiter;
+  end;
+
+  { The fibers waiting on one object, first come first served.  Every call is
+    made with the owning object's lock held. }
+  TWaitList = class
+  private
+    [Unretained] FHead: TFiberWaiter;
+    [Unretained] FTail: TFiberWaiter;
+    procedure Unlink(AWaiter: TFiberWaiter);
+  public
+    { Queue AWaiter for the current fiber and park until it is granted.  AMtx
+      is the owner's lock: held on entry, released on return.  A fiber
+      cancelled before its grant leaves the list and raises EFiberCancelled,
+      unless AShielded: then it waits on.  Must be called from a fiber. }
+    procedure Park(AMtx: Pointer; AWaiter: TFiberWaiter;
+      AShielded: Boolean = False);
+    { Grant the first waiter that is not cancelled and take it off the list;
+      nil when there is none.  The caller resumes its Task once it has
+      released the lock, and must read Task before that: afterwards the entry
+      may be gone. }
+    function Grant: TFiberWaiter;
+    { Grant every waiter that is not cancelled, adding the fibers to resume
+      to ATasks. }
+    procedure GrantAll(ATasks: TList<TFiberTask>);
   end;
 
   { Fiber-aware mutual exclusion.  Lock parks the fiber when the mutex is held;
@@ -57,7 +83,7 @@ type
   private
     FMtx: array[0..7] of Int64;   { pthread_mutex_t buffer (state guard) }
     FHeld: Boolean;
-    FWaiters: TWaiterQueue;
+    FWaiters: TWaitList;
   public
     constructor Create;
     destructor Destroy; override;
@@ -74,7 +100,7 @@ type
     FMtx: array[0..7] of Int64;
     FSet: Boolean;
     FAutoReset: Boolean;
-    FWaiters: TWaiterQueue;
+    FWaiters: TWaitList;
   public
     constructor Create(AAutoReset: Boolean = False);
     destructor Destroy; override;
@@ -89,7 +115,7 @@ type
   private
     FMtx: array[0..7] of Int64;
     FCount: Int;
-    FWaiters: TWaiterQueue;
+    FWaiters: TWaitList;
   public
     constructor Create;
     destructor Destroy; override;
@@ -100,12 +126,12 @@ type
 
   { Structured-concurrency nursery (design [#scheduler-cancellation]).  Owns a
     dynamic set of child fibers; Wait joins them all, cancelling every child on
-    the first failure or when the optional deadline elapses; Free joins and
-    cancels any stragglers so no fiber leaks by construction.
+    the first failure or when the optional deadline elapses; Free cancels any
+    stragglers and waits for them, so no child outlives the group or what its
+    body borrowed from the fiber that spawned it.
 
-    Available-today API: Spawn takes a plain procedure + an untyped Pointer
-    argument, exactly like SpawnFiber (no closures — anonymous methods are not
-    implemented).  Intended use (30 s deadline, 0 = none):
+    Spawn takes a closure, or a plain procedure + an untyped Pointer argument
+    like SpawnFiber.  Intended use (30 s deadline, 0 = none):
 
       Group := TTaskGroup.Create(30000);
       try
@@ -125,39 +151,51 @@ type
     trap). }
   TSpawnProc = reference to procedure;
 
-  TTaskGroup = class;   { forward — TSpawnBox back-references the group }
+  TTaskGroup = class;   { forward — TGroupChild back-references the group }
 
-  { Heap box holding a closure child's fat value: the ARC-managed field keeps
-    the closure's environment alive from Spawn until the group frees its box
-    list (the group always outlives its children by construction). }
-  TSpawnBox = class
+  { One child of a group: its body, and its place in the group's list.  The
+    child's fiber owns it (the fiber's closure holds it), so it goes when the
+    child is done. }
+  TGroupChild = class
   public
-    [Unretained] Group: TTaskGroup;  { back-ref; the group owns the box }
-    Proc: TSpawnProc;
+    [Unretained] Group: TTaskGroup;  { outlives its children, see Destroy }
+    Task: TFiberTask;
+    Body: TSpawnProc;                { the closure child, or }
+    Proc: TFiberProc;                { the plain-procedure child }
+    Arg: Pointer;
+    [Unretained] Prev: TGroupChild;
+    [Unretained] Next: TGroupChild;
+    procedure Run;
   end;
 
   TTaskGroup = class
   private
     FMtx: array[0..7] of Int64;
-    FChildren: TList<TFiberTask>;
-    FBoxes: TList<TSpawnBox>;     { closure children's boxes — retained until Destroy }
-    FRemaining: Int;          { real children not yet finished }
-    FWaiter: TFiberTask;          { the fiber parked in Wait, or nil }
+    [Unretained] FFirstChild: TGroupChild;   { the children not yet finished }
+    FRemaining: Int;              { how many }
+    FWaiters: TWaitList;          { fibers waiting for the children }
     FDeadlineMs: Int64;           { 0 = no deadline }
     FDeadlineTask: TFiberTask;    { the deadline watchdog fiber, or nil }
+    FWatching: Boolean;           { the watchdog has not ended yet }
+    FWatchWaiters: TWaitList;     { Destroy, waiting for the watchdog }
     FFailed: Boolean;
     FFailMessage: string;
     FCancelling: Boolean;
-    procedure ChildFinished(AFailed: Boolean; const AMsg: string);
+    function SpawnChild(AChild: TGroupChild): TFiberTask;
+    procedure ChildFinished(AChild: TGroupChild);
+    procedure Fail(const AMsg: string);
     procedure CancelAll;
+    procedure WatchDeadline;
+    procedure StopWatchdog;
   public
     constructor Create(ADeadlineMs: Int64 = 0);
     destructor Destroy; override;
-    { Spawn a child fiber running AProc(AArg) under this group. }
+    { Spawn a child fiber running AProc(AArg) under this group.  A child
+      spawned after the group was cancelled is cancelled at once. }
     function Spawn(AProc: TFiberProc; AArg: Pointer): TFiberTask; overload;
     { Spawn a child fiber running the closure AProc under this group.  The
-      closure (and its captured environment) is kept alive by the group until
-      the group is freed. }
+      closure (and its captured environment) is kept alive until the child
+      has finished. }
     function Spawn(AProc: TSpawnProc): TFiberTask; overload;
     { Park until every child has finished, or cancel all children on the first
       failure or when the deadline elapses, then return.  Returns True if all
@@ -169,22 +207,33 @@ type
     property FailMessage: string read FFailMessage;
   end;
 
-  { Go-style channel of T.  Capacity 0 or more: Send parks when the buffer is
-    full (bounded backpressure), Recv parks when it is empty.  A capacity of
-    -1 means unbounded (Send never parks).  Fiber-to-fiber hand-off. }
+  { A fiber waiting in a channel.  A sender's entry carries the value it
+    sends; a receiver's entry is given the value it gets. }
+  TChannelWaiter<T> = class(TFiberWaiter)
+  public
+    Value: T;
+    Ok: Boolean;                  { False when the channel was closed instead }
+  end;
+
+  { Go-style channel of T.  Send parks when ACapacity values are buffered
+    (bounded backpressure), Recv parks when there is nothing to take.  With
+    capacity 0 nothing is buffered: Send parks until a receiver takes the
+    value.  A capacity of -1 means unbounded (Send never parks).  A value goes
+    straight to the fiber that waits for it, so waiting fibers are served in
+    the order they came.  Fiber-to-fiber hand-off. }
   TChannel<T> = class
   private
     FMtx: array[0..7] of Int64;
     FBuf: TQueue<T>;
     FCap: Int;                { >= 0 bounded, < 0 unbounded }
     FClosed: Boolean;
-    FSenders: TWaiterQueue;       { parked because full }
-    FReceivers: TWaiterQueue;     { parked because empty }
+    FSenders: TWaitList;          { parked because full }
+    FReceivers: TWaitList;        { parked because empty }
   public
     constructor Create(ACapacity: Int = 0);
     destructor Destroy; override;
     { Send AValue, parking while the channel is full.  Returns False if the
-      channel is closed. }
+      channel is closed, also when that happens while it waits. }
     function Send(const AValue: T): Boolean;
     { Receive into AValue, parking while empty.  Returns False if the channel
       is closed AND drained. }
@@ -192,6 +241,7 @@ type
     { Close the channel: wakes all parked senders/receivers.  Further Sends
       fail; Recv drains the buffer then fails. }
     procedure Close;
+    { The number of values buffered. }
     function Count: Int;
   end;
 
@@ -200,34 +250,79 @@ implementation
 uses
   runtime.thread;
 
-{ --- TWaiterQueue --------------------------------------------------------- }
+{ --- TWaitList ------------------------------------------------------------ }
 
-constructor TWaiterQueue.Create;
+procedure TWaitList.Unlink(AWaiter: TFiberWaiter);
 begin
-  Self.FItems := TQueue<TFiberTask>.Create();
+  if AWaiter.Prev = nil then
+    Self.FHead := AWaiter.Next
+  else
+    AWaiter.Prev.Next := AWaiter.Next;
+  if AWaiter.Next = nil then
+    Self.FTail := AWaiter.Prev
+  else
+    AWaiter.Next.Prev := AWaiter.Prev;
+  AWaiter.Prev := nil;
+  AWaiter.Next := nil;
 end;
 
-destructor TWaiterQueue.Destroy;
+procedure TWaitList.Park(AMtx: Pointer; AWaiter: TFiberWaiter;
+  AShielded: Boolean);
 begin
-  Self.FItems.Free();
-  inherited Destroy();
+  AWaiter.Task := CurrentFiberTask();
+  AWaiter.Shielded := AShielded;
+  AWaiter.Prev := Self.FTail;
+  if Self.FTail = nil then
+    Self.FHead := AWaiter
+  else
+    Self.FTail.Next := AWaiter;
+  Self.FTail := AWaiter;
+  while not AWaiter.Granted do
+  begin
+    if AWaiter.Task.Cancelled and not AShielded then
+    begin
+      Self.Unlink(AWaiter);
+      pthread_mutex_unlock(AMtx);
+      raise EFiberCancelled.Create('fiber cancelled');
+    end;
+    pthread_mutex_unlock(AMtx);
+    FiberParkShielded();
+    pthread_mutex_lock(AMtx);
+  end;
+  pthread_mutex_unlock(AMtx);
 end;
 
-procedure TWaiterQueue.Push(ATask: TFiberTask);
+function TWaitList.Grant: TFiberWaiter;
 begin
-  Self.FItems.Enqueue(ATask);
+  { A cancelled waiter has a resume under way: it takes itself off the list
+    and raises.  A grant would be lost on it. }
+  Result := Self.FHead;
+  while (Result <> nil) and Result.Task.Cancelled and not Result.Shielded do
+    Result := Result.Next;
+  if Result = nil then
+    Exit;
+  Self.Unlink(Result);
+  Result.Granted := True;
 end;
 
-function TWaiterQueue.Pop: TFiberTask;
+procedure TWaitList.GrantAll(ATasks: TList<TFiberTask>);
+var
+  Waiter: TFiberWaiter;
 begin
-  if Self.FItems.Count = 0 then
-    Exit(nil);
-  Result := Self.FItems.Dequeue();
+  Waiter := Self.Grant();
+  while Waiter <> nil do
+  begin
+    ATasks.Add(Waiter.Task);
+    Waiter := Self.Grant();
+  end;
 end;
 
-function TWaiterQueue.Count: Int;
+procedure ResumeAll(ATasks: TList<TFiberTask>);
+var
+  I: Int;
 begin
-  Result := Self.FItems.Count;
+  for I := 0 to ATasks.Count - 1 do
+    FiberResume(ATasks[I]);
 end;
 
 { --- TFiberMutex ---------------------------------------------------------- }
@@ -236,7 +331,7 @@ constructor TFiberMutex.Create;
 begin
   pthread_mutex_init(@Self.FMtx[0], nil);
   Self.FHeld := False;
-  Self.FWaiters := TWaiterQueue.Create();
+  Self.FWaiters := TWaitList.Create();
 end;
 
 destructor TFiberMutex.Destroy;
@@ -247,47 +342,34 @@ begin
 end;
 
 procedure TFiberMutex.Lock;
-var
-  T: TFiberTask;
 begin
   pthread_mutex_lock(@Self.FMtx[0]);
-  if not Self.FHeld then
+  { Off-scheduler there is nothing to park: treat it as an uncontended
+    acquire (single-threaded caller).  This path is not the intended use --
+    mutexes are for fiber code. }
+  if (not Self.FHeld) or (CurrentFiberTask() = nil) then
   begin
     Self.FHeld := True;
     pthread_mutex_unlock(@Self.FMtx[0]);
     Exit;
   end;
-  { Held: park behind the current holder.  Record the task, release the guard,
-    then park.  A future Unlock pops and resumes us. }
-  T := CurrentFiberTask();
-  if T = nil then
-  begin
-    { Off-scheduler: spin-yield on the guard is not possible; treat as an
-      uncontended acquire (single-threaded caller).  This path is not the
-      intended use — mutexes are for fiber code. }
-    Self.FHeld := True;
-    pthread_mutex_unlock(@Self.FMtx[0]);
-    Exit;
-  end;
-  Self.FWaiters.Push(T);
-  pthread_mutex_unlock(@Self.FMtx[0]);
-  FiberParkCurrent();
-  { Resumed by Unlock, which handed the lock to us (FHeld stays True). }
+  { Held: Unlock grants the mutex to us (FHeld stays True). }
+  Self.FWaiters.Park(@Self.FMtx[0], TFiberWaiter.Create());
 end;
 
 procedure TFiberMutex.Unlock;
 var
+  Waiter: TFiberWaiter;
   Next: TFiberTask;
 begin
+  Next := nil;
   pthread_mutex_lock(@Self.FMtx[0]);
-  Next := Self.FWaiters.Pop();
-  if Next = nil then
-  begin
-    Self.FHeld := False;
-    pthread_mutex_unlock(@Self.FMtx[0]);
-    Exit;
-  end;
-  { Hand ownership directly to the next waiter (FHeld stays True). }
+  { Hand ownership directly to the next waiter, if any. }
+  Waiter := Self.FWaiters.Grant();
+  if Waiter = nil then
+    Self.FHeld := False
+  else
+    Next := Waiter.Task;
   pthread_mutex_unlock(@Self.FMtx[0]);
   FiberResume(Next);
 end;
@@ -299,7 +381,7 @@ begin
   pthread_mutex_init(@Self.FMtx[0], nil);
   Self.FSet := False;
   Self.FAutoReset := AAutoReset;
-  Self.FWaiters := TWaiterQueue.Create();
+  Self.FWaiters := TWaitList.Create();
 end;
 
 destructor TFiberEvent.Destroy;
@@ -310,63 +392,43 @@ begin
 end;
 
 procedure TFiberEvent.Wait;
-var
-  T: TFiberTask;
 begin
   pthread_mutex_lock(@Self.FMtx[0]);
-  if Self.FSet then
+  if Self.FSet or (CurrentFiberTask() = nil) then
   begin
     { Auto-reset consumes the signal; manual-reset stays latched. }
     if Self.FAutoReset then
       Self.FSet := False;
     pthread_mutex_unlock(@Self.FMtx[0]);
-    Exit;
+    Exit;                     { off-scheduler there is nothing to park }
   end;
-  T := CurrentFiberTask();
-  if T = nil then
-  begin
-    pthread_mutex_unlock(@Self.FMtx[0]);
-    Exit;                     { off-scheduler: nothing to park }
-  end;
-  Self.FWaiters.Push(T);
-  pthread_mutex_unlock(@Self.FMtx[0]);
-  FiberParkCurrent();
+  Self.FWaiters.Park(@Self.FMtx[0], TFiberWaiter.Create());
 end;
 
 procedure TFiberEvent.Signal;
 var
-  Next: TFiberTask;
+  Waiter: TFiberWaiter;
   Woken: TList<TFiberTask>;
-  I: Int;
 begin
+  Woken := TList<TFiberTask>.Create();
   pthread_mutex_lock(@Self.FMtx[0]);
   if Self.FAutoReset then
   begin
     { Wake exactly one; if none waiting, latch the signal for the next Wait. }
-    Next := Self.FWaiters.Pop();
-    if Next = nil then
-      Self.FSet := True;
-    pthread_mutex_unlock(@Self.FMtx[0]);
-    if Next <> nil then
-      FiberResume(Next);
-    Exit;
+    Waiter := Self.FWaiters.Grant();
+    if Waiter = nil then
+      Self.FSet := True
+    else
+      Woken.Add(Waiter.Task);
+  end
+  else
+  begin
+    { Manual-reset: latch set and wake every current waiter. }
+    Self.FSet := True;
+    Self.FWaiters.GrantAll(Woken);
   end;
-  { Manual-reset: latch set and wake every current waiter. }
-  Self.FSet := True;
-  Woken := TList<TFiberTask>.Create();
-  try
-    Next := Self.FWaiters.Pop();
-    while Next <> nil do
-    begin
-      Woken.Add(Next);
-      Next := Self.FWaiters.Pop();
-    end;
-    pthread_mutex_unlock(@Self.FMtx[0]);
-    for I := 0 to Woken.Count - 1 do
-      FiberResume(Woken[I]);
-  finally
-    Woken.Free();
-  end;
+  pthread_mutex_unlock(@Self.FMtx[0]);
+  ResumeAll(Woken);
 end;
 
 procedure TFiberEvent.Reset;
@@ -382,7 +444,7 @@ constructor TFiberWaitGroup.Create;
 begin
   pthread_mutex_init(@Self.FMtx[0], nil);
   Self.FCount := 0;
-  Self.FWaiters := TWaiterQueue.Create();
+  Self.FWaiters := TWaitList.Create();
 end;
 
 destructor TFiberWaitGroup.Destroy;
@@ -393,331 +455,272 @@ begin
 end;
 
 procedure TFiberWaitGroup.Add(ADelta: Int);
+var
+  Woken: TList<TFiberTask>;
 begin
+  Woken := TList<TFiberTask>.Create();
   pthread_mutex_lock(@Self.FMtx[0]);
   Self.FCount := Self.FCount + ADelta;
+  if Self.FCount <= 0 then
+    Self.FWaiters.GrantAll(Woken);
   pthread_mutex_unlock(@Self.FMtx[0]);
+  { A woken fiber may free the group: do not touch Self from here on. }
+  ResumeAll(Woken);
 end;
 
 procedure TFiberWaitGroup.Done;
-var
-  Next: TFiberTask;
-  Woken: TList<TFiberTask>;
-  I: Int;
 begin
-  pthread_mutex_lock(@Self.FMtx[0]);
-  Self.FCount := Self.FCount - 1;
-  if Self.FCount > 0 then
-  begin
-    pthread_mutex_unlock(@Self.FMtx[0]);
-    Exit;
-  end;
-  { Reached zero: wake all waiters. }
-  Woken := TList<TFiberTask>.Create();
-  try
-    Next := Self.FWaiters.Pop();
-    while Next <> nil do
-    begin
-      Woken.Add(Next);
-      Next := Self.FWaiters.Pop();
-    end;
-    pthread_mutex_unlock(@Self.FMtx[0]);
-    for I := 0 to Woken.Count - 1 do
-      FiberResume(Woken[I]);
-  finally
-    Woken.Free();
-  end;
+  Self.Add(-1);
 end;
 
 procedure TFiberWaitGroup.Wait;
-var
-  T: TFiberTask;
 begin
   pthread_mutex_lock(@Self.FMtx[0]);
-  if Self.FCount <= 0 then
+  if (Self.FCount <= 0) or (CurrentFiberTask() = nil) then
   begin
     pthread_mutex_unlock(@Self.FMtx[0]);
     Exit;
   end;
-  T := CurrentFiberTask();
-  if T = nil then
-  begin
-    pthread_mutex_unlock(@Self.FMtx[0]);
-    Exit;
-  end;
-  Self.FWaiters.Push(T);
-  pthread_mutex_unlock(@Self.FMtx[0]);
-  FiberParkCurrent();
+  Self.FWaiters.Park(@Self.FMtx[0], TFiberWaiter.Create());
 end;
 
 { --- TTaskGroup ----------------------------------------------------------- }
 
-type
-  { Per-child record captured for the plain-procedure trampoline (boxes the
-    group + user proc + arg on the heap). }
-  PTaskGroupChild = ^TTaskGroupChild;
-  TTaskGroupChild = record
-    Group: TTaskGroup;
-    Proc: TFiberProc;
-    Arg: Pointer;
-  end;
-
-{ Forward: the group marks a deadline internally. }
-procedure TaskGroupTripDeadline(AGroup: TTaskGroup); forward;
-
-{ The deadline watchdog fiber: sleep the deadline, and if the group has not
-  already finished, trip a deadline failure that cancels the remaining
-  children.  Cancelled (by the group completing first) it just unwinds. }
-procedure TaskGroupDeadlineEntry(AArg: Pointer);
-var
-  G: TTaskGroup;
+{ The fiber body every child runs: the user's code under a root frame, which
+  reports a failure to the group.  A child cancelled via CancelAll unwinds
+  through EFiberCancelled here, a (benign) completion, not a failure. }
+procedure TGroupChild.Run;
 begin
-  G := TTaskGroup(AArg);
   { blaise-guard: ignore BL-2005 - a cancelled fiber ends here by design. }
   try
-    FiberSleep(G.FDeadlineMs);
-    TaskGroupTripDeadline(G);
-  except
-    on E: EFiberCancelled do
-      ;   { the group finished first and cancelled us }
-  end;
-end;
-
-{ The fiber body a CLOSURE child runs: AArg is the TSpawnBox (borrowed — the
-  group's box list holds the strong reference).  Failure reporting mirrors
-  TaskGroupChildEntry. }
-procedure TaskGroupClosureEntry(AArg: Pointer);
-var
-  Box: TSpawnBox;
-  G: TTaskGroup;
-  Failed: Boolean;
-  Msg: string;
-begin
-  Box := TSpawnBox(AArg);
-  G := Box.Group;
-  Failed := False;
-  Msg := '';
-  { blaise-guard: ignore BL-2005 - a cancelled fiber ends here by design. }
-  try
-    Box.Proc();
+    if Self.Body <> nil then
+      Self.Body()
+    else
+      Self.Proc(Self.Arg);
   except
     on E: EFiberCancelled do
       ;   { cancellation is a normal, non-failing end for a child }
     on E: Exception do
-    begin
-      Failed := True;
-      Msg := E.Message;
-    end;
+      Self.Group.Fail(E.Message);
   end;
-  G.ChildFinished(Failed, Msg);
-end;
-
-{ The fiber body every child runs: invoke the user proc under a root frame,
-  report success/failure to the group, and free the boxed child record.  A
-  child cancelled via CancelAll unwinds through EFiberCancelled here and is
-  reported as a (benign) completion, not a failure. }
-procedure TaskGroupChildEntry(AArg: Pointer);
-var
-  C: PTaskGroupChild;
-  G: TTaskGroup;
-  UserProc: TFiberProc;
-  UserArg: Pointer;
-  Failed: Boolean;
-  Msg: string;
-begin
-  C := PTaskGroupChild(AArg);
-  G := C^.Group;
-  UserProc := C^.Proc;
-  UserArg := C^.Arg;
-  Failed := False;
-  Msg := '';
-  { blaise-guard: ignore BL-2005 - a cancelled fiber ends here by design. }
-  try
-    UserProc(UserArg);
-  except
-    on E: EFiberCancelled do
-      ;   { cancellation is a normal, non-failing end for a child }
-    on E: Exception do
-    begin
-      Failed := True;
-      Msg := E.Message;
-    end;
-  end;
-  FreeMem(C);
-  G.ChildFinished(Failed, Msg);
+  { What the closure captured goes before the group is told: the fiber that
+    waits may then free what the captures refer to. }
+  Self.Body := nil;
+  Self.Group.ChildFinished(Self);
 end;
 
 constructor TTaskGroup.Create(ADeadlineMs: Int64);
 begin
   pthread_mutex_init(@Self.FMtx[0], nil);
-  Self.FChildren := TList<TFiberTask>.Create();
-  Self.FBoxes := TList<TSpawnBox>.Create();
-  Self.FRemaining := 0;
-  Self.FWaiter := nil;
+  Self.FWaiters := TWaitList.Create();
+  Self.FWatchWaiters := TWaitList.Create();
   Self.FDeadlineMs := ADeadlineMs;
-  Self.FDeadlineTask := nil;
-  Self.FFailed := False;
-  Self.FCancelling := False;
 end;
 
 destructor TTaskGroup.Destroy;
 begin
-  { Free joins + cancels stragglers: cancel every unfinished child so the run
-    can drain, then release.  Wait (if the caller used it) has usually already
-    drained them; this is the belt-and-braces path for the try/finally idiom. }
+  { Children and the watchdog refer to the group, and a child's body to what
+    its spawner owns: cancel whatever still runs and wait for it, also in a
+    fiber that was itself cancelled.  Off-scheduler nothing can be waited for
+    (and nothing runs). }
   Self.CancelAll();
+  if CurrentFiberTask() <> nil then
+  begin
+    pthread_mutex_lock(@Self.FMtx[0]);
+    if Self.FRemaining > 0 then
+      Self.FWaiters.Park(@Self.FMtx[0], TFiberWaiter.Create(), True)
+    else
+      pthread_mutex_unlock(@Self.FMtx[0]);
+    Self.StopWatchdog();
+    pthread_mutex_lock(@Self.FMtx[0]);
+    if Self.FWatching then
+      Self.FWatchWaiters.Park(@Self.FMtx[0], TFiberWaiter.Create(), True)
+    else
+      pthread_mutex_unlock(@Self.FMtx[0]);
+  end;
   pthread_mutex_destroy(@Self.FMtx[0]);
-  Self.FChildren.Free();
-  Self.FBoxes.Free();
   inherited Destroy();
+end;
+
+function TTaskGroup.SpawnChild(AChild: TGroupChild): TFiberTask;
+var
+  Entry: TFiberClosure;
+  Cancelled: Boolean;
+begin
+  AChild.Group := Self;
+  Entry := procedure
+    begin
+      AChild.Run();
+    end;
+  { Under the lock, so the child cannot finish before it is on the list. }
+  pthread_mutex_lock(@Self.FMtx[0]);
+  try
+    Result := SpawnFiber(Entry);
+    AChild.Task := Result;
+    AChild.Next := Self.FFirstChild;
+    if Self.FFirstChild <> nil then
+      Self.FFirstChild.Prev := AChild;
+    Self.FFirstChild := AChild;
+    Self.FRemaining := Self.FRemaining + 1;
+    Cancelled := Self.FCancelling;
+  finally
+    pthread_mutex_unlock(@Self.FMtx[0]);
+  end;
+  if Cancelled then
+    FiberCancel(Result);
 end;
 
 function TTaskGroup.Spawn(AProc: TFiberProc; AArg: Pointer): TFiberTask;
 var
-  C: PTaskGroupChild;
-  T: TFiberTask;
+  Child: TGroupChild;
 begin
-  C := GetMem(SizeOf(TTaskGroupChild));
-  C^.Group := Self;
-  C^.Proc := AProc;
-  C^.Arg := AArg;
-  pthread_mutex_lock(@Self.FMtx[0]);
-  Self.FRemaining := Self.FRemaining + 1;
-  pthread_mutex_unlock(@Self.FMtx[0]);
-  T := SpawnFiber(@TaskGroupChildEntry, C);
-  pthread_mutex_lock(@Self.FMtx[0]);
-  Self.FChildren.Add(T);
-  pthread_mutex_unlock(@Self.FMtx[0]);
-  Result := T;
+  Child := TGroupChild.Create();
+  Child.Proc := AProc;
+  Child.Arg := AArg;
+  Result := Self.SpawnChild(Child);
 end;
 
 function TTaskGroup.Spawn(AProc: TSpawnProc): TFiberTask;
 var
-  Box: TSpawnBox;
-  T: TFiberTask;
+  Child: TGroupChild;
 begin
-  Box := TSpawnBox.Create();
-  Box.Group := Self;
-  Box.Proc := AProc;
-  pthread_mutex_lock(@Self.FMtx[0]);
-  Self.FBoxes.Add(Box);
-  Self.FRemaining := Self.FRemaining + 1;
-  pthread_mutex_unlock(@Self.FMtx[0]);
-  T := SpawnFiber(@TaskGroupClosureEntry, Pointer(Box));
-  pthread_mutex_lock(@Self.FMtx[0]);
-  Self.FChildren.Add(T);
-  pthread_mutex_unlock(@Self.FMtx[0]);
-  Result := T;
+  Child := TGroupChild.Create();
+  Child.Body := AProc;
+  Result := Self.SpawnChild(Child);
 end;
 
 procedure TTaskGroup.CancelAll;
 var
   I: Int;
-  Snapshot: TList<TFiberTask>;
+  Child: TGroupChild;
+  Victims: TList<TFiberTask>;
 begin
+  Victims := TList<TFiberTask>.Create();
   pthread_mutex_lock(@Self.FMtx[0]);
-  if Self.FCancelling then
+  if not Self.FCancelling then
   begin
-    pthread_mutex_unlock(@Self.FMtx[0]);
-    Exit;
+    Self.FCancelling := True;
+    Child := Self.FFirstChild;
+    while Child <> nil do
+    begin
+      Victims.Add(Child.Task);
+      Child := Child.Next;
+    end;
   end;
-  Self.FCancelling := True;
-  Snapshot := TList<TFiberTask>.Create();
-  try
-    for I := 0 to Self.FChildren.Count - 1 do
-      Snapshot.Add(Self.FChildren[I]);
-    pthread_mutex_unlock(@Self.FMtx[0]);
-    for I := 0 to Snapshot.Count - 1 do
-      FiberCancel(Snapshot[I]);
-  finally
-    Snapshot.Free();
-  end;
+  pthread_mutex_unlock(@Self.FMtx[0]);
+  for I := 0 to Victims.Count - 1 do
+    FiberCancel(Victims[I]);
 end;
 
-{ Called by the deadline watchdog when the deadline elapses before all children
-  finished: mark the failure and cancel every remaining child. }
-procedure TaskGroupTripDeadline(AGroup: TTaskGroup);
+{ Record the group's first failure and cancel its children.  Called by a
+  child still on the list or by the watchdog, so the group is alive. }
+procedure TTaskGroup.Fail(const AMsg: string);
 var
-  DoCancel: Boolean;
-begin
-  pthread_mutex_lock(@AGroup.FMtx[0]);
-  DoCancel := False;
-  if (AGroup.FRemaining > 0) and (not AGroup.FFailed) then
-  begin
-    AGroup.FFailed := True;
-    AGroup.FFailMessage := 'task group deadline elapsed';
-    DoCancel := True;
-  end;
-  pthread_mutex_unlock(@AGroup.FMtx[0]);
-  if DoCancel then
-    AGroup.CancelAll();
-end;
-
-procedure TTaskGroup.ChildFinished(AFailed: Boolean; const AMsg: string);
-var
-  Waiter, DeadlineTask: TFiberTask;
-  DoCancel: Boolean;
+  First: Boolean;
 begin
   pthread_mutex_lock(@Self.FMtx[0]);
-  Self.FRemaining := Self.FRemaining - 1;
-  DoCancel := False;
-  if AFailed and (not Self.FFailed) then
+  First := not Self.FFailed and (Self.FRemaining > 0);
+  if First then
   begin
     Self.FFailed := True;
     Self.FFailMessage := AMsg;
-    DoCancel := True;         { first failure cancels the siblings }
-  end;
-  Waiter := nil;
-  DeadlineTask := nil;
-  if Self.FRemaining <= 0 then
-  begin
-    { All real children done: wake the waiter and retire the deadline
-      watchdog (if any) so it does not keep the run alive. }
-    Waiter := Self.FWaiter;
-    Self.FWaiter := nil;
-    DeadlineTask := Self.FDeadlineTask;
-    Self.FDeadlineTask := nil;
   end;
   pthread_mutex_unlock(@Self.FMtx[0]);
-
-  if DoCancel then
+  if First then
     Self.CancelAll();
-  if DeadlineTask <> nil then
-    FiberCancel(DeadlineTask);
-  if Waiter <> nil then
-    FiberResume(Waiter);
+end;
+
+{ Take AChild off the list; after the last one, wake whoever waits and retire
+  the watchdog so it does not keep the run alive.  The group may be freed the
+  moment the lock is released: nothing of it is touched after that. }
+procedure TTaskGroup.ChildFinished(AChild: TGroupChild);
+var
+  Watchdog: TFiberTask;
+  Woken: TList<TFiberTask>;
+begin
+  Watchdog := nil;
+  Woken := TList<TFiberTask>.Create();
+  pthread_mutex_lock(@Self.FMtx[0]);
+  if AChild.Prev = nil then
+    Self.FFirstChild := AChild.Next
+  else
+    AChild.Prev.Next := AChild.Next;
+  if AChild.Next <> nil then
+    AChild.Next.Prev := AChild.Prev;
+  Self.FRemaining := Self.FRemaining - 1;
+  if Self.FRemaining = 0 then
+  begin
+    Self.FWaiters.GrantAll(Woken);
+    Watchdog := Self.FDeadlineTask;
+  end;
+  pthread_mutex_unlock(@Self.FMtx[0]);
+  FiberCancel(Watchdog);
+  ResumeAll(Woken);
+end;
+
+{ The deadline watchdog, a fiber but not a counted child: sleep the deadline,
+  then fail the group if children are left.  Cancelled (the children finished
+  first) it just ends.  Destroy waits for it. }
+procedure TTaskGroup.WatchDeadline;
+var
+  Woken: TList<TFiberTask>;
+begin
+  { blaise-guard: ignore BL-2005 - a cancelled fiber ends here by design. }
+  try
+    FiberSleep(Self.FDeadlineMs);
+    Self.Fail('task group deadline elapsed');
+  except
+    on E: EFiberCancelled do
+      ;   { the group finished first and cancelled us }
+  end;
+  Woken := TList<TFiberTask>.Create();
+  pthread_mutex_lock(@Self.FMtx[0]);
+  Self.FWatching := False;
+  Self.FDeadlineTask := nil;
+  Self.FWatchWaiters.GrantAll(Woken);
+  pthread_mutex_unlock(@Self.FMtx[0]);
+  ResumeAll(Woken);
+end;
+
+procedure TTaskGroup.StopWatchdog;
+var
+  Watchdog: TFiberTask;
+begin
+  pthread_mutex_lock(@Self.FMtx[0]);
+  Watchdog := Self.FDeadlineTask;
+  pthread_mutex_unlock(@Self.FMtx[0]);
+  FiberCancel(Watchdog);
+end;
+
+{ Spawn AGroup's watchdog.  The closure takes the group as a plain pointer: a
+  reference here would keep the group alive, and Free would not end it. }
+function SpawnWatchdog(AGroup: Pointer): TFiberTask;
+var
+  Entry: TFiberClosure;
+begin
+  Entry := procedure
+    begin
+      TTaskGroup(AGroup).WatchDeadline();
+    end;
+  Result := SpawnFiber(Entry);
 end;
 
 function TTaskGroup.Wait: Boolean;
-var
-  T: TFiberTask;
 begin
-  { A deadline is enforced by a watchdog fiber (not a counted child) so a
-    prompt success is not held back by the watchdog's sleep. }
-  if (Self.FDeadlineMs > 0) and (Self.FDeadlineTask = nil) then
-  begin
-    pthread_mutex_lock(@Self.FMtx[0]);
-    if Self.FRemaining > 0 then
-      Self.FDeadlineTask := SpawnFiber(@TaskGroupDeadlineEntry, Pointer(Self));
-    pthread_mutex_unlock(@Self.FMtx[0]);
-  end;
-
   pthread_mutex_lock(@Self.FMtx[0]);
-  if Self.FRemaining <= 0 then
+  { Off-scheduler there is nothing to park. }
+  if (Self.FRemaining = 0) or (CurrentFiberTask() = nil) then
   begin
+    Result := not Self.FFailed;
     pthread_mutex_unlock(@Self.FMtx[0]);
-    Exit(not Self.FFailed);
+    Exit;
   end;
-  T := CurrentFiberTask();
-  if T = nil then
+  if (Self.FDeadlineMs > 0) and not Self.FWatching then
   begin
-    { Off-scheduler: cannot park.  Nothing sensible to wait on. }
-    pthread_mutex_unlock(@Self.FMtx[0]);
-    Exit(not Self.FFailed);
+    Self.FDeadlineTask := SpawnWatchdog(Pointer(Self));
+    Self.FWatching := True;
   end;
-  Self.FWaiter := T;
-  pthread_mutex_unlock(@Self.FMtx[0]);
-  FiberParkCurrent();
+  Self.FWaiters.Park(@Self.FMtx[0], TFiberWaiter.Create());
   Result := not Self.FFailed;
 end;
 
@@ -729,8 +732,8 @@ begin
   Self.FBuf := TQueue<T>.Create();
   Self.FCap := ACapacity;
   Self.FClosed := False;
-  Self.FSenders := TWaiterQueue.Create();
-  Self.FReceivers := TWaiterQueue.Create();
+  Self.FSenders := TWaitList.Create();
+  Self.FReceivers := TWaitList.Create();
 end;
 
 destructor TChannel<T>.Destroy;
@@ -744,110 +747,93 @@ end;
 
 function TChannel<T>.Send(const AValue: T): Boolean;
 var
-  T2: TFiberTask;
-  Rcv: TFiberTask;
+  Waiter: TChannelWaiter<T>;
+  Receiver: TFiberTask;
 begin
-  while True do
+  pthread_mutex_lock(@Self.FMtx[0]);
+  if Self.FClosed then
   begin
-    pthread_mutex_lock(@Self.FMtx[0]);
-    if Self.FClosed then
-    begin
-      pthread_mutex_unlock(@Self.FMtx[0]);
-      Exit(False);
-    end;
-    { Room to buffer (unbounded when FCap < 0)? }
-    if (Self.FCap < 0) or (Self.FBuf.Count < Self.FCap)
-       or (Self.FReceivers.Count() > 0) then
-    begin
-      Self.FBuf.Enqueue(AValue);
-      { A parked receiver can now make progress. }
-      Rcv := Self.FReceivers.Pop();
-      pthread_mutex_unlock(@Self.FMtx[0]);
-      if Rcv <> nil then
-        FiberResume(Rcv);
-      Exit(True);
-    end;
-    { Full and no receiver waiting: park this sender and retry on resume. }
-    T2 := CurrentFiberTask();
-    if T2 = nil then
-    begin
-      { Off-scheduler: cannot park.  Buffer anyway (degrade to unbounded) so a
-        non-fiber producer does not deadlock. }
-      Self.FBuf.Enqueue(AValue);
-      pthread_mutex_unlock(@Self.FMtx[0]);
-      Exit(True);
-    end;
-    Self.FSenders.Push(T2);
     pthread_mutex_unlock(@Self.FMtx[0]);
-    FiberParkCurrent();
-    { Loop: re-check conditions after being resumed. }
+    Exit(False);
   end;
+  Waiter := TChannelWaiter<T>(Self.FReceivers.Grant());
+  if Waiter <> nil then
+  begin
+    { A receiver waits, so the buffer is empty: hand it the value. }
+    Waiter.Value := AValue;
+    Waiter.Ok := True;
+    Receiver := Waiter.Task;
+    pthread_mutex_unlock(@Self.FMtx[0]);
+    FiberResume(Receiver);
+    Exit(True);
+  end;
+  { Room to buffer?  Off-scheduler the sender cannot park: buffer anyway
+    (degrade to unbounded) so a non-fiber producer does not deadlock. }
+  if (Self.FCap < 0) or (Self.FBuf.Count < Self.FCap) or
+     (CurrentFiberTask() = nil) then
+  begin
+    Self.FBuf.Enqueue(AValue);
+    pthread_mutex_unlock(@Self.FMtx[0]);
+    Exit(True);
+  end;
+  Waiter := TChannelWaiter<T>.Create();
+  Waiter.Value := AValue;
+  Self.FSenders.Park(@Self.FMtx[0], Waiter);
+  Result := Waiter.Ok;
 end;
 
 function TChannel<T>.Recv(out AValue: T): Boolean;
 var
-  T2: TFiberTask;
-  Snd: TFiberTask;
+  Waiter: TChannelWaiter<T>;
+  Sender: TFiberTask;
+  HasValue: Boolean;
 begin
-  while True do
+  pthread_mutex_lock(@Self.FMtx[0]);
+  HasValue := Self.FBuf.Count > 0;
+  if HasValue then
+    AValue := Self.FBuf.Dequeue();
+  Waiter := TChannelWaiter<T>(Self.FSenders.Grant());
+  if Waiter <> nil then
   begin
-    pthread_mutex_lock(@Self.FMtx[0]);
-    if Self.FBuf.Count > 0 then
-    begin
-      AValue := Self.FBuf.Dequeue();
-      { A parked sender now has room. }
-      Snd := Self.FSenders.Pop();
-      pthread_mutex_unlock(@Self.FMtx[0]);
-      if Snd <> nil then
-        FiberResume(Snd);
-      Exit(True);
-    end;
-    if Self.FClosed then
-    begin
-      pthread_mutex_unlock(@Self.FMtx[0]);
-      Exit(False);          { closed and drained }
-    end;
-    { Empty: park this receiver and retry on resume. }
-    T2 := CurrentFiberTask();
-    if T2 = nil then
-    begin
-      pthread_mutex_unlock(@Self.FMtx[0]);
-      Exit(False);          { off-scheduler: nothing to wait on }
-    end;
-    Self.FReceivers.Push(T2);
+    { The longest-waiting sender's value moves into the room that made, or,
+      when nothing was buffered (capacity 0), straight to us. }
+    Waiter.Ok := True;
+    Sender := Waiter.Task;
+    if HasValue then
+      Self.FBuf.Enqueue(Waiter.Value)
+    else
+      AValue := Waiter.Value;
     pthread_mutex_unlock(@Self.FMtx[0]);
-    FiberParkCurrent();
+    FiberResume(Sender);
+    Exit(True);
   end;
+  { Off-scheduler there is nothing to wait on. }
+  if HasValue or Self.FClosed or (CurrentFiberTask() = nil) then
+  begin
+    pthread_mutex_unlock(@Self.FMtx[0]);
+    Exit(HasValue);
+  end;
+  Waiter := TChannelWaiter<T>.Create();
+  Self.FReceivers.Park(@Self.FMtx[0], Waiter);
+  if Waiter.Ok then
+    AValue := Waiter.Value;
+  Result := Waiter.Ok;
 end;
 
 procedure TChannel<T>.Close;
 var
   Woken: TList<TFiberTask>;
-  Next: TFiberTask;
   I: Int;
 begin
+  Woken := TList<TFiberTask>.Create();
   pthread_mutex_lock(@Self.FMtx[0]);
   Self.FClosed := True;
-  Woken := TList<TFiberTask>.Create();
-  try
-    Next := Self.FSenders.Pop();
-    while Next <> nil do
-    begin
-      Woken.Add(Next);
-      Next := Self.FSenders.Pop();
-    end;
-    Next := Self.FReceivers.Pop();
-    while Next <> nil do
-    begin
-      Woken.Add(Next);
-      Next := Self.FReceivers.Pop();
-    end;
-    pthread_mutex_unlock(@Self.FMtx[0]);
-    for I := 0 to Woken.Count - 1 do
-      FiberResume(Woken[I]);
-  finally
-    Woken.Free();
-  end;
+  { Their Ok stays False: nothing was sent or received. }
+  Self.FSenders.GrantAll(Woken);
+  Self.FReceivers.GrantAll(Woken);
+  pthread_mutex_unlock(@Self.FMtx[0]);
+  for I := 0 to Woken.Count - 1 do
+    FiberResume(Woken[I]);
 end;
 
 function TChannel<T>.Count: Int;

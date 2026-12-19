@@ -63,6 +63,11 @@ type
     { a string-returning function called as a statement releases the result
       it discards (x86-64 released only a class result) }
     procedure TestDebug_DiscardedStringResult_NoLeak;
+    { GH #280: a case over an owned string (a call result) releases it whether
+      a branch matches, the else block runs, or the body leaves by Exit,
+      Continue or a raise.  x86-64 never released it; arm64 missed the early
+      exits. }
+    procedure TestDebug_CaseOnOwnedString_NoLeak;
     { P3 owned-transient corners, each leaked or was NotYet:
       ClassName / ClassType / Supports / is-free `as` and hard casts of a
       call result; a constructor result as a receiver; Free of a getter read
@@ -379,6 +384,15 @@ type
       application, and a thread it owns -- used to outlive the units it
       uses, and its destructor read their already-released globals. }
     procedure TestDebug_ProgramGlobals_ReleasedBeforeUnitFinalization;
+    { BUG-20261214-halt-skips-finalization: Halt(N) runs the same teardown
+      as the end of the program -- the program's globals, then every unit's
+      finalization section and globals in reverse initialisation order --
+      before it exits with N.  It used to call exit() directly, so no
+      finalization ran and every global leaked. }
+    procedure TestDebug_Halt_RunsTeardown;
+    { Halt called from a finalization section ends the program with its
+      code; the teardown already in progress is not started again. }
+    procedure TestDebug_Halt_InFinalization_RunsTeardownOnce;
     { BUG-20260720-sret-assign-old-fields-leak: repeatedly assigning a record-
       returning call into the SAME destination leaked the destination's OLD
       managed fields (one string per overwrite) on native, because the sret
@@ -3270,6 +3284,49 @@ const
     end.
     ''';
 
+  SrcHaltProg = '''
+    program P;
+    uses UProgFirst;
+    var
+      App: TApp;
+      Msg: string;
+    procedure Quit(ACode: Int);
+    begin
+      Halt(ACode);
+    end;
+    begin
+      App := TApp.Create();
+      Msg := 'held-' + 'string';
+      WriteLn('run');
+      Quit(3);
+      WriteLn('after halt');
+    end.
+    ''';
+  SrcHaltInFiniUnit = '''
+    unit UHaltFin;
+    interface
+    var
+      Count: Int;
+    procedure Touch();
+    implementation
+    procedure Touch();
+    begin
+    end;
+    finalization
+      Count := Count + 1;
+      WriteLn('fini ', Count);
+      Halt(5);
+    end.
+    ''';
+  SrcHaltInFiniProg = '''
+    program P;
+    uses UHaltFin;
+    begin
+      Touch();
+      WriteLn('run');
+    end.
+    ''';
+
   SrcUnitFiniFinalUnit = '''
     unit UFinF;
     interface
@@ -3378,6 +3435,39 @@ begin
   AssertTrue('finalization ran and saw the global (native), got: ' + Output,
     Pos('final sees fin-live', Output) >= 0);
   AssertTrue('no leak report (native), got: ' + Output, Pos('leak', Output) < 0);
+end;
+
+procedure TE2ELeakCheckTests.TestDebug_Halt_RunsTeardown;
+var
+  Output: string;
+  ExitCode: Int;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit end;
+  ExitCode := RunUnitFiniDebug('native', SrcUnitFiniProgFirstUnit, '',
+    SrcHaltProg, Output);
+  AssertEquals('Halt''s exit code, got: ' + Output, 3, ExitCode);
+  AssertTrue('the program body stopped at Halt, got: ' + Output,
+    Pos('after halt', Output) < 0);
+  AssertTrue('the program global was released while the unit was alive, got: ' +
+    Output, Pos('app down sees table-live', Output) >= 0);
+  AssertTrue('the unit''s finalization ran, got: ' + Output,
+    Pos('unit final', Output) >= 0);
+  AssertTrue('program globals before unit finalization, got: ' + Output,
+    Pos('app down sees', Output) < Pos('unit final', Output));
+  AssertTrue('no leak report, got: ' + Output, Pos('leak', Output) < 0);
+end;
+
+procedure TE2ELeakCheckTests.TestDebug_Halt_InFinalization_RunsTeardownOnce;
+var
+  Output: string;
+  ExitCode: Int;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit end;
+  ExitCode := RunUnitFiniDebug('native', SrcHaltInFiniUnit, '',
+    SrcHaltInFiniProg, Output);
+  AssertEquals('the finalization''s Halt code, got: ' + Output, 5, ExitCode);
+  AssertTrue('finalization ran, got: ' + Output, Pos('fini 1', Output) >= 0);
+  AssertTrue('finalization ran once, got: ' + Output, Pos('fini 2', Output) < 0);
 end;
 
 procedure TE2ELeakCheckTests.TestDebug_ProgramGlobals_ReleasedBeforeUnitFinalization;
@@ -5716,6 +5806,56 @@ begin
     'big1 7' + LineEnding +
     'big1' + LineEnding +
     '3' + LineEnding, Output);
+end;
+
+procedure TE2ELeakCheckTests.TestDebug_CaseOnOwnedString_NoLeak;
+begin
+  AssertLeakFreeOnAll(
+    '''
+    program P;
+    uses SysUtils;
+    function Pick(N: Int): string;
+    begin
+      Result := 'v' + IntToStr(N)
+    end;
+    function Leave(N: Int): Int;
+    begin
+      Result := 0;
+      case Pick(N) of
+        'v1': Exit(10);
+        'v2': raise Exception.Create('two');
+      else
+        Result := 1;
+      end;
+    end;
+    procedure Run;
+    var
+      I, T: Int;
+    begin
+      T := 0;
+      for I := 0 to 4 do
+      begin
+        case Pick(I) of
+          'v0': T := T + 1;
+          'v1', 'v3': Continue;
+        end;
+        case Pick(I) + 'x' of
+          'v4x': T := T + 100;
+        end;
+      end;
+      for I := 0 to 2 do
+        try
+          T := T + Leave(I);
+        except
+          on E: Exception do
+            T := T + 1000;
+        end;
+      WriteLn('total ', T);
+    end;
+    begin
+      Run();
+    end.
+    ''', 'total 1112');
 end;
 
 initialization
