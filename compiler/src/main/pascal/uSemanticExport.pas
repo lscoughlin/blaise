@@ -73,7 +73,11 @@ begin
   if (ATD.Kind = tyStaticArray) and
      SameText(Copy(ATypeName, 0, 6), 'array[') and
      SameText(Copy(ATD.Name, 0, 6), 'array[') then
-    Result := ATD.Name
+  begin
+    Result := ATD.Name;
+    if ATD.IndexKey <> '' then
+      Result := ATD.IndexKey;
+  end
   { A generic instance, dynamic array, pointer or set is exported under its
     canonical name, whose unit-qualified arguments (TList<ub.TOutcome>) say
     which same-named type the declaring unit meant; the importer's own
@@ -83,7 +87,11 @@ begin
     Result := ATD.Name
   else if (ATD.Kind = tyDynArray) and SameText(Copy(ATypeName, 0, 9), 'array of ') and
      SameText(Copy(ATD.Name, 0, 9), 'array of ') then
+  begin
     Result := ATD.Name;
+    if ATD.IndexKey <> '' then
+      Result := ATD.IndexKey;
+  end;
 end;
 
 { Rewrite the cloned field list's inline array types (see ExportTypeSpelling);
@@ -281,11 +289,14 @@ end;
   other alias form, and for a subrange whose base is not an enum exported by
   this same interface (the cold path diagnoses those).
 
-  Resolution runs off the exported ENUM entries rather than the symbol table,
-  so it does not depend on the analyser having run — which also keeps the
-  .bif writer usable from a parse-only path. }
+  ADesc, the analysed subrange, says which enumeration the bounds belong to: a
+  bound may be qualified (TEn.eB), name a member that several enumerations
+  declare, or belong to an enumeration of another unit.  Without it (nil: the
+  analyser has not run) the member names are looked up in the exported ENUM
+  entries, which keeps the .bif writer usable from a parse-only path. }
 procedure ResolveEnumSubrangeAliasForExport(AEntry: TTypeEntry;
-                                            AIface: TUnitInterface);
+                                            AIface: TUnitInterface;
+                                            ADesc: TTypeDesc);
 var
   AliasDef: TTypeAliasDef;
   LoName, HiName: string;
@@ -298,6 +309,14 @@ begin
     and has round-tripped since .bif v8. }
   if AliasDef.SubrangeLowName = '' then Exit;
   if AliasDef.TypeName <> '' then Exit;
+
+  if (ADesc is TEnumTypeDesc) and ADesc.IsSubrange then
+  begin
+    AliasDef.TypeName     := TEnumTypeDesc(ADesc).Host().Name;
+    AliasDef.SubrangeLow  := ADesc.SubrangeLow;
+    AliasDef.SubrangeHigh := ADesc.SubrangeHigh;
+    Exit;
+  end;
 
   if not FindEnumMemberOwner(AIface, AliasDef.SubrangeLowName, LoName, LoOrd) then
     Exit;
@@ -313,6 +332,35 @@ begin
   AliasDef.SubrangeHigh := HiOrd;
 end;
 
+{ The data label and resolved type of each member array constant of AFrom,
+  for its clone ATo: a clone leaves them for its own analysis to make, and an
+  exported entry is not analysed again. }
+procedure CopyMemberArrayConsts(AFrom, ATo: TASTTypeDef);
+var
+  I: Int;
+  Src, Dst: TObjectList;
+begin
+  if AFrom is TClassTypeDef then
+  begin
+    Src := TClassTypeDef(AFrom).ConstDecls;
+    Dst := TClassTypeDef(ATo).ConstDecls;
+  end
+  else if AFrom is TRecordTypeDef then
+  begin
+    Src := TRecordTypeDef(AFrom).ConstDecls;
+    Dst := TRecordTypeDef(ATo).ConstDecls;
+  end
+  else
+    Exit;
+  for I := 0 to Src.Count - 1 do
+  begin
+    TConstDecl(Dst.Items[I]).ResolvedEmitName :=
+      TConstDecl(Src.Items[I]).ResolvedEmitName;
+    TConstDecl(Dst.Items[I]).ResolvedArrayType :=
+      TConstDecl(Src.Items[I]).ResolvedArrayType;
+  end;
+end;
+
 function BuildTypeEntry(ASrc:         TTypeDecl;
                         AIface:       TUnitInterface;
                         ADeps:        TObjectList;
@@ -325,6 +373,7 @@ begin
   Result := TTypeEntry.Create();
   Result.Name := ASrc.Name;
   Result.Def  := CloneTypeDef(ASrc.Def);
+  CopyMemberArrayConsts(ASrc.Def, Result.Def);
   Result.IsClass   := ASrc.Def is TClassTypeDef;
   { A generic RECORD is a generic too.  Flagging only TGenericTypeDef (the
     generic CLASS form) meant a generic record template declared in a unit
@@ -347,20 +396,19 @@ begin
     validated same-enum and ascending), so nothing checkable is lost, and no
     new .bif field is needed.  Mutating Result.Def is safe — it is a clone,
     not the AST node. }
-  ResolveEnumSubrangeAliasForExport(Result, AIface);
+  AliasDesc := TTypeDesc(ASrc.ResolvedDesc);
+  if (AliasDesc = nil) and (ASymbolTable <> nil) and
+     (Result.Def is TTypeAliasDef) then
+    AliasDesc := ASymbolTable.FindType(ASrc.Name);
+  ResolveEnumSubrangeAliasForExport(Result, AIface, AliasDesc);
   { A type that NAMES an inline array -- TArr = array[Boolean] of Integer,
     array[TEnum], array[Byte], array[False..True] -- is written with the
     analysed type's literal bounds too, as a field's is: the importer parses
     only integer bounds, so the source spelling failed every warm rebuild
     ("Type alias TArr = array[@boolean] of integer: base not found", GH #240). }
   if Result.Def is TTypeAliasDef then
-  begin
-    AliasDesc := TTypeDesc(ASrc.ResolvedDesc);
-    if (AliasDesc = nil) and (ASymbolTable <> nil) then
-      AliasDesc := ASymbolTable.FindType(ASrc.Name);
     TTypeAliasDef(Result.Def).TypeName := ExportTypeSpelling(
       TTypeAliasDef(Result.Def).TypeName, AliasDesc);
-  end;
   if ASrc.Def is TRecordTypeDef then
     CanonicaliseFieldTypes(TRecordTypeDef(ASrc.Def).Fields,
       TRecordTypeDef(Result.Def).Fields)
@@ -419,10 +467,11 @@ begin
   Result.TypeRef := ResolveTypeRef(ASrc.TypeName, AIface, ADeps);
 end;
 
-{ Locate impl-section TMethodDecl whose name matches AName.
-  Returns nil if not found.  Used to pair interface-section forward
-  decls (which carry no body) with their implementation. }
-function FindImplBody(AUnit: TUnit; const AName: string): TMethodDecl;
+{ The implementation-section routine that gives interface routine ADecl its
+  body; nil if there is none.  An ordinary routine, a generic one and a
+  method may share a name, so it is the free routine that is generic exactly
+  when ADecl is, and not a 'forward' declaration of it. }
+function FindImplBody(AUnit: TUnit; ADecl: TMethodDecl): TMethodDecl;
 var
   I: Int;
   M: TMethodDecl;
@@ -432,7 +481,9 @@ begin
   for I := 0 to AUnit.ImplBlock.ProcDecls.Count - 1 do
   begin
     M := TMethodDecl(AUnit.ImplBlock.ProcDecls.Items[I]);
-    if SameText(M.Name, AName) then
+    if (M.OwnerTypeName = '') and (M.Body <> nil) and
+       ((M.TypeParams <> nil) = (ADecl.TypeParams <> nil)) and
+       SameText(M.Name, ADecl.Name) then
     begin
       Result := M;
       Exit;
@@ -562,6 +613,7 @@ begin
           Entry := TTypeEntry.Create();
           Entry.Name    := Decl.Name;
           Entry.Def     := CloneClassTypeDef(ImplDef);
+          CopyMemberArrayConsts(ImplDef, Entry.Def);
           Entry.IsClass := True;
           PopulateClassEntry(Entry, ImplDef, AIface, ADeps, ASymbolTable);
           AIface.AddType(Entry);
@@ -650,9 +702,8 @@ begin
     if not Decl.IsInline then Continue;
     if Decl.TypeParams <> nil then Continue;  { generic handled below }
 
-    ImplDecl := FindImplBody(AUnit, Decl.Name);
+    ImplDecl := FindImplBody(AUnit, Decl);
     if ImplDecl = nil then Continue;
-    if ImplDecl.Body = nil then Continue;
 
     Body := TInlineBody.Create();
     Body.RoutineName := Decl.Name;
@@ -683,9 +734,8 @@ begin
     Decl := TMethodDecl(AUnit.IntfBlock.ProcDecls.Items[I]);
     if Decl.TypeParams = nil then Continue;
 
-    ImplDecl := FindImplBody(AUnit, Decl.Name);
+    ImplDecl := FindImplBody(AUnit, Decl);
     if ImplDecl = nil then Continue;
-    if ImplDecl.Body = nil then Continue;
 
     GBody := TGenericBody.Create();
     GBody.Name       := Decl.Name;

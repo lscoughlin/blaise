@@ -25,7 +25,24 @@ type
     function AnalyseSrc(const ASrc: string): TProgram;
     function AnalyseUnit(const ASrc: string): TUnit;
     procedure AnalyseExpectError(const ASrc: string);
+    { the error from analysing unit ASrc, '' for none }
+    function UnitError(const ASrc: string): string;
   published
+    { a second generic routine of one name was accepted, and every call ran
+      the first }
+    procedure TestSemantic_DuplicateGenericRoutine_Rejected;
+    procedure TestSemantic_DuplicateGenericRoutineInUnit_Rejected;
+    procedure TestSemantic_DuplicateGenericMethod_Rejected;
+    procedure TestSemantic_GenericBesidePlainRoutine_Accepted;
+    { the body of a generic routine's 'forward' or interface declaration was
+      not checked against it }
+    procedure TestSemantic_GenericBodyDiffersFromDecl_Rejected;
+    { a routine declared and never given a body failed only at link time or,
+      generic, not at all }
+    procedure TestSemantic_RoutineWithoutBody_Rejected;
+    { a second generic type of one name -- beside the first or inside another
+      routine -- was accepted, and every use bound the first }
+    procedure TestSemantic_DuplicateGenericType_Rejected;
     { member constants of a generic class or record: TCfg<Int>.Limit and a
       bare Limit inside the instance's methods (they were "Unknown class
       method 'Limit'" and "Undeclared identifier 'Limit'"); a static var
@@ -336,6 +353,33 @@ begin
     SA.AnalyseUnit(Result);
   finally
     SA.Free();
+  end;
+end;
+
+function TGenericsTests.UnitError(const ASrc: string): string;
+var
+  L:  TLexer;
+  P:  TParser;
+  U:  TUnit;
+  SA: TSemanticAnalyser;
+begin
+  Result := '';
+  L := TLexer.Create(ASrc);
+  P := TParser.Create(L);
+  U := P.ParseUnit();
+  SA := TSemanticAnalyser.Create();
+  try
+    try
+      SA.AnalyseUnitForExport(U);
+    except
+      on E: ESemanticError do
+        Result := E.Message;
+    end;
+  finally
+    SA.Free();
+    U.Free();
+    P.Free();
+    L.Free();
   end;
 end;
 
@@ -1820,6 +1864,233 @@ begin
       TTally<Int>.Total := TTally<Int>.Total + 1
     end.
     '''));
+end;
+
+procedure TGenericsTests.TestSemantic_DuplicateGenericType_Rejected;
+var
+  Msg: string;
+begin
+  Msg := SemanticError('''
+    program P;
+    type
+      TBox<T> = record A: T; end;
+      TBox<T> = record B: T; end;
+    begin end.
+    ''');
+  AssertTrue('side by side, got: ' + Msg,
+    Pos('Duplicate generic type name ''TBox''', Msg) >= 0);
+  Msg := SemanticError('''
+    program P;
+    procedure A();
+    type TBox<T> = record A: T; end;
+    var B: TBox<Int>;
+    begin B.A := 1 end;
+    procedure C();
+    type TBox<T> = record Z, A: T; end;
+    var B: TBox<Int>;
+    begin B.Z := 1 end;
+    begin A(); C() end.
+    ''');
+  AssertTrue('in two routines, got: ' + Msg,
+    Pos('Duplicate generic type name ''TBox''', Msg) >= 0);
+end;
+
+const
+  DupRoutine = 'Duplicate generic routine name ''Pick''';
+
+procedure TGenericsTests.TestSemantic_DuplicateGenericRoutine_Rejected;
+var
+  Msg: string;
+begin
+  Msg := SemanticError('''
+    program P;
+    function Pick<T>(const A: T): T;
+    begin Result := A end;
+    function Pick<T>(const A: T): T;
+    begin Result := A end;
+    begin end.
+    ''');
+  AssertTrue('same parameters, got: ' + Msg, Pos(DupRoutine, Msg) >= 0);
+  Msg := SemanticError('''
+    program P;
+    function Pick<T>(const A: T): T; overload;
+    begin Result := A end;
+    function Pick<T>(const A, B: T): T; overload;
+    begin Result := B end;
+    begin end.
+    ''');
+  AssertTrue('overloads, got: ' + Msg, Pos(DupRoutine, Msg) >= 0);
+end;
+
+procedure TGenericsTests.TestSemantic_DuplicateGenericRoutineInUnit_Rejected;
+const
+  InImpl = '''
+    unit U;
+    interface
+    function Pick<T>(const A: T): T;
+    implementation
+    function Pick<T>(const A: T): T;
+    begin Result := A end;
+    function Pick<T>(const A, B: T): T;
+    begin Result := B end;
+    end.
+    ''';
+  InIntf = '''
+    unit U;
+    interface
+    function Pick<T>(const A: T): T;
+    function Pick<T>(const A, B: T): T;
+    implementation
+    function Pick<T>(const A: T): T;
+    begin Result := A end;
+    end.
+    ''';
+var
+  Msg: string;
+begin
+  Msg := UnitError(InImpl);
+  AssertTrue('implementation, got: ' + Msg, Pos(DupRoutine, Msg) >= 0);
+  Msg := UnitError(InIntf);
+  AssertTrue('interface, got: ' + Msg, Pos(DupRoutine, Msg) >= 0);
+end;
+
+procedure TGenericsTests.TestSemantic_DuplicateGenericMethod_Rejected;
+const
+  Src = '''
+    program P;
+    type
+      %s
+        function Pick<U>(const A: U): U; overload;
+        function Pick<U>(const A, B: U): U; overload;
+      end;
+    begin end.
+    ''';
+  Owners: array[0..3] of string = ('TA = class', 'TA = record F: Int;',
+    'TA<T> = class', 'TA<T> = record F: T;');
+var
+  I: Int;
+  Msg: string;
+begin
+  for I := 0 to High(Owners) do
+  begin
+    Msg := SemanticError(Format(Src, [Owners[I]]));
+    AssertTrue(Owners[I] + ', got: ' + Msg,
+      Pos('Duplicate generic routine name ''TA.Pick''', Msg) >= 0);
+  end;
+end;
+
+procedure TGenericsTests.TestSemantic_GenericBesidePlainRoutine_Accepted;
+begin
+  AssertEquals('', SemanticError('''
+    program P;
+    type
+      TA = class
+        function Pick(A: Int): Int; overload;
+        function Pick<T>(const A: T): T; overload;
+      end;
+    function TA.Pick(A: Int): Int;
+    begin Result := 1 end;
+    function TA.Pick<T>(const A: T): T;
+    begin Result := A end;
+    function Pick(A: Int): Int; overload;
+    begin Result := 1 end;
+    function Pick<T>(const A: T): T; overload;
+    begin Result := A end;
+    var X: TA;
+    begin
+      X := TA.Create();
+      WriteLn(X.Pick(3) + X.Pick<Int>(3) + Pick(3) + Pick<Int>(3))
+    end.
+    '''));
+end;
+
+procedure TGenericsTests.TestSemantic_GenericBodyDiffersFromDecl_Rejected;
+var
+  Msg: string;
+begin
+  Msg := SemanticError('''
+    program P;
+    function Pick<T>(const A: T): T; forward;
+    function Pick<T>(const A, B: T): T;
+    begin Result := B end;
+    begin end.
+    ''');
+  AssertTrue('forward, got: ' + Msg,
+    Pos('Implementation of ''Pick'' does not match its declaration at line 2: ' +
+      'declared <T>(const T): T, implemented <T>(const T; const T): T',
+      Msg) >= 0);
+  Msg := SemanticError('''
+    program P;
+    procedure Pick<T>(); forward;
+    procedure Pick<T, U>();
+    begin end;
+    begin end.
+    ''');
+  AssertTrue('type parameters, got: ' + Msg,
+    Pos('declared <T>(), implemented <T, U>()', Msg) >= 0);
+  Msg := UnitError('''
+    unit U;
+    interface
+    function Pick<T>(const A: T): T;
+    implementation
+    function Pick<T>(A: T): T;
+    begin Result := A end;
+    end.
+    ''');
+  AssertTrue('interface, got: ' + Msg,
+    Pos('declared <T>(const T): T, implemented <T>(T): T', Msg) >= 0);
+end;
+
+procedure TGenericsTests.TestSemantic_RoutineWithoutBody_Rejected;
+const
+  InProgram = '''
+    program P;
+    %s forward;
+    begin end.
+    ''';
+  InImpl = '''
+    unit U;
+    interface
+    implementation
+    %s forward;
+    end.
+    ''';
+  Heads: array[0..2] of string = ('procedure Go();',
+    'procedure Go(A: Int); overload;', 'procedure Go<T>(const A: T);');
+var
+  I: Int;
+  Msg: string;
+begin
+  for I := 0 to High(Heads) do
+  begin
+    Msg := SemanticError(Format(InProgram, [Heads[I]]));
+    AssertTrue('program ' + Heads[I] + ', got: ' + Msg,
+      Pos('Routine ''Go'' is declared forward but has no body at line 2',
+        Msg) >= 0);
+    Msg := UnitError(Format(InImpl, [Heads[I]]));
+    AssertTrue('unit ' + Heads[I] + ', got: ' + Msg,
+      Pos('Routine ''Go'' is declared forward but has no body at line 4',
+        Msg) >= 0);
+  end;
+  Msg := SemanticError('''
+    program P;
+    procedure Outer();
+      procedure Go(); forward;
+    begin Go() end;
+    begin Outer() end.
+    ''');
+  AssertTrue('nested, got: ' + Msg,
+    Pos('Routine ''Go'' is declared forward but has no body at line 3',
+      Msg) >= 0);
+  Msg := UnitError('''
+    unit U;
+    interface
+    procedure Go<T>(const A: T);
+    implementation
+    end.
+    ''');
+  AssertTrue('generic in an interface, got: ' + Msg,
+    Pos('Interface function ''Go'' has no implementation', Msg) >= 0);
 end;
 
 initialization
